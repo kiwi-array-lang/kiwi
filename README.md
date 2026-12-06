@@ -6,11 +6,11 @@
 
 `kiwi` is a tiny k dialect using simd, metal, cuda, wasm.
 
-All-Zig runtime with zero external build dependencies: native SIMD (NEON/AVX2), Accelerate/Metal on macOS, dynamic OpenBLAS and CUDA/cuBLAS on Linux, and Wasm (SIMD128 + baseline).
+All-Zig runtime with zero external build dependencies: native SIMD (NEON/AVX2), Accelerate/Metal on macOS, dynamic OpenBLAS and CUDA/cuBLAS on Linux, native FreeBSD and OpenBSD support (OS futex work-stealing + dynamic OpenBLAS), and Wasm (SIMD128 + baseline).
 
 ## Get Kiwi
 
-Download CLI, C bridge, and Wasm archives for macOS, Linux, and Wasm from
+Download CLI, C bridge, and Wasm archives for macOS, Linux, FreeBSD, OpenBSD, and Wasm from
 [GitHub Releases](https://github.com/kiwi-array-lang/kiwi/releases).
 
 For Python, IPython, Colab, and Kaggle:
@@ -68,6 +68,10 @@ Cross-compilation uses Zig directly, for example:
 ```sh
 zig build cli bridge -Dtarget=x86_64-linux-gnu.2.28 -Dcpu=x86_64_v3 -Doptimize=ReleaseFast
 zig build cli bridge -Dtarget=aarch64-linux-gnu.2.28 -Doptimize=ReleaseFast
+zig build cli bridge -Dtarget=x86_64-freebsd -Doptimize=ReleaseFast
+zig build cli bridge -Dtarget=aarch64-freebsd -Doptimize=ReleaseFast
+zig build cli bridge -Dtarget=x86_64-openbsd -Doptimize=ReleaseFast
+zig build cli bridge -Dtarget=aarch64-openbsd -Doptimize=ReleaseFast
 ```
 
 ### Python Wheels

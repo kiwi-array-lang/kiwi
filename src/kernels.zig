@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const value_mod = @import("value.zig");
 const heap_mod = @import("heap.zig");
 const array_mod = @import("array.zig");
@@ -18,7 +19,7 @@ const RangeArray = heap_mod.RangeArray;
 const MorselPool = morsel_mod.MorselPool;
 
 pub const chunk_len: usize = 256;
-pub const simd_bytes: usize = 32;
+pub const simd_bytes: usize = if (builtin.cpu.arch == .wasm32 and !std.Target.wasm.featureSetHas(builtin.cpu.features, .simd128)) 8 else 32;
 pub const parallel_min_len: usize = 131_072;
 
 pub const BinaryOp = enum(u8) {
@@ -1350,20 +1351,28 @@ fn reduceFloatSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) T
     if (comptime op == .sum) {
         var acc0: Vec = @splat(0);
         var acc1: Vec = @splat(0);
-        while (i + lanes * 2 <= slice.len) : (i += lanes * 2) {
+        var acc2: Vec = @splat(0);
+        var acc3: Vec = @splat(0);
+        while (i + lanes * 4 <= slice.len) : (i += lanes * 4) {
             acc0 += slice[i..][0..lanes].*;
             acc1 += slice[i + lanes ..][0..lanes].*;
+            acc2 += slice[i + lanes * 2 ..][0..lanes].*;
+            acc3 += slice[i + lanes * 3 ..][0..lanes].*;
         }
-        var sum: T = @reduce(.Add, acc0 + acc1);
+        var sum: T = @reduce(.Add, (acc0 + acc1) + (acc2 + acc3));
         while (i < slice.len) : (i += 1) sum += slice[i];
         return sum;
     }
-    var acc: Vec = @splat(slice[0]);
-    while (i + lanes <= slice.len) : (i += lanes) {
-        const v: Vec = slice[i..][0..lanes].*;
-        acc = if (op == .min) @min(acc, v) else @max(acc, v);
+    var acc0: Vec = @splat(slice[0]);
+    var acc1: Vec = @splat(slice[0]);
+    while (i + lanes * 2 <= slice.len) : (i += lanes * 2) {
+        const v0: Vec = slice[i..][0..lanes].*;
+        const v1: Vec = slice[i + lanes ..][0..lanes].*;
+        acc0 = if (op == .min) @min(acc0, v0) else @max(acc0, v0);
+        acc1 = if (op == .min) @min(acc1, v1) else @max(acc1, v1);
     }
-    var res: T = @reduce(if (op == .min) .Min else .Max, acc);
+    const merged = if (op == .min) @min(acc0, acc1) else @max(acc0, acc1);
+    var res: T = @reduce(if (op == .min) .Min else .Max, merged);
     while (i < slice.len) : (i += 1) {
         res = if (op == .min) @min(res, slice[i]) else @max(res, slice[i]);
     }
@@ -1769,15 +1778,68 @@ pub fn gradeVector(heap: *Heap, hdr: *const ObjHeader, ascending: bool) KError!V
             },
             else => unreachable,
         },
-        // O(N) stable 8-bit LSD radix sort (skips constant bytes; 2 shared instantiations u32/u64)
-        .i16 => try radixGradeNumeric(u32, heap, dense.payloadConst(.i16), dst, ascending),
-        .i32 => try radixGradeNumeric(u32, heap, dense.payloadConst(.i32), dst, ascending),
+        // Small-range O(N) counting sort (span <= 131072), else stable 8-bit LSD radix sort
+        .i16 => try gradeSignedIntFast(i16, u32, heap, dense.payloadConst(.i16), dst, ascending),
+        .i32 => try gradeSignedIntFast(i32, u32, heap, dense.payloadConst(.i32), dst, ascending),
         .f32 => try radixGradeNumeric(u32, heap, dense.payloadConst(.f32), dst, ascending),
-        .i64 => try radixGradeNumeric(u64, heap, dense.payloadConst(.i64), dst, ascending),
+        .i64 => try gradeSignedIntFast(i64, u64, heap, dense.payloadConst(.i64), dst, ascending),
         .f64 => try radixGradeNumeric(u64, heap, dense.payloadConst(.f64), dst, ascending),
         else => return error.Type,
     }
     return Value.obj(&out.header);
+}
+
+fn gradeSignedIntFast(comptime T: type, comptime K: type, heap: *Heap, items: []const T, dst: []i32, ascending: bool) KError!void {
+    const len = items.len;
+    if (len >= 64) {
+        var lo: i64 = items[0];
+        var hi: i64 = items[0];
+        for (items[1..]) |x| {
+            const v: i64 = x;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        if (lo == hi) {
+            for (dst, 0..) |*slot, i| slot.* = @intCast(i);
+            return;
+        }
+        const diff_opt = std.math.sub(i64, hi, lo) catch null;
+        if (diff_opt) |diff_i64| {
+            const span_u64: u64 = @intCast(diff_i64);
+            if (span_u64 <= 131072 and span_u64 <= len * 2) {
+                const nbuckets: usize = @intCast(span_u64 + 1);
+                const counts = heap.backing.alloc(u32, nbuckets) catch return error.OutOfMemory;
+                defer heap.backing.free(counts);
+                @memset(counts, 0);
+                for (items) |x| {
+                    counts[@intCast(@as(i64, x) - lo)] += 1;
+                }
+                var acc: u32 = 0;
+                if (ascending) {
+                    for (counts) |*c| {
+                        const n = c.*;
+                        c.* = acc;
+                        acc += n;
+                    }
+                } else {
+                    var b = nbuckets;
+                    while (b > 0) {
+                        b -= 1;
+                        const n = counts[b];
+                        counts[b] = acc;
+                        acc += n;
+                    }
+                }
+                for (items, 0..) |x, i| {
+                    const slot = &counts[@intCast(@as(i64, x) - lo)];
+                    dst[slot.*] = @intCast(i);
+                    slot.* += 1;
+                }
+                return;
+            }
+        }
+    }
+    try radixGradeNumeric(K, heap, items, dst, ascending);
 }
 
 inline fn toRadixKey(comptime K: type, x: anytype, ascending: bool) K {
@@ -1882,6 +1944,50 @@ fn radixSortIndices(comptime K: type, alloc: std.mem.Allocator, keys: []const K,
         return;
     }
 
+    if (comptime K == u32) {
+        // Pack (key: u32, idx: u32) into u64 so multi-pass radix reads sequentially with zero random gathers.
+        const a_buf = alloc.alloc(u64, len) catch return error.OutOfMemory;
+        defer alloc.free(a_buf);
+        const b_buf = alloc.alloc(u64, len) catch return error.OutOfMemory;
+        defer alloc.free(b_buf);
+
+        var cur_in: []u64 = a_buf;
+        var cur_out: []u64 = a_buf;
+        {
+            const p0 = active_passes[0];
+            const shift: std.math.Log2Int(u32) = @intCast(@as(usize, p0) * 8);
+            var offs = &hist[p0];
+            for (keys, 0..) |k, i| {
+                const b: u8 = @truncate(k >> shift);
+                cur_out[offs[b]] = (@as(u64, k) << 32) | @as(u64, @as(u32, @intCast(i)));
+                offs[b] += 1;
+            }
+        }
+        for (active_passes[1 .. active_count - 1]) |p| {
+            cur_in = cur_out;
+            cur_out = if (cur_in.ptr == a_buf.ptr) b_buf else a_buf;
+            const shift: u6 = @intCast(32 + @as(usize, p) * 8);
+            var offs = &hist[p];
+            for (cur_in) |pair| {
+                const b: u8 = @truncate(pair >> shift);
+                cur_out[offs[b]] = pair;
+                offs[b] += 1;
+            }
+        }
+        // Final pass unpacks indices directly into `dst` (saves an extra unpack pass)
+        {
+            const pf = active_passes[active_count - 1];
+            const shift: u6 = @intCast(32 + @as(usize, pf) * 8);
+            var offs = &hist[pf];
+            for (cur_out) |pair| {
+                const b: u8 = @truncate(pair >> shift);
+                dst[offs[b]] = @bitCast(@as(u32, @truncate(pair)));
+                offs[b] += 1;
+            }
+        }
+        return;
+    }
+
     const tmp = alloc.alloc(i32, len) catch return error.OutOfMemory;
     defer alloc.free(tmp);
 
@@ -1913,6 +2019,34 @@ fn radixSortIndices(comptime K: type, alloc: std.mem.Allocator, keys: []const K,
         }
     }
     std.debug.assert(cur_out.ptr == dst.ptr);
+}
+
+/// Portable 2x-unrolled `@Vector` scalar search (`hay ? needle`) across numeric, byte, and sym slices.
+pub fn findScalarSimd(comptime T: type, hay: []const T, needle: T) ?usize {
+    const lanes = simdLanes(T);
+    const Vec = @Vector(lanes, T);
+    const tv: Vec = @splat(needle);
+    var i: usize = 0;
+    while (i + lanes * 2 <= hay.len) : (i += lanes * 2) {
+        const v0: Vec = hay[i..][0..lanes].*;
+        const v1: Vec = hay[i + lanes ..][0..lanes].*;
+        const m0 = v0 == tv;
+        const m1 = v1 == tv;
+        if (@reduce(.Or, m0 | m1)) {
+            if (@reduce(.Or, m0)) {
+                for (0..lanes) |lane| {
+                    if (hay[i + lane] == needle) return i + lane;
+                }
+            }
+            for (0..lanes) |lane| {
+                if (hay[i + lanes + lane] == needle) return i + lanes + lane;
+            }
+        }
+    }
+    while (i < hay.len) : (i += 1) {
+        if (hay[i] == needle) return i;
+    }
+    return null;
 }
 
 /// `haystack ? queries` on rank-1 numeric/byte vectors -> `i32` indices (`len` on miss).

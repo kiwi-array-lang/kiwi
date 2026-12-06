@@ -49,14 +49,25 @@ fn readFileC(alloc: std.mem.Allocator, path: []const u8, max_bytes: usize) ![]u8
     return buf.toOwnedSlice(alloc);
 }
 
-pub fn main(init: std.process.Init.Minimal) !void {
+pub export fn main(argc: c_int, argv: [*][*:0]u8) callconv(.c) c_int {
+    runMain(argc, argv) catch |err| {
+        writeAllFd(std.c.STDERR_FILENO, "fatal: ");
+        writeLineFd(std.c.STDERR_FILENO, @errorName(err));
+        return 1;
+    };
+    return 0;
+}
+
+fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
     const alloc = std.heap.c_allocator;
 
+    const arg_count: usize = if (argc > 0) @intCast(argc) else 0;
     var args_list: std.ArrayListUnmanaged([]const u8) = .empty;
     defer args_list.deinit(alloc);
-    var arg_it = try init.args.iterateAllocator(alloc);
-    defer arg_it.deinit();
-    while (arg_it.next()) |a| try args_list.append(alloc, a);
+    try args_list.ensureTotalCapacity(alloc, arg_count);
+    for (0..arg_count) |ai| {
+        args_list.appendAssumeCapacity(std.mem.span(argv[ai]));
+    }
 
     var workers: usize = 0;
     var gpu_mode: kiwi.GpuMode = .off;

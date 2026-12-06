@@ -11,7 +11,8 @@ pub const max_workers: usize = 16;
 
 pub const supported: bool = !builtin.single_threaded and
     builtin.target.cpu.arch != .wasm32 and
-    builtin.target.os.tag != .freestanding;
+    builtin.target.os.tag != .freestanding and
+    builtin.target.os.tag != .windows;
 
 fn futexWait(atom: *const std.atomic.Value(u32), expect: u32) void {
     if (comptime !supported) return;
@@ -26,7 +27,25 @@ fn futexWait(atom: *const std.atomic.Value(u32), expect: u32) void {
         .linux => {
             _ = std.os.linux.futex_4arg(&atom.raw, .{ .cmd = .WAIT, .private = true }, expect, null);
         },
-        else => std.Thread.yield() catch {},
+        .freebsd => {
+            _ = std.c._umtx_op(
+                @intFromPtr(&atom.raw),
+                @backingInt(std.c.UMTX_OP.WAIT_UINT_PRIVATE),
+                @as(c_ulong, expect),
+                0,
+                0,
+            );
+        },
+        .openbsd => {
+            _ = std.c.futex(
+                &atom.raw,
+                std.c.FUTEX.WAIT | std.c.FUTEX.PRIVATE_FLAG,
+                @as(c_int, @bitCast(expect)),
+                null,
+                null,
+            );
+        },
+        else => std.atomic.spinLoopHint(),
     }
 }
 
@@ -51,6 +70,26 @@ fn futexWake(atom: *const std.atomic.Value(u32), all: bool) void {
             const count: u32 = if (all) std.math.maxInt(i32) else 1;
             _ = std.os.linux.futex_3arg(&atom.raw, .{ .cmd = .WAKE, .private = true }, count);
         },
+        .freebsd => {
+            const count: c_ulong = if (all) std.math.maxInt(c_int) else 1;
+            _ = std.c._umtx_op(
+                @intFromPtr(&atom.raw),
+                @backingInt(std.c.UMTX_OP.WAKE_PRIVATE),
+                count,
+                0,
+                0,
+            );
+        },
+        .openbsd => {
+            const count: c_int = if (all) std.math.maxInt(c_int) else 1;
+            _ = std.c.futex(
+                &atom.raw,
+                std.c.FUTEX.WAKE | std.c.FUTEX.PRIVATE_FLAG,
+                count,
+                null,
+                null,
+            );
+        },
         else => {},
     }
 }
@@ -70,7 +109,7 @@ pub const MorselPool = if (supported) struct {
         worker_idx: usize, // 1..bg_count (0 is always the caller thread)
     };
 
-    threads: []std.Thread,
+    threads: []std.c.pthread_t,
     worker_ctxs: []WorkerCtx,
     bg_count: usize,
 
@@ -94,7 +133,7 @@ pub const MorselPool = if (supported) struct {
         const pool = try allocator.create(MorselPool);
         errdefer allocator.destroy(pool);
 
-        const threads = try allocator.alloc(std.Thread, bg_count);
+        const threads = try allocator.alloc(std.c.pthread_t, bg_count);
         errdefer allocator.free(threads);
         const ctxs = try allocator.alloc(WorkerCtx, bg_count);
         errdefer allocator.free(ctxs);
@@ -110,11 +149,15 @@ pub const MorselPool = if (supported) struct {
             pool.shutdown.store(1, .release);
             _ = pool.generation.fetchAdd(1, .release);
             futexWake(&pool.generation, true);
-            for (pool.threads[0..spawned]) |t| t.join();
+            for (pool.threads[0..spawned]) |t| _ = std.c.pthread_join(t, null);
         }
         while (spawned < bg_count) : (spawned += 1) {
             pool.worker_ctxs[spawned] = .{ .pool = pool, .worker_idx = spawned + 1 };
-            pool.threads[spawned] = try std.Thread.spawn(.{}, workerMain, .{&pool.worker_ctxs[spawned]});
+            var tid: std.c.pthread_t = undefined;
+            if (std.c.pthread_create(&tid, null, &workerMainC, @ptrCast(&pool.worker_ctxs[spawned])) != .SUCCESS) {
+                return error.ThreadQuotaExceeded;
+            }
+            pool.threads[spawned] = tid;
         }
         return pool;
     }
@@ -124,7 +167,7 @@ pub const MorselPool = if (supported) struct {
             self.shutdown.store(1, .release);
             _ = self.generation.fetchAdd(1, .release);
             futexWake(&self.generation, true);
-            for (self.threads) |t| t.join();
+            for (self.threads) |t| _ = std.c.pthread_join(t, null);
         }
         allocator.free(self.threads);
         allocator.free(self.worker_ctxs);
@@ -203,6 +246,12 @@ pub const MorselPool = if (supported) struct {
             const end = @min(len, start + grain);
             func(ctx, worker_idx, .{ .start = start, .end = end });
         }
+    }
+
+    fn workerMainC(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+        const wctx: *WorkerCtx = @ptrCast(@alignCast(raw.?));
+        workerMain(wctx);
+        return null;
     }
 
     fn workerMain(wctx: *WorkerCtx) void {

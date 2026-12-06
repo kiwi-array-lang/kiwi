@@ -6,8 +6,11 @@ pub const is_apple_native: bool = switch (builtin.os.tag) {
     else => false,
 };
 
-pub const is_linux_native: bool = builtin.os.tag == .linux and builtin.cpu.arch != .wasm32;
-pub const has_cblas_host: bool = is_apple_native or is_linux_native;
+pub const is_unix_blas_host: bool = switch (builtin.os.tag) {
+    .linux, .freebsd, .openbsd => builtin.cpu.arch != .wasm32,
+    else => false,
+};
+pub const has_cblas_host: bool = is_apple_native or is_unix_blas_host;
 
 const CblasRowMajor: c_int = 101;
 const CblasNoTrans: c_int = 111;
@@ -52,7 +55,7 @@ const BlasSymbols = struct {
 var init_state: std.atomic.Value(u8) = .init(0); // 0 = uninit, 1 = loading, 2 = ready
 var cached_syms: BlasSymbols = .{};
 
-fn tryBindLinuxBlas(handle: *anyopaque, name: []const u8) bool {
+fn tryBindUnixBlas(handle: *anyopaque, name: []const u8) bool {
     const sg = lookup(SgemmFn, handle, "cblas_sgemm") orelse return false;
     const dg = lookup(DgemmFn, handle, "cblas_dgemm") orelse return false;
     cached_syms = .{
@@ -92,8 +95,9 @@ fn loadBlas() *const BlasSymbols {
                     .vvsqrt = lookup(VForceF64Fn, handle, "vvsqrt"),
                 };
             }
-        } else if (comptime is_linux_native) {
-            const candidates = [_]struct { path: ?[*:0]const u8, label: []const u8 }{
+        } else if (comptime is_unix_blas_host) {
+            const Cand = struct { path: ?[*:0]const u8, label: []const u8 };
+            const candidates: []const Cand = if (comptime builtin.os.tag == .linux) &.{
                 .{ .path = "libopenblas.so.0", .label = "openblas" },
                 .{ .path = "/usr/lib/x86_64-linux-gnu/libopenblas.so.0", .label = "openblas" },
                 .{ .path = "/usr/lib/aarch64-linux-gnu/libopenblas.so.0", .label = "openblas" },
@@ -103,16 +107,24 @@ fn loadBlas() *const BlasSymbols {
                 .{ .path = "libblas.so.3", .label = "blas" },
                 .{ .path = "/usr/lib/x86_64-linux-gnu/libblas.so.3", .label = "blas" },
                 .{ .path = null, .label = "host-cblas" },
+            } else &.{
+                .{ .path = "libopenblas.so", .label = "openblas" },
+                .{ .path = "/usr/local/lib/libopenblas.so", .label = "openblas" },
+                .{ .path = "/usr/local/lib/libopenblas.so.0", .label = "openblas" },
+                .{ .path = "libopenblas.so.0", .label = "openblas" },
+                .{ .path = "/usr/local/lib/libblas.so", .label = "blas" },
+                .{ .path = "libblas.so", .label = "blas" },
+                .{ .path = null, .label = "host-cblas" },
             };
             for (candidates) |cand| {
                 if (std.c.dlopen(cand.path, .{ .LAZY = true })) |h| {
-                    if (tryBindLinuxBlas(h, cand.label)) break;
+                    if (tryBindUnixBlas(h, cand.label)) break;
                 }
             }
         }
         init_state.store(2, .release);
     } else {
-        while (init_state.load(.acquire) != 2) std.Thread.yield() catch {};
+        while (init_state.load(.acquire) != 2) std.atomic.spinLoopHint();
     }
     return &cached_syms;
 }

@@ -187,7 +187,7 @@ fn loadCudaRuntime() ?*const CudaRuntime {
             const cur = rt_init_state.load(.acquire);
             if (cur == 2) return &rt_cached;
             if (cur == 3) return null;
-            std.Thread.yield() catch {};
+            std.atomic.spinLoopHint();
         }
     }
 }

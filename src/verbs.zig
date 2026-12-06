@@ -518,6 +518,14 @@ fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
     // Fast 2-pass direct-indexed counting group for 8-bit (`i8`/`u8`) and small-range (`<= 4096`) `i32`/`sym`/`i64`
     if (len > 0) {
         if (try groupDirectFast(heap, hdr)) |dict_val| return dict_val;
+        if (hdr.rank == 1) {
+            switch (hdr.dtype) {
+                inline .i16, .i32, .i64, .f32, .f64, .sym => |dt| {
+                    return groupHashTyped(dt, heap, hdr);
+                },
+                else => {},
+            }
+        }
     }
 
     // O(N) counting path using canonical scalar key
@@ -613,6 +621,167 @@ fn groupDirectFast(heap: *Heap, hdr: *const ObjHeader) KError!?Value {
         inline .i32, .sym, .i64 => |dt| groupDirectTyped(heap, dt, 4096, hdr, false),
         else => null,
     };
+}
+
+/// Shared non-generic open-addressed `u64 -> u32` hash map (used by `groupHashTyped` and `dyadFind`).
+const FlatHashMapU64 = struct {
+    keys: []u64,
+    vals: []u32,
+    used: []u8,
+    count: usize = 0,
+
+    fn init(alloc: std.mem.Allocator, initial_hint: usize) KError!FlatHashMapU64 {
+        var cap: usize = 64;
+        while (cap < initial_hint * 2 and cap < 2048) cap <<= 1;
+        const keys = alloc.alloc(u64, cap) catch return error.OutOfMemory;
+        const vals = alloc.alloc(u32, cap) catch {
+            alloc.free(keys);
+            return error.OutOfMemory;
+        };
+        const used = alloc.alloc(u8, cap) catch {
+            alloc.free(vals);
+            alloc.free(keys);
+            return error.OutOfMemory;
+        };
+        @memset(used, 0);
+        return .{ .keys = keys, .vals = vals, .used = used };
+    }
+
+    fn deinit(self: *FlatHashMapU64, alloc: std.mem.Allocator) void {
+        alloc.free(self.keys);
+        alloc.free(self.vals);
+        alloc.free(self.used);
+    }
+
+    fn grow(self: *FlatHashMapU64, alloc: std.mem.Allocator) KError!void {
+        const new_cap = self.keys.len * 2;
+        const new_keys = alloc.alloc(u64, new_cap) catch return error.OutOfMemory;
+        const new_vals = alloc.alloc(u32, new_cap) catch {
+            alloc.free(new_keys);
+            return error.OutOfMemory;
+        };
+        const new_used = alloc.alloc(u8, new_cap) catch {
+            alloc.free(new_vals);
+            alloc.free(new_keys);
+            return error.OutOfMemory;
+        };
+        @memset(new_used, 0);
+        const new_mask = new_cap - 1;
+        for (0..self.keys.len) |si| {
+            if (self.used[si] != 0) {
+                const k = self.keys[si];
+                var slot = @as(usize, @truncate((k *% 0x9E3779B97F4A7C15) >> 32)) & new_mask;
+                while (new_used[slot] != 0) slot = (slot + 1) & new_mask;
+                new_used[slot] = 1;
+                new_keys[slot] = k;
+                new_vals[slot] = self.vals[si];
+            }
+        }
+        alloc.free(self.keys);
+        alloc.free(self.vals);
+        alloc.free(self.used);
+        self.keys = new_keys;
+        self.vals = new_vals;
+        self.used = new_used;
+    }
+
+    inline fn getOrPut(self: *FlatHashMapU64, alloc: std.mem.Allocator, k: u64, next_val: u32) KError!struct { val: u32, found: bool } {
+        if ((self.count + 1) * 10 >= self.keys.len * 7) try self.grow(alloc);
+        const mask = self.keys.len - 1;
+        var slot = @as(usize, @truncate((k *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+        while (true) {
+            if (self.used[slot] == 0) {
+                self.used[slot] = 1;
+                self.keys[slot] = k;
+                self.vals[slot] = next_val;
+                self.count += 1;
+                return .{ .val = next_val, .found = false };
+            }
+            if (self.keys[slot] == k) return .{ .val = self.vals[slot], .found = true };
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    inline fn get(self: *const FlatHashMapU64, k: u64) ?u32 {
+        const mask = self.keys.len - 1;
+        var slot = @as(usize, @truncate((k *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+        while (true) {
+            if (self.used[slot] == 0) return null;
+            if (self.keys[slot] == k) return self.vals[slot];
+            slot = (slot + 1) & mask;
+        }
+    }
+};
+
+/// Non-generic 2-pass flat-hash counting group (1 copy for all 6 numeric/sym dtypes — saves ~12 KB in Wasm).
+fn groupHashByKeys(heap: *Heap, dt: heap_mod.DType, src_bytes: []const u8, elem_size: usize, keys: []const u64) KError!Value {
+    const len = keys.len;
+    const row_gid = heap.backing.alloc(u32, len) catch return error.OutOfMemory;
+    defer heap.backing.free(row_gid);
+
+    var map = try FlatHashMapU64.init(heap.backing, len);
+    defer map.deinit(heap.backing);
+    var counts: std.ArrayListUnmanaged(u32) = .empty;
+    defer counts.deinit(heap.backing);
+    var first_idx: std.ArrayListUnmanaged(u32) = .empty;
+    defer first_idx.deinit(heap.backing);
+
+    for (keys, 0..) |k, i| {
+        const next_id: u32 = @intCast(counts.items.len);
+        const res = try map.getOrPut(heap.backing, k, next_id);
+        row_gid[i] = res.val;
+        if (!res.found) {
+            try counts.append(heap.backing, 1);
+            try first_idx.append(heap.backing, @intCast(i));
+        } else {
+            counts.items[res.val] += 1;
+        }
+    }
+
+    const n_unique = counts.items.len;
+    const keys_val = try array_mod.initDense(heap, dt, n_unique);
+    errdefer heap.release(keys_val);
+    const kd: *DenseHeader = @fieldParentPtr("header", keys_val.asObj());
+    const key_dst = kd.rawBytes()[heap_mod.dense_payload_offset .. heap_mod.dense_payload_offset + n_unique * elem_size];
+    for (first_idx.items, 0..) |fi, gi| {
+        const off = @as(usize, fi) * elem_size;
+        @memcpy(key_dst[gi * elem_size .. (gi + 1) * elem_size], src_bytes[off .. off + elem_size]);
+    }
+
+    const vals_val = try array_mod.initDense(heap, .val, n_unique);
+    errdefer heap.release(vals_val);
+    const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals_val.asObj())).payloadMut(.val);
+    @memset(vslots, Value.nil());
+
+    const bucket_ptrs = heap.backing.alloc([*]i32, n_unique) catch return error.OutOfMemory;
+    defer heap.backing.free(bucket_ptrs);
+    for (0..n_unique) |g| {
+        const b = try array_mod.initDense(heap, .i32, counts.items[g]);
+        vslots[g] = b;
+        bucket_ptrs[g] = @as(*DenseHeader, @fieldParentPtr("header", b.asObj())).payloadMut(.i32).ptr;
+        counts.items[g] = 0; // reuse as write cursor
+    }
+
+    for (row_gid, 0..) |gid, i| {
+        const cur = &counts.items[gid];
+        bucket_ptrs[gid][cur.*] = @intCast(i);
+        cur.* += 1;
+    }
+
+    const d = try heap.allocDict(keys_val, vals_val);
+    heap.release(keys_val);
+    heap.release(vals_val);
+    return Value.obj(&d.header);
+}
+
+fn groupHashTyped(comptime dt: heap_mod.DType, heap: *Heap, hdr: *const ObjHeader) KError!Value {
+    const dense = try array_mod.ensureDense(heap, @constCast(hdr));
+    defer heap.releaseHeader(&dense.header);
+    const src = dense.payloadConst(dt);
+    const keys = heap.backing.alloc(u64, src.len) catch return error.OutOfMemory;
+    defer heap.backing.free(keys);
+    for (src, keys) |x, *k| k.* = canonicalUniqueBits(dt, x);
+    return groupHashByKeys(heap, dt, std.mem.sliceAsBytes(src), @sizeOf(dt.ElemType()), keys);
 }
 
 fn groupDirectTyped(
@@ -1146,6 +1315,16 @@ fn monadUnique(heap: *Heap, rhs: Value) KError!Value {
         }
     }
 
+    // Typed numeric / sym fast path: small-range bitset (zero hashing) or flat open-addressed table (zero Value boxing)
+    switch (hdr.dtype) {
+        inline .i16, .i32, .i64, .f32, .f64, .sym => |dt| {
+            if (hdr.rank == 1) {
+                return uniqueTyped(dt, heap, hdr);
+            }
+        },
+        else => {},
+    }
+
     var map: std.AutoHashMapUnmanaged(u64, void) = .empty;
     defer map.deinit(heap.backing);
     var out_items: std.ArrayListUnmanaged(Value) = .empty;
@@ -1185,6 +1364,162 @@ fn monadUnique(heap: *Heap, rhs: Value) KError!Value {
     const od: *DenseHeader = @fieldParentPtr("header", out.asObj());
     for (out_items.items, od.payloadMut(.val)) |it, *dst| dst.* = heap.retain(it);
     return table_mod.tightenList(heap, out);
+}
+
+inline fn canonicalUniqueBits(comptime dt: DType, x: dt.ElemType()) u64 {
+    return switch (dt) {
+        .i16 => @as(u64, @as(u16, @bitCast(x))),
+        .i32 => @as(u64, @as(u32, @bitCast(x))),
+        .i64 => @bitCast(x),
+        .sym => @as(u64, x),
+        .f32 => blk: {
+            if (std.math.isNan(x)) break :blk 0x7fc0_0000;
+            if (x == 0.0) break :blk 0;
+            break :blk @as(u64, @as(u32, @bitCast(x)));
+        },
+        .f64 => blk: {
+            if (std.math.isNan(x)) break :blk 0x7ff8_0000_0000_0000;
+            if (x == 0.0) break :blk 0;
+            break :blk @bitCast(x);
+        },
+        else => @compileError("unsupported dtype in canonicalUniqueBits"),
+    };
+}
+
+const FlatHashSetU64 = struct {
+    keys: []u64,
+    used: []u8,
+    count: usize = 0,
+
+    fn init(alloc: std.mem.Allocator, initial_hint: usize) KError!FlatHashSetU64 {
+        var cap: usize = 64;
+        while (cap < initial_hint * 2 and cap < 1024) cap <<= 1;
+        const keys = alloc.alloc(u64, cap) catch return error.OutOfMemory;
+        const used = alloc.alloc(u8, cap) catch {
+            alloc.free(keys);
+            return error.OutOfMemory;
+        };
+        @memset(used, 0);
+        return .{ .keys = keys, .used = used };
+    }
+
+    fn deinit(self: *FlatHashSetU64, alloc: std.mem.Allocator) void {
+        alloc.free(self.keys);
+        alloc.free(self.used);
+    }
+
+    fn grow(self: *FlatHashSetU64, alloc: std.mem.Allocator) KError!void {
+        const new_cap = self.keys.len * 2;
+        const new_keys = alloc.alloc(u64, new_cap) catch return error.OutOfMemory;
+        const new_used = alloc.alloc(u8, new_cap) catch {
+            alloc.free(new_keys);
+            return error.OutOfMemory;
+        };
+        @memset(new_used, 0);
+        const new_mask = new_cap - 1;
+        for (0..self.keys.len) |si| {
+            if (self.used[si] != 0) {
+                const k = self.keys[si];
+                var slot = @as(usize, @truncate((k *% 0x9E3779B97F4A7C15) >> 32)) & new_mask;
+                while (new_used[slot] != 0) slot = (slot + 1) & new_mask;
+                new_used[slot] = 1;
+                new_keys[slot] = k;
+            }
+        }
+        alloc.free(self.keys);
+        alloc.free(self.used);
+        self.keys = new_keys;
+        self.used = new_used;
+    }
+
+    /// Inserts `k` if absent; returns `true` if newly inserted.
+    inline fn insert(self: *FlatHashSetU64, alloc: std.mem.Allocator, k: u64) KError!bool {
+        if ((self.count + 1) * 10 >= self.keys.len * 7) try self.grow(alloc);
+        const mask = self.keys.len - 1;
+        var slot = @as(usize, @truncate((k *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+        while (true) {
+            if (self.used[slot] == 0) {
+                self.used[slot] = 1;
+                self.keys[slot] = k;
+                self.count += 1;
+                return true;
+            }
+            if (self.keys[slot] == k) return false;
+            slot = (slot + 1) & mask;
+        }
+    }
+};
+
+fn uniqueByKeys(heap: *Heap, dt: DType, src_bytes: []const u8, elem_size: usize, keys: []const u64) KError!Value {
+    var set = try FlatHashSetU64.init(heap.backing, keys.len);
+    defer set.deinit(heap.backing);
+    var kept: std.ArrayListUnmanaged(u32) = .empty;
+    defer kept.deinit(heap.backing);
+    try kept.ensureTotalCapacity(heap.backing, @min(keys.len, 64));
+
+    for (keys, 0..) |k, i| {
+        if (try set.insert(heap.backing, k)) {
+            try kept.append(heap.backing, @intCast(i));
+        }
+    }
+    const out = try array_mod.initDense(heap, dt, kept.items.len);
+    const od: *DenseHeader = @fieldParentPtr("header", out.asObj());
+    const dst = od.rawBytes()[heap_mod.dense_payload_offset .. heap_mod.dense_payload_offset + kept.items.len * elem_size];
+    for (kept.items, 0..) |fi, oi| {
+        const off = @as(usize, fi) * elem_size;
+        @memcpy(dst[oi * elem_size .. (oi + 1) * elem_size], src_bytes[off .. off + elem_size]);
+    }
+    return out;
+}
+
+fn uniqueTyped(comptime dt: DType, heap: *Heap, hdr: *const ObjHeader) KError!Value {
+    const T = dt.ElemType();
+    const dense = try array_mod.ensureDense(heap, @constCast(hdr));
+    defer heap.releaseHeader(&dense.header);
+    const src = dense.payloadConst(dt);
+    const len = src.len;
+    if (len == 0) return array_mod.initDense(heap, dt, 0);
+
+    // O(N) bitset path for small-range integer / sym arrays (span <= 65536 => <= 8 KiB L1 bitset, native i64 math)
+    if (comptime (dt == .i16 or dt == .i32 or dt == .i64 or dt == .sym)) {
+        var lo: i64 = src[0];
+        var hi: i64 = src[0];
+        for (src[1..]) |x| {
+            const v: i64 = x;
+            if (v < lo) lo = v;
+            if (v > hi) hi = v;
+        }
+        const diff_opt = std.math.sub(i64, hi, lo) catch null;
+        if (diff_opt) |diff_i64| {
+            if (diff_i64 <= 65536) {
+                const nbits: usize = @intCast(diff_i64 + 1);
+                const nwords: usize = (nbits + 63) >> 6;
+                var stack_words: [1025]u64 = undefined;
+                const words = stack_words[0..nwords];
+                @memset(words, 0);
+
+                var out_buf: std.ArrayListUnmanaged(T) = .empty;
+                defer out_buf.deinit(heap.backing);
+                try out_buf.ensureTotalCapacity(heap.backing, @min(len, nbits));
+                for (src) |x| {
+                    const off: usize = @intCast(@as(i64, x) - lo);
+                    const w = &words[off >> 6];
+                    const bit: u64 = @as(u64, 1) << @intCast(off & 63);
+                    if ((w.* & bit) == 0) {
+                        w.* |= bit;
+                        out_buf.appendAssumeCapacity(x);
+                    }
+                }
+                return array_mod.fromSlice(heap, dt, out_buf.items);
+            }
+        }
+    }
+
+    // Shared non-generic flat open-addressed hash table over raw canonical bit keys
+    const keys = heap.backing.alloc(u64, len) catch return error.OutOfMemory;
+    defer heap.backing.free(keys);
+    for (src, keys) |x, *k| k.* = canonicalUniqueBits(dt, x);
+    return uniqueByKeys(heap, dt, std.mem.sliceAsBytes(src), @sizeOf(T), keys);
 }
 
 fn monadNot(vm: *Vm, rhs: Value) KError!Value {
@@ -1270,6 +1605,64 @@ fn monadIsNull(heap: *Heap, rhs: Value) KError!Value {
     if (!isArray(rhs)) return Value.fromBool(isScalarNull(rhs));
     const hdr = rhs.asObj();
     const len = array_mod.arrayLen(hdr);
+    // `.bit`/`.i8`/`.i16`/`.i32` cannot represent `int_null` (`minInt(i64)`) -> all-zero `.bit` in O(1) memset!
+    switch (hdr.dtype) {
+        .bit, .i8, .i16, .i32 => return array_mod.initDense(heap, .bit, len),
+        .u8 => return kernels.compareArrayScalar(heap, .equal, hdr, Value.char(' '), false),
+        .i64 => {
+            const null_v = try heap.intValue(value_mod.int_null);
+            defer heap.release(null_v);
+            return kernels.compareArrayScalar(heap, .equal, hdr, null_v, false);
+        },
+        .f32, .f64 => |dt_tag| {
+            const out = try array_mod.initDense(heap, .bit, len);
+            errdefer heap.release(out);
+            const words = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.bit);
+            switch (dt_tag) {
+                inline .f32, .f64 => |dt| {
+                    if (array_mod.contiguousSlice(dt, hdr)) |src| {
+                        const T = dt.ElemType();
+                        const lanes = if (dt == .f64) 4 else 8;
+                        const Vec = @Vector(lanes, T);
+                        const MaskInt = if (dt == .f64) u4 else u8;
+                        var w_idx: usize = 0;
+                        var i: usize = 0;
+                        while (i + 64 <= len) : ({
+                            i += 64;
+                            w_idx += 1;
+                        }) {
+                            var word: u64 = 0;
+                            var sub: usize = 0;
+                            while (sub < 64) : (sub += lanes) {
+                                const v: Vec = src[i + sub ..][0..lanes].*;
+                                const bits: MaskInt = @bitCast(v != v);
+                                word |= @as(u64, bits) << @intCast(sub);
+                            }
+                            words[w_idx] = word;
+                        }
+                        while (i < len) : (i += 1) {
+                            if (src[i] != src[i]) array_mod.bitSet(words, i, true);
+                        }
+                        return out;
+                    }
+                },
+                else => unreachable,
+            }
+            heap.release(out);
+        },
+        .sym => {
+            if (array_mod.contiguousSlice(.sym, hdr)) |src| {
+                const out = try array_mod.initDense(heap, .bit, len);
+                errdefer heap.release(out);
+                const words = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.bit);
+                for (src, 0..) |s, i| {
+                    if (s == 0) array_mod.bitSet(words, i, true);
+                }
+                return out;
+            }
+        },
+        else => {},
+    }
     const out = try array_mod.initDense(heap, .bit, len);
     errdefer heap.release(out);
     const words = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.bit);
@@ -2126,6 +2519,10 @@ fn dyadConcat(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
     if (!l_arr and r_arr) {
         const rh = rhs.asObj();
         const rlen = array_mod.arrayLen(rh);
+        // Fast zero-boxing typed prepend (`scalar , typed_array`, e.g. `0,1_x`)
+        if (rh.rank == 1) {
+            if (try prependTypedFast(heap, lhs, rh, rlen)) |fast_out| return fast_out;
+        }
         const out = try array_mod.initDense(heap, .val, rlen + 1);
         errdefer heap.release(out);
         const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
@@ -2142,6 +2539,70 @@ fn dyadConcat(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
     slots[0] = heap.retain(lhs);
     slots[1] = heap.retain(rhs);
     return table_mod.tightenList(heap, out);
+}
+
+fn prependTypedFast(heap: *Heap, scalar: Value, rh: *const ObjHeader, rlen: usize) KError!?Value {
+    var raw: [8]u8 = undefined;
+    var elem_size: usize = 0;
+    switch (rh.dtype) {
+        .i8 => {
+            if (!scalar.isInt()) return null;
+            const sv = std.math.cast(i8, scalar.asInt()) orelse return null;
+            raw[0] = @bitCast(sv);
+            elem_size = 1;
+        },
+        .i16 => {
+            if (!scalar.isInt()) return null;
+            const sv = std.math.cast(i16, scalar.asInt()) orelse return null;
+            @memcpy(raw[0..2], std.mem.asBytes(&sv));
+            elem_size = 2;
+        },
+        .i32 => {
+            if (!scalar.isInt()) return null;
+            const sv = std.math.cast(i32, scalar.asInt()) orelse return null;
+            @memcpy(raw[0..4], std.mem.asBytes(&sv));
+            elem_size = 4;
+        },
+        .i64 => {
+            if (!scalar.isInt()) return null;
+            const sv = scalar.asInt();
+            @memcpy(raw[0..8], std.mem.asBytes(&sv));
+            elem_size = 8;
+        },
+        .f32 => {
+            if (!scalar.isFloat() and !scalar.isInt()) return null;
+            const sv: f32 = @floatCast(try scalarToF64(scalar));
+            @memcpy(raw[0..4], std.mem.asBytes(&sv));
+            elem_size = 4;
+        },
+        .f64 => {
+            if (!scalar.isFloat() and !scalar.isInt()) return null;
+            const sv: f64 = try scalarToF64(scalar);
+            @memcpy(raw[0..8], std.mem.asBytes(&sv));
+            elem_size = 8;
+        },
+        .u8 => {
+            if (!scalar.isChar()) return null;
+            raw[0] = scalar.asChar();
+            elem_size = 1;
+        },
+        .sym => {
+            if (!scalar.isSym()) return null;
+            const sv = scalar.asSym();
+            @memcpy(raw[0..4], std.mem.asBytes(&sv));
+            elem_size = 4;
+        },
+        else => return null,
+    }
+    const dense = try array_mod.ensureDense(heap, @constCast(rh));
+    defer heap.releaseHeader(&dense.header);
+    const out = try array_mod.initDense(heap, rh.dtype, rlen + 1);
+    const od: *DenseHeader = @fieldParentPtr("header", out.asObj());
+    const dst = od.rawBytes()[heap_mod.dense_payload_offset .. heap_mod.dense_payload_offset + (rlen + 1) * elem_size];
+    const src = dense.rawBytesConst()[heap_mod.dense_payload_offset .. heap_mod.dense_payload_offset + rlen * elem_size];
+    @memcpy(dst[0..elem_size], raw[0..elem_size]);
+    @memcpy(dst[elem_size..], src);
+    return out;
 }
 
 /// Dyadic `#`: take (`n#x`, `-n#x`), multi-dim reshape (`2 3#x`, `0N 3#x`, `2 0N#x`),
@@ -2630,6 +3091,25 @@ fn dyadCast(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
             const out = try array_mod.initDense(heap, .i32, len);
             errdefer heap.release(out);
             const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.i32);
+            switch (rh.dtype) {
+                inline .i8, .i16, .i32, .i64 => |dt| {
+                    if (array_mod.contiguousSlice(dt, rh)) |src| {
+                        for (src, dst) |v, *d| d.* = @intCast(v);
+                        return out;
+                    }
+                },
+                .u8 => if (array_mod.contiguousSlice(.u8, rh)) |src| {
+                    for (src, dst) |v, *d| d.* = @as(i32, @as(i8, @bitCast(v)));
+                    return out;
+                },
+                inline .f32, .f64 => |dt| {
+                    if (array_mod.contiguousSlice(dt, rh)) |src| {
+                        for (src, dst) |v, *d| d.* = @intFromFloat(v);
+                        return out;
+                    }
+                },
+                else => {},
+            }
             for (0..len) |i| {
                 const e = try array_mod.getElement(heap, rh, i);
                 defer heap.release(e);
@@ -2653,6 +3133,27 @@ fn dyadCast(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
             const out = try array_mod.initDense(heap, .f64, len);
             errdefer heap.release(out);
             const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.f64);
+            switch (rh.dtype) {
+                inline .i8, .i16, .i32 => |dt| {
+                    if (array_mod.contiguousSlice(dt, rh)) |src| {
+                        for (src, dst) |v, *d| d.* = @floatFromInt(v);
+                        return out;
+                    }
+                },
+                .i64 => if (array_mod.contiguousSlice(.i64, rh)) |src| {
+                    for (src, dst) |v, *d| d.* = if (v == value_mod.int_null) value_mod.floatNull() else @floatFromInt(v);
+                    return out;
+                },
+                .f32 => if (array_mod.contiguousSlice(.f32, rh)) |src| {
+                    for (src, dst) |v, *d| d.* = @floatCast(v);
+                    return out;
+                },
+                .f64 => if (array_mod.contiguousSlice(.f64, rh)) |src| {
+                    @memcpy(dst, src);
+                    return out;
+                },
+                else => {},
+            }
             for (0..len) |i| {
                 const e = try array_mod.getElement(heap, rh, i);
                 defer heap.release(e);
@@ -2674,6 +3175,19 @@ fn dyadCast(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
             const out = try array_mod.initDense(heap, .u8, len);
             errdefer heap.release(out);
             const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.u8);
+            switch (rh.dtype) {
+                .u8 => if (array_mod.contiguousSlice(.u8, rh)) |src| {
+                    @memcpy(dst, src);
+                    return out;
+                },
+                inline .i8, .i16, .i32, .i64 => |dt| {
+                    if (array_mod.contiguousSlice(dt, rh)) |src| {
+                        for (src, dst) |v, *d| d.* = @truncate(@as(u64, @bitCast(@as(i64, v))));
+                        return out;
+                    }
+                },
+                else => {},
+            }
             for (0..len) |i| {
                 const e = try array_mod.getElement(heap, rh, i);
                 defer heap.release(e);
@@ -2743,16 +3257,23 @@ fn dyadFind(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
         return out;
     }
     if (!isArray(rhs)) {
-        // Fast contiguous slice scan for typed numeric / char / sym arrays (returns `0N` on miss)
-        if (lh.dtype == .f64 and (rhs.isFloat() or rhs.isInt())) {
-            if (array_mod.contiguousSlice(.f64, lh)) |hay| {
-                const target = try scalarToF64(rhs);
-                if (std.math.isNan(target)) {
-                    for (hay, 0..) |x, i| if (std.math.isNan(x)) return heap.intValue(@intCast(i));
-                } else {
-                    for (hay, 0..) |x, i| if (x == target) return heap.intValue(@intCast(i));
-                }
-                return heap.intValue(value_mod.int_null);
+        // Portable 2x-unrolled `@Vector` scan for typed numeric / char / sym arrays (returns `0N` on miss)
+        if ((lh.dtype == .f64 or lh.dtype == .f32) and (rhs.isFloat() or rhs.isInt())) {
+            const target64 = try scalarToF64(rhs);
+            switch (lh.dtype) {
+                inline .f64, .f32 => |dt| {
+                    if (array_mod.contiguousSlice(dt, lh)) |hay| {
+                        const T = dt.ElemType();
+                        const target: T = @floatCast(target64);
+                        if (std.math.isNan(target)) {
+                            for (hay, 0..) |x, i| if (std.math.isNan(x)) return heap.intValue(@intCast(i));
+                        } else if (kernels.findScalarSimd(T, hay, target)) |idx| {
+                            return heap.intValue(@intCast(idx));
+                        }
+                        return heap.intValue(value_mod.int_null);
+                    }
+                },
+                else => unreachable,
             }
         }
         if (lh.dtype.isSignedInt() and rhs.isInt()) {
@@ -2762,7 +3283,11 @@ fn dyadFind(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
                     if (array_mod.contiguousSlice(dt, lh)) |hay| {
                         const T = dt.ElemType();
                         if (std.math.cast(T, target)) |t| {
-                            if (std.mem.indexOfScalar(T, hay, t)) |idx| return heap.intValue(@intCast(idx));
+                            const hit = if (comptime (dt == .i32 or dt == .i64))
+                                kernels.findScalarSimd(T, hay, t)
+                            else
+                                std.mem.indexOfScalar(T, hay, t);
+                            if (hit) |idx| return heap.intValue(@intCast(idx));
                         }
                         return heap.intValue(value_mod.int_null);
                     }
@@ -2808,6 +3333,70 @@ fn dyadFind(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
     const out = try array_mod.initDense(heap, .i64, rlen);
     errdefer heap.release(out);
     const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.i64);
+
+    // O(N + M) StringHashMap fast path for string-list lookup (`("a";"b") ? queries`)
+    if (lh.dtype == .val and rh.dtype == .val and llen >= 16 and rlen >= 8) {
+        if (array_mod.contiguousSlice(.val, lh)) |lslots| {
+            if (array_mod.contiguousSlice(.val, rh)) |rslots| {
+                var all_str = true;
+                for (lslots) |e| {
+                    if (!isArray(e) or e.asObj().dtype != .u8 or e.asObj().kind != .dense_array) {
+                        all_str = false;
+                        break;
+                    }
+                }
+                if (all_str) {
+                    var smap: std.StringHashMapUnmanaged(usize) = .empty;
+                    defer smap.deinit(heap.backing);
+                    try smap.ensureTotalCapacity(heap.backing, @intCast(llen));
+                    for (lslots, 0..) |e, i| {
+                        const bytes = @as(*const DenseHeader, @fieldParentPtr("header", e.asObj())).payloadConst(.u8);
+                        const gop = try smap.getOrPut(heap.backing, bytes);
+                        if (!gop.found_existing) gop.value_ptr.* = i;
+                    }
+                    for (rslots, 0..) |q, qi| {
+                        if (isArray(q) and q.asObj().dtype == .u8 and q.asObj().kind == .dense_array) {
+                            const qb = @as(*const DenseHeader, @fieldParentPtr("header", q.asObj())).payloadConst(.u8);
+                            dst[qi] = if (smap.get(qb)) |hit| @intCast(hit) else value_mod.int_null;
+                        } else {
+                            dst[qi] = value_mod.int_null;
+                        }
+                    }
+                    return out;
+                }
+            }
+        }
+    }
+
+    // O(N + M) canonical-key hash path for mixed numeric vector lookup (`i32 ? i64`, `f32 ? f64`, etc.)
+    if (lh.dtype.isNumeric() and rh.dtype.isNumeric() and llen >= 16 and rlen >= 8) {
+        var map = try FlatHashMapU64.init(heap.backing, llen);
+        defer map.deinit(heap.backing);
+        var all_keyed = true;
+        for (0..llen) |i| {
+            const e = try array_mod.getElement(heap, lh, i);
+            defer heap.release(e);
+            if (canonicalValueKey(e)) |k| {
+                _ = try map.getOrPut(heap.backing, k, @intCast(i));
+            } else {
+                all_keyed = false;
+                break;
+            }
+        }
+        if (all_keyed) {
+            for (0..rlen) |qi| {
+                const q = try array_mod.getElement(heap, rh, qi);
+                defer heap.release(q);
+                if (canonicalValueKey(q)) |k| {
+                    dst[qi] = if (map.get(k)) |hit| @as(i64, hit) else value_mod.int_null;
+                } else {
+                    dst[qi] = value_mod.int_null;
+                }
+            }
+            return out;
+        }
+    }
+
     for (0..rlen) |qi| {
         const q = try array_mod.getElement(heap, rh, qi);
         defer heap.release(q);
