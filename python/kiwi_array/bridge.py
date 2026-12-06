@@ -194,9 +194,9 @@ def _load_cdll(path: Path) -> ctypes.CDLL:
 def _maybe_hint_tpu_library() -> None:
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
         return
-    if os.environ.get("TPU_LIBRARY_PATH") or os.environ.get("PJRT_TPU_PATH"):
+    if os.environ.get("KIWI_TPU") in ("0", "false", "False"):
         return
-    if os.environ.get("KIWI_TPU", "0") in ("", "0", "false", "False"):
+    if os.environ.get("TPU_LIBRARY_PATH") or os.environ.get("PJRT_TPU_PATH"):
         return
     if not (os.path.exists("/dev/vfio/0") or os.path.exists("/dev/accel0") or os.environ.get("COLAB_TPU_ADDR") or os.environ.get("TPU_NAME")):
         return

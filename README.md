@@ -4,9 +4,9 @@
 
 # kiwi
 
-`kiwi` is a tiny k dialect using simd, metal, cuda, wasm.
+`kiwi` is a tiny k dialect using simd, metal, cuda, tpu, wasm.
 
-All-Zig runtime with zero external build dependencies: native SIMD (NEON/AVX2), Accelerate/Metal on macOS, dynamic OpenBLAS and CUDA/cuBLAS on Linux, native FreeBSD and OpenBSD support (OS futex work-stealing + dynamic OpenBLAS), and Wasm (SIMD128 + baseline).
+All-Zig runtime with zero external build dependencies: native SIMD (NEON/AVX2), Accelerate/Metal on macOS, dynamic OpenBLAS, CUDA/cuBLAS, and Cloud TPU (PJRT `libtpu.so`) on Linux, native FreeBSD and OpenBSD support (OS futex work-stealing + dynamic OpenBLAS), and Wasm (SIMD128 + baseline).
 
 ## Get Kiwi
 
@@ -22,7 +22,7 @@ pip install kiwi-array
 pip install "kiwi-array[jupyter]"
 ```
 
-Each `kiwi-array` wheel bundles the native `kiwi` CLI and `libkiwi_bridge` shared library (~600–850 KB).
+Each `kiwi-array` wheel bundles the native `kiwi` CLI and `libkiwi_bridge` shared library (~580–910 KB).
 
 Apple apps for iOS, iPadOS, macOS, and watchOS are available on the
 [App Store](https://apps.apple.com/app/kiwi-programming/id6761279677).

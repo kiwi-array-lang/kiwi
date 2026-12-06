@@ -96,7 +96,7 @@ const PJRT_Event_Await_Args = extern struct {
 };
 
 const PJRT_Client_Create_Args = extern struct {
-    struct_size: usize = structSize(@This(), "client"),
+    struct_size: usize = structSize(@This(), "kv_try_get_user_arg"),
     extension_start: ?*anyopaque = null,
     create_options: ?*const anyopaque = null,
     num_options: usize = 0,
@@ -105,6 +105,8 @@ const PJRT_Client_Create_Args = extern struct {
     kv_put_callback: ?*const anyopaque = null,
     kv_put_user_arg: ?*anyopaque = null,
     client: ?*PJRT_Client = null,
+    kv_try_get_callback: ?*const anyopaque = null,
+    kv_try_get_user_arg: ?*anyopaque = null,
 };
 
 const PJRT_Client_Destroy_Args = extern struct {
@@ -180,7 +182,7 @@ const PJRT_LoadedExecutable_Destroy_Args = extern struct {
 };
 
 const PJRT_ExecuteOptions = extern struct {
-    struct_size: usize = structSize(@This(), "num_non_donatable_input_indices"),
+    struct_size: usize = structSize(@This(), "num_custom_options"),
     extension_start: ?*anyopaque = null,
     send_callbacks: ?*anyopaque = null,
     recv_callbacks: ?*anyopaque = null,
@@ -189,6 +191,17 @@ const PJRT_ExecuteOptions = extern struct {
     launch_id: c_int = 0,
     non_donatable_input_indices: ?[*]const i64 = null,
     num_non_donatable_input_indices: usize = 0,
+    context: ?*anyopaque = null,
+    call_location: ?[*:0]const u8 = null,
+    num_tasks: usize = 0,
+    task_ids: ?[*]c_int = null,
+    incarnation_ids: ?[*]i64 = null,
+    multi_slice_config: ?*anyopaque = null,
+    use_major_to_minor_data_layout_for_callbacks: bool = false,
+    hlo_output_callbacks: ?*anyopaque = null,
+    num_hlo_output_callbacks: usize = 0,
+    custom_options: ?*const anyopaque = null,
+    num_custom_options: usize = 0,
 };
 
 const PJRT_LoadedExecutable_Execute_Args = extern struct {
@@ -210,11 +223,28 @@ const PJRT_Buffer_Destroy_Args = extern struct {
     buffer: ?*PJRT_Buffer = null,
 };
 
+const PJRT_Buffer_MemoryLayout_Tiled = extern struct {
+    struct_size: usize = structSize(@This(), "num_tiles"),
+    extension_start: ?*anyopaque = null,
+    minor_to_major: ?[*]const i64 = null,
+    minor_to_major_size: usize = 0,
+    tile_dims: ?[*]const i64 = null,
+    tile_dim_sizes: ?[*]const usize = null,
+    num_tiles: usize = 0,
+};
+
+const PJRT_Buffer_MemoryLayout = extern struct {
+    struct_size: usize = structSize(@This(), "type"),
+    extension_start: ?*anyopaque = null,
+    tiled: PJRT_Buffer_MemoryLayout_Tiled = .{},
+    type: c_int = 0, // PJRT_Buffer_MemoryLayout_Type_Tiled
+};
+
 const PJRT_Buffer_ToHostBuffer_Args = extern struct {
     struct_size: usize = structSize(@This(), "event"),
     extension_start: ?*anyopaque = null,
     src: ?*PJRT_Buffer = null,
-    host_layout: ?*anyopaque = null,
+    host_layout: ?*PJRT_Buffer_MemoryLayout = null,
     dst: ?*anyopaque = null,
     dst_size: usize = 0,
     event: ?*PJRT_Event = null,
@@ -482,7 +512,7 @@ pub fn emitStableHlo(buf: []u8, key: ExecKey) ![]u8 {
             try w.writeByte(if (trans_a) '0' else '1');
             try w.writeAll("] x [");
             try w.writeByte(if (trans_b) '1' else '0');
-            try w.writeAll("] : (");
+            try w.writeAll("], precision = [HIGH, HIGH] : (");
             try writeShapeType(w, a_r, a_c);
             try w.writeAll(", ");
             try writeShapeType(w, b_r, b_c);
@@ -541,7 +571,7 @@ fn tpuSyncHook(dense: *const DenseHeader) void {
     unlockResidency();
     if (entry_opt) |e| {
         const dst_ptr: [*]u8 = @constCast(dense.rawBytesConst() + heap_mod.dense_payload_offset);
-        _ = e.owner.copyToHost(e.buf, dst_ptr, e.bytes);
+        _ = e.owner.copyToHost(e.buf, dst_ptr, e.bytes, e.d1 != 0);
     }
     @constCast(&dense.header.flags).gpu_dirty = false;
 }
@@ -573,18 +603,15 @@ extern "c" fn access(path: [*:0]const u8, mode: c_int) c_int;
 
 fn tpuHardwarePresent() bool {
     if (comptime !is_tpu_host) return false;
-    // Experimental PJRT TPU backend: explicit opt-in via KIWI_TPU=1 or TPU_LIBRARY_PATH / PJRT_TPU_PATH
-    // until live-verified across Cloud TPU generations.
+    if (std.c.getenv("KIWI_TPU")) |v| {
+        if (v[0] == '0' and v[1] == 0) return false;
+    }
     if (std.c.getenv("TPU_LIBRARY_PATH") != null) return true;
     if (std.c.getenv("PJRT_TPU_PATH") != null) return true;
-    if (std.c.getenv("KIWI_TPU")) |v| {
-        if (v[0] != 0 and v[0] != '0') {
-            if (std.c.getenv("COLAB_TPU_ADDR") != null) return true;
-            if (std.c.getenv("TPU_NAME") != null) return true;
-            if (access("/dev/accel0", 0) == 0) return true;
-            if (access("/dev/vfio/0", 0) == 0) return true;
-        }
-    }
+    if (std.c.getenv("COLAB_TPU_ADDR") != null) return true;
+    if (std.c.getenv("TPU_NAME") != null) return true;
+    if (access("/dev/accel0", 0) == 0) return true;
+    if (access("/dev/vfio/0", 0) == 0) return true;
     return false;
 }
 
@@ -651,39 +678,32 @@ pub const TpuContext = struct {
         var create_args = PJRT_Client_Create_Args{};
         if (api.PJRT_Client_Create.?(&create_args)) |err| {
             destroyError(api, err);
-            _ = std.c.dlclose(handle);
+            // Never dlclose(libtpu.so): PJRT_Plugin_Initialize starts background threads.
             return null;
         }
-        const client = create_args.client orelse {
-            _ = std.c.dlclose(handle);
-            return null;
-        };
+        const client = create_args.client orelse return null;
 
         var dev_args = PJRT_Client_AddressableDevices_Args{ .client = client };
         if (api.PJRT_Client_AddressableDevices.?(&dev_args)) |err| {
             destroyError(api, err);
             var dargs = PJRT_Client_Destroy_Args{ .client = client };
             if (api.PJRT_Client_Destroy.?(&dargs)) |e2| destroyError(api, e2);
-            _ = std.c.dlclose(handle);
             return null;
         }
         if (dev_args.num_addressable_devices == 0 or dev_args.addressable_devices == null) {
             var dargs = PJRT_Client_Destroy_Args{ .client = client };
             if (api.PJRT_Client_Destroy.?(&dargs)) |e2| destroyError(api, e2);
-            _ = std.c.dlclose(handle);
             return null;
         }
         const device = dev_args.addressable_devices.?[0] orelse {
             var dargs = PJRT_Client_Destroy_Args{ .client = client };
             if (api.PJRT_Client_Destroy.?(&dargs)) |e2| destroyError(api, e2);
-            _ = std.c.dlclose(handle);
             return null;
         };
 
         const ctx = allocator.create(TpuContext) catch {
             var dargs = PJRT_Client_Destroy_Args{ .client = client };
             if (api.PJRT_Client_Destroy.?(&dargs)) |e2| destroyError(api, e2);
-            _ = std.c.dlclose(handle);
             return null;
         };
         ctx.* = .{
@@ -832,9 +852,20 @@ pub const TpuContext = struct {
         if (self.api.PJRT_Buffer_Destroy.?(&args)) |err| destroyError(self.api, err);
     }
 
-    fn copyToHost(self: *TpuContext, buf: *PJRT_Buffer, dst: [*]u8, bytes: usize) bool {
+    fn copyToHost(self: *TpuContext, buf: *PJRT_Buffer, dst: [*]u8, bytes: usize, is_2d: bool) bool {
+        // Request explicit row-major host layout for 2D buffers (minor_to_major = [1, 0])
+        // so XLA unpacks TPU tiled/column-major device layouts into contiguous C order.
+        const m2m_2d = [_]i64{ 1, 0 };
+        var layout = PJRT_Buffer_MemoryLayout{
+            .tiled = .{
+                .minor_to_major = &m2m_2d,
+                .minor_to_major_size = m2m_2d.len,
+            },
+            .type = 0,
+        };
         var args = PJRT_Buffer_ToHostBuffer_Args{
             .src = buf,
+            .host_layout = if (is_2d) &layout else null,
             .dst = dst,
             .dst_size = bytes,
         };
@@ -1021,7 +1052,7 @@ pub const TpuContext = struct {
         const out_buf = self.executeOne(exec, &.{a_buf}) orelse return null;
         defer self.destroyBuffer(out_buf);
         var host_val: f32 = 0;
-        if (!self.copyToHost(out_buf, std.mem.asBytes(&host_val).ptr, @sizeOf(f32))) return null;
+        if (!self.copyToHost(out_buf, std.mem.asBytes(&host_val).ptr, @sizeOf(f32), false)) return null;
         return host_val;
     }
 
@@ -1072,9 +1103,13 @@ test "PJRT ABI layout and StableHLO emitter" {
         try std.testing.expectEqual(@as(usize, 504), @offsetOf(PJRT_Api, "PJRT_Buffer_Destroy"));
         try std.testing.expectEqual(@as(usize, 600), @offsetOf(PJRT_Api, "PJRT_Buffer_ToHostBuffer"));
 
+        try std.testing.expectEqual(@as(usize, 88), structSize(PJRT_Client_Create_Args, "kv_try_get_user_arg"));
         try std.testing.expectEqual(@as(usize, 56), structSize(PJRT_Client_Compile_Args, "executable"));
         try std.testing.expectEqual(@as(usize, 120), structSize(PJRT_Client_BufferFromHostBuffer_Args, "buffer"));
+        try std.testing.expectEqual(@as(usize, 160), structSize(PJRT_ExecuteOptions, "num_custom_options"));
         try std.testing.expectEqual(@as(usize, 80), structSize(PJRT_LoadedExecutable_Execute_Args, "execute_device"));
+        try std.testing.expectEqual(@as(usize, 56), structSize(PJRT_Buffer_MemoryLayout_Tiled, "num_tiles"));
+        try std.testing.expectEqual(@as(usize, 76), structSize(PJRT_Buffer_MemoryLayout, "type"));
         try std.testing.expectEqual(@as(usize, 56), structSize(PJRT_Buffer_ToHostBuffer_Args, "event"));
     }
 
