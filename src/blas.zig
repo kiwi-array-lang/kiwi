@@ -1,5 +1,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
+const morsel_mod = @import("morsel.zig");
+const MorselPool = morsel_mod.MorselPool;
 
 pub const is_apple_native: bool = switch (builtin.os.tag) {
     .macos, .ios, .watchos, .tvos, .visionos => builtin.cpu.arch != .wasm32,
@@ -350,14 +352,32 @@ pub fn matmul(
     out: []T,
     ldc: usize,
 ) void {
+    matmulWithPool(T, null, m, n, k, a, lda, trans_a, b, ldb, trans_b, out, ldc);
+}
+
+pub fn matmulWithPool(
+    comptime T: type,
+    pool: ?*MorselPool,
+    m: usize,
+    n: usize,
+    k: usize,
+    a: []const T,
+    lda: usize,
+    trans_a: bool,
+    b: []const T,
+    ldb: usize,
+    trans_b: bool,
+    out: []T,
+    ldc: usize,
+) void {
     if (m == 0 or n == 0) return;
     if (k == 0) {
         for (0..m) |row| @memset(out[row * ldc .. row * ldc + n], 0);
         return;
     }
 
+    const ops = std.math.mul(usize, std.math.mul(usize, m, n) catch std.math.maxInt(usize), k) catch std.math.maxInt(usize);
     if (comptime has_cblas_host) {
-        const ops = std.math.mul(usize, std.math.mul(usize, m, n) catch std.math.maxInt(usize), k) catch std.math.maxInt(usize);
         const max_cint: usize = std.math.maxInt(c_int);
         if (ops >= matmul_blas_min_ops and m <= max_cint and n <= max_cint and k <= max_cint and lda <= max_cint and ldb <= max_cint and ldc <= max_cint) {
             const syms = loadBlas();
@@ -377,7 +397,47 @@ pub fn matmul(
         }
     }
 
-    matmulSimd(T, m, n, k, a, lda, trans_a, b, ldb, trans_b, out, ldc);
+    if (comptime morsel_mod.supported) {
+        if (pool) |p| {
+            if (m >= 16 and ops >= 65_536) {
+                const Ctx = struct {
+                    n: usize,
+                    k: usize,
+                    a: []const T,
+                    lda: usize,
+                    trans_a: bool,
+                    b: []const T,
+                    ldb: usize,
+                    trans_b: bool,
+                    out: []T,
+                    ldc: usize,
+                };
+                const worker = struct {
+                    fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                        matmulSimdRows(T, r.start, r.end, c.n, c.k, c.a, c.lda, c.trans_a, c.b, c.ldb, c.trans_b, c.out, c.ldc);
+                    }
+                }.run;
+                // Align morsel grain to 4-row micro-panels so every worker stays register-blocked.
+                const raw_grain = @max(@as(usize, 4), (m + 15) / 16);
+                const grain = ((raw_grain + 3) / 4) * 4;
+                _ = p.run(m, grain, 8, Ctx{
+                    .n = n,
+                    .k = k,
+                    .a = a,
+                    .lda = lda,
+                    .trans_a = trans_a,
+                    .b = b,
+                    .ldb = ldb,
+                    .trans_b = trans_b,
+                    .out = out,
+                    .ldc = ldc,
+                }, worker);
+                return;
+            }
+        }
+    }
+
+    matmulSimdRows(T, 0, m, n, k, a, lda, trans_a, b, ldb, trans_b, out, ldc);
 }
 
 pub fn matmulSimd(
@@ -394,12 +454,74 @@ pub fn matmulSimd(
     out: []T,
     ldc: usize,
 ) void {
+    matmulSimdRows(T, 0, m, n, k, a, lda, trans_a, b, ldb, trans_b, out, ldc);
+}
+
+fn matmulSimdRows(
+    comptime T: type,
+    row_start: usize,
+    row_end: usize,
+    n: usize,
+    k: usize,
+    a: []const T,
+    lda: usize,
+    trans_a: bool,
+    b: []const T,
+    ldb: usize,
+    trans_b: bool,
+    out: []T,
+    ldc: usize,
+) void {
     const lanes = 32 / @sizeOf(T);
     const Vec = @Vector(lanes, T);
 
-    // Fast path: A normal, B transposed -> each output cell is a contiguous dot product!
+    // Fast path 1: A normal, B transposed -> 4-row batched contiguous dot products on native (4x reuse of B rows).
+    // Keep compact 1-row loop on wasm32 (`ReleaseSmall`) to avoid v128 local spills and binary growth.
     if (!trans_a and trans_b) {
-        for (0..m) |i| {
+        var i = row_start;
+        if (comptime builtin.cpu.arch != .wasm32) {
+            while (i + 4 <= row_end) : (i += 4) {
+                const a0 = a[(i + 0) * lda ..][0..k];
+                const a1 = a[(i + 1) * lda ..][0..k];
+                const a2 = a[(i + 2) * lda ..][0..k];
+                const a3 = a[(i + 3) * lda ..][0..k];
+                const c0 = out[(i + 0) * ldc ..][0..n];
+                const c1 = out[(i + 1) * ldc ..][0..n];
+                const c2 = out[(i + 2) * ldc ..][0..n];
+                const c3 = out[(i + 3) * ldc ..][0..n];
+                for (0..n) |j| {
+                    const br = b[j * ldb ..][0..k];
+                    var v0: Vec = @splat(0);
+                    var v1: Vec = @splat(0);
+                    var v2: Vec = @splat(0);
+                    var v3: Vec = @splat(0);
+                    var p: usize = 0;
+                    while (p + lanes <= k) : (p += lanes) {
+                        const bv: Vec = br[p..][0..lanes].*;
+                        v0 = @mulAdd(Vec, a0[p..][0..lanes].*, bv, v0);
+                        v1 = @mulAdd(Vec, a1[p..][0..lanes].*, bv, v1);
+                        v2 = @mulAdd(Vec, a2[p..][0..lanes].*, bv, v2);
+                        v3 = @mulAdd(Vec, a3[p..][0..lanes].*, bv, v3);
+                    }
+                    var s0: T = @reduce(.Add, v0);
+                    var s1: T = @reduce(.Add, v1);
+                    var s2: T = @reduce(.Add, v2);
+                    var s3: T = @reduce(.Add, v3);
+                    while (p < k) : (p += 1) {
+                        const bv = br[p];
+                        s0 = @mulAdd(T, a0[p], bv, s0);
+                        s1 = @mulAdd(T, a1[p], bv, s1);
+                        s2 = @mulAdd(T, a2[p], bv, s2);
+                        s3 = @mulAdd(T, a3[p], bv, s3);
+                    }
+                    c0[j] = s0;
+                    c1[j] = s1;
+                    c2[j] = s2;
+                    c3[j] = s3;
+                }
+            }
+        }
+        while (i < row_end) : (i += 1) {
             const a_row = a[i * lda .. i * lda + k];
             const c_row = out[i * ldc .. i * ldc + n];
             for (0..n) |j| {
@@ -410,24 +532,90 @@ pub fn matmulSimd(
         return;
     }
 
-    // Fast path: A normal, B normal -> saxpy/daxpy over contiguous rows of B & C.
+    // Fast path 2: A normal, B normal -> L1-tiled (bk=32, bn=64) + 4-row register-blocked FMA on native;
+    // compact 1-row saxpy/daxpy on wasm32 (`ReleaseSmall`).
     if (!trans_a and !trans_b) {
-        for (0..m) |i| {
-            const c_row = out[i * ldc .. i * ldc + n];
-            @memset(c_row, 0);
-            const a_row = a[i * lda .. i * lda + k];
-            for (0..k) |p| {
-                const a_val = a_row[p];
-                const a_vec: Vec = @splat(a_val);
-                const b_row = b[p * ldb .. p * ldb + n];
-                var j: usize = 0;
-                while (j + lanes <= n) : (j += lanes) {
-                    const bv: Vec = b_row[j..][0..lanes].*;
-                    const cv: Vec = c_row[j..][0..lanes].*;
-                    c_row[j..][0..lanes].* = @mulAdd(Vec, a_vec, bv, cv);
+        if (comptime builtin.cpu.arch == .wasm32) {
+            for (row_start..row_end) |i| {
+                const c_row = out[i * ldc .. i * ldc + n];
+                @memset(c_row, 0);
+                const a_row = a[i * lda .. i * lda + k];
+                for (0..k) |p| {
+                    const a_val = a_row[p];
+                    const a_vec: Vec = @splat(a_val);
+                    const b_row = b[p * ldb .. p * ldb + n];
+                    var j: usize = 0;
+                    while (j + lanes <= n) : (j += lanes) {
+                        const bv: Vec = b_row[j..][0..lanes].*;
+                        const cv: Vec = c_row[j..][0..lanes].*;
+                        c_row[j..][0..lanes].* = @mulAdd(Vec, a_vec, bv, cv);
+                    }
+                    while (j < n) : (j += 1) {
+                        c_row[j] = @mulAdd(T, a_val, b_row[j], c_row[j]);
+                    }
                 }
-                while (j < n) : (j += 1) {
-                    c_row[j] = @mulAdd(T, a_val, b_row[j], c_row[j]);
+            }
+            return;
+        }
+        for (row_start..row_end) |r| @memset(out[r * ldc .. r * ldc + n], 0);
+        const bk: usize = 32;
+        const bn: usize = 64;
+        var p0: usize = 0;
+        while (p0 < k) : (p0 += bk) {
+            const p1 = @min(k, p0 + bk);
+            var j0: usize = 0;
+            while (j0 < n) : (j0 += bn) {
+                const j1 = @min(n, j0 + bn);
+                var i = row_start;
+                while (i + 4 <= row_end) : (i += 4) {
+                    const c0 = out[(i + 0) * ldc ..];
+                    const c1 = out[(i + 1) * ldc ..];
+                    const c2 = out[(i + 2) * ldc ..];
+                    const c3 = out[(i + 3) * ldc ..];
+                    for (p0..p1) |p| {
+                        const a0: Vec = @splat(a[(i + 0) * lda + p]);
+                        const a1: Vec = @splat(a[(i + 1) * lda + p]);
+                        const a2: Vec = @splat(a[(i + 2) * lda + p]);
+                        const a3: Vec = @splat(a[(i + 3) * lda + p]);
+                        const b_row = b[p * ldb ..];
+                        var j = j0;
+                        while (j + lanes <= j1) : (j += lanes) {
+                            const bv: Vec = b_row[j..][0..lanes].*;
+                            c0[j..][0..lanes].* = @mulAdd(Vec, a0, bv, c0[j..][0..lanes].*);
+                            c1[j..][0..lanes].* = @mulAdd(Vec, a1, bv, c1[j..][0..lanes].*);
+                            c2[j..][0..lanes].* = @mulAdd(Vec, a2, bv, c2[j..][0..lanes].*);
+                            c3[j..][0..lanes].* = @mulAdd(Vec, a3, bv, c3[j..][0..lanes].*);
+                        }
+                        if (j < j1) {
+                            const s0 = a[(i + 0) * lda + p];
+                            const s1 = a[(i + 1) * lda + p];
+                            const s2 = a[(i + 2) * lda + p];
+                            const s3 = a[(i + 3) * lda + p];
+                            while (j < j1) : (j += 1) {
+                                const bv = b_row[j];
+                                c0[j] = @mulAdd(T, s0, bv, c0[j]);
+                                c1[j] = @mulAdd(T, s1, bv, c1[j]);
+                                c2[j] = @mulAdd(T, s2, bv, c2[j]);
+                                c3[j] = @mulAdd(T, s3, bv, c3[j]);
+                            }
+                        }
+                    }
+                }
+                while (i < row_end) : (i += 1) {
+                    const c_row = out[i * ldc ..];
+                    for (p0..p1) |p| {
+                        const a_val = a[i * lda + p];
+                        const a_vec: Vec = @splat(a_val);
+                        const b_row = b[p * ldb ..];
+                        var j = j0;
+                        while (j + lanes <= j1) : (j += lanes) {
+                            const bv: Vec = b_row[j..][0..lanes].*;
+                            c_row[j..][0..lanes].* = @mulAdd(Vec, a_vec, bv, c_row[j..][0..lanes].*);
+                        }
+                        while (j < j1) : (j += 1) {
+                            c_row[j] = @mulAdd(T, a_val, b_row[j], c_row[j]);
+                        }
+                    }
                 }
             }
         }
@@ -435,7 +623,7 @@ pub fn matmulSimd(
     }
 
     // General transposed-A path.
-    for (0..m) |i| {
+    for (row_start..row_end) |i| {
         const c_row = out[i * ldc .. i * ldc + n];
         for (0..n) |j| {
             var sum: T = 0;
@@ -483,6 +671,61 @@ test "pure-Zig dlopen Accelerate BLAS matches SIMD dot and matmul for f32 and f6
         matmul(T, m, cols, k, mat_a, k, false, mat_b, k, true, c_blas, cols);
         matmulSimd(T, m, cols, k, mat_a, k, false, mat_b, k, true, c_simd, cols);
         for (c_blas, c_simd) |x, y| try std.testing.expectApproxEqAbs(y, x, 1e-2);
+    }
+}
+
+test "tiled and parallel matmulSimd matches naive oracle on odd shapes (normal and transposed B)" {
+    const pool: ?*MorselPool = if (comptime morsel_mod.supported) try MorselPool.init(std.testing.allocator, 4) else null;
+    defer if (pool) |p| p.deinit(std.testing.allocator);
+
+    inline for (.{ f32, f64 }) |T| {
+        const m: usize = 37;
+        const k: usize = 71;
+        const n: usize = 53;
+        const a = try std.testing.allocator.alloc(T, m * k);
+        defer std.testing.allocator.free(a);
+        const b = try std.testing.allocator.alloc(T, k * n);
+        defer std.testing.allocator.free(b);
+        const c_ref = try std.testing.allocator.alloc(T, m * n);
+        defer std.testing.allocator.free(c_ref);
+        const c_par = try std.testing.allocator.alloc(T, m * n);
+        defer std.testing.allocator.free(c_par);
+
+        for (0..a.len) |i| a[i] = @as(T, @floatFromInt(@as(i32, @intCast(i % 19)) - 9)) * 0.25;
+        for (0..b.len) |i| b[i] = @as(T, @floatFromInt(@as(i32, @intCast((i * 7) % 17)) - 8)) * 0.25;
+
+        // Normal B
+        for (0..m) |i| {
+            for (0..n) |j| {
+                var sum: T = 0;
+                for (0..k) |p| sum += a[i * k + p] * b[p * n + j];
+                c_ref[i * n + j] = sum;
+            }
+        }
+        matmulSimd(T, m, n, k, a, k, false, b, n, false, c_par, n);
+        for (c_ref, c_par) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-2);
+
+        if (pool) |p| {
+            const Ctx = struct { a: []const T, b: []const T, out: []T };
+            const worker = struct {
+                fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                    matmulSimdRows(T, r.start, r.end, n, k, c.a, k, false, c.b, n, false, c.out, n);
+                }
+            }.run;
+            _ = p.run(m, 8, 4, Ctx{ .a = a, .b = b, .out = c_par }, worker);
+            for (c_ref, c_par) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-2);
+        }
+
+        // Transposed B (n x k)
+        for (0..m) |i| {
+            for (0..n) |j| {
+                var sum: T = 0;
+                for (0..k) |p| sum += a[i * k + p] * b[j * k + p];
+                c_ref[i * n + j] = sum;
+            }
+        }
+        matmulSimd(T, m, n, k, a, k, false, b, k, true, c_par, n);
+        for (c_ref, c_par) |x, y| try std.testing.expectApproxEqAbs(x, y, 1e-2);
     }
 }
 

@@ -10,7 +10,7 @@ from .bridge import (
     platform_library_name,
 )
 
-__version__ = "0.5.3"
+__version__ = "0.5.4"
 
 
 def load_ipython_extension(ipython) -> None:

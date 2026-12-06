@@ -13,6 +13,8 @@ All-Zig runtime with zero external build dependencies: native SIMD (NEON/AVX2), 
 Download CLI, C bridge, and Wasm archives for macOS, Linux, FreeBSD, OpenBSD, and Wasm from
 [GitHub Releases](https://github.com/kiwi-array-lang/kiwi/releases).
 
+On Linux (including 64-bit Raspberry Pi OS, Debian, and Ubuntu), installing `libopenblas0` (`sudo apt install libopenblas0`) automatically enables OpenBLAS GEMM via `dlopen` with no rebuild.
+
 For Python, IPython, Colab, and Kaggle:
 
 ```sh

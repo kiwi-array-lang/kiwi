@@ -2168,10 +2168,10 @@ fn inspectMatrix2D(comptime dt: DType, hdr: *const ObjHeader) ?Matrix2DSource {
 }
 
 pub fn matmul2D(heap: *Heap, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader) KError!Value {
-    return matmul2DWithGpu(heap, null, left_hdr, right_hdr);
+    return matmul2DWithGpu(heap, null, null, left_hdr, right_hdr);
 }
 
-pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader) KError!Value {
+pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, pool: ?*MorselPool, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader) KError!Value {
     if (left_hdr.rank != 2 or right_hdr.rank != 2) return error.Rank;
     if (!left_hdr.dtype.isFloat() or left_hdr.dtype != right_hdr.dtype) return error.Type;
 
@@ -2259,8 +2259,9 @@ pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, left_hdr: *const 
                 }
             }
 
-            blas_mod.matmul(
+            blas_mod.matmulWithPool(
                 T,
+                pool,
                 la.rows,
                 rb.cols,
                 la.cols,
@@ -2417,6 +2418,7 @@ fn extractRowMatrix(comptime dt: DType, heap: *Heap, hdr: *const ObjHeader, rows
 pub fn tryMatmulRowLists(
     heap: *Heap,
     gpu: ?*gpu_mod.GpuContext,
+    pool: ?*MorselPool,
     left_hdr: *const ObjHeader,
     right_hdr: *const ObjHeader,
 ) KError!?Value {
@@ -2478,7 +2480,7 @@ pub fn tryMatmulRowLists(
                     }
                 }
                 if (!did_gpu) {
-                    blas_mod.matmul(T, m, n, k, a_mat.data, a_mat.ld, a_mat.trans, b_mat.data, b_mat.ld, b_mat.trans, c_slice, n);
+                    blas_mod.matmulWithPool(T, pool, m, n, k, a_mat.data, a_mat.ld, a_mat.trans, b_mat.data, b_mat.ld, b_mat.trans, c_slice, n);
                 }
             }
 

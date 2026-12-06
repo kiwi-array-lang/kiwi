@@ -531,9 +531,9 @@ fn evalEachLeft(vm: *Vm, base: Value, args: []const Value) KError!Value {
         const maybe_large = array_mod.arrayLen(lh) >= min_dim;
         const gpu = if (maybe_large) vm.ensureGpu() else vm.gpu;
         if (lh.rank == 2 and rh.rank == 2 and lh.dtype.isFloat() and lh.dtype == rh.dtype) {
-            return kernels.matmul2DWithGpu(heap, gpu, lh, rh);
+            return kernels.matmul2DWithGpu(heap, gpu, vm.pool, lh, rh);
         }
-        if (try kernels.tryMatmulRowLists(heap, gpu, lh, rh)) |mat_val| {
+        if (try kernels.tryMatmulRowLists(heap, gpu, vm.pool, lh, rh)) |mat_val| {
             return mat_val;
         }
     }

@@ -134,6 +134,37 @@ fn toBlasUnaryOp(comptime op: gpu_mod.UnaryOp) blas_mod.UnaryMathOp {
     };
 }
 
+fn applyUnaryMathSlice(
+    comptime T: type,
+    comptime f: fn (f64) f64,
+    comptime blas_op: blas_mod.UnaryMathOp,
+    pool: ?*MorselPool,
+    src: []const T,
+    dst: []T,
+) void {
+    if (comptime morsel_mod.supported) {
+        const min_par: usize = if (comptime blas_mod.is_apple_native) 65_536 else 16_384;
+        if (pool) |p| {
+            if (src.len >= min_par) {
+                const Ctx = struct { src: []const T, dst: []T };
+                const worker = struct {
+                    fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                        const s = c.src[r.start..r.end];
+                        const d = c.dst[r.start..r.end];
+                        if (blas_mod.unaryMath(T, blas_op, s, d)) return;
+                        for (s, d) |v, *out_v| out_v.* = if (T == f32) @floatCast(f(v)) else f(v);
+                    }
+                }.run;
+                const grain: usize = @max(@as(usize, 4096), (src.len + 15) / 16);
+                _ = p.run(src.len, grain, 8, Ctx{ .src = src, .dst = dst }, worker);
+                return;
+            }
+        }
+    }
+    if (blas_mod.unaryMath(T, blas_op, src, dst)) return;
+    for (src, dst) |v, *d| d.* = if (T == f32) @floatCast(f(v)) else f(v);
+}
+
 fn unaryFloatNative(comptime f: fn (f64) f64, comptime gpu_op: gpu_mod.UnaryOp, vm: *Vm, args: []const Value) KError!Value {
     if (args.len != 1) return error.Arity;
     const x = args[0];
@@ -202,10 +233,7 @@ fn unaryFloatNative(comptime f: fn (f64) f64, comptime gpu_op: gpu_mod.UnaryOp, 
                     }
                 }
             }
-            if (blas_mod.unaryMath(f32, blas_op, src, dst)) {
-                return Value.obj(&out.header);
-            }
-            for (src, dst) |v, *d| d.* = @floatCast(f(v));
+            applyUnaryMathSlice(f32, f, blas_op, vm.pool, src, dst);
             return Value.obj(&out.header);
         }
         for (0..len) |i| {
@@ -224,10 +252,7 @@ fn unaryFloatNative(comptime f: fn (f64) f64, comptime gpu_op: gpu_mod.UnaryOp, 
     errdefer vm.heap.releaseHeader(&out.header);
     const dst = out.payloadMut(.f64);
     if (array_mod.contiguousSlice(.f64, hdr)) |src| {
-        if (blas_mod.unaryMath(f64, blas_op, src, dst)) {
-            return Value.obj(&out.header);
-        }
-        for (src, dst) |v, *d| d.* = f(v);
+        applyUnaryMathSlice(f64, f, blas_op, vm.pool, src, dst);
         return Value.obj(&out.header);
     }
     for (0..len) |i| {
@@ -284,8 +309,8 @@ fn nativeMatmul(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     const rh = args[1].asObj();
     const min_dim: usize = if (vm.gpu_mode == .metal) 128 else if (gpu_mod.is_cuda) 512 else 1536;
     const gpu = if (array_mod.arrayLen(lh) >= min_dim or (lh.rank == 2 and array_mod.arrayLen(lh) >= min_dim * min_dim)) vm.ensureGpu() else vm.gpu;
-    if (try kernels.tryMatmulRowLists(vm.heap, gpu, lh, rh)) |mat_val| return mat_val;
-    return kernels.matmul2DWithGpu(vm.heap, gpu, lh, rh);
+    if (try kernels.tryMatmulRowLists(vm.heap, gpu, vm.pool, lh, rh)) |mat_val| return mat_val;
+    return kernels.matmul2DWithGpu(vm.heap, gpu, vm.pool, lh, rh);
 }
 
 /// Howard Hinnant proleptic Gregorian civil date -> days since 2000-01-01 (K epoch).
