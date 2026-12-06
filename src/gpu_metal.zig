@@ -337,6 +337,10 @@ pub const MetalContext = struct {
     dispatches_matmul: u64 = 0,
     dispatches_unary: u64 = 0,
 
+    pub fn matmulMinOps(self: *const MetalContext, comptime _: type) usize {
+        return self.matmul_min_ops;
+    }
+
     pub fn init(allocator: std.mem.Allocator) ?*MetalContext {
         if (comptime !is_apple_metal_host) return null;
         const rt = loadObjcRuntime() orelse return null;

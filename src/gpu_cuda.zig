@@ -15,7 +15,11 @@ pub const is_cuda_host: bool = builtin.os.tag == .linux and builtin.cpu.arch != 
 // - GEMM (O(N^3) compute vs O(N^2) PCIe copy): cuBLAS wins strongly from ~512^3 upward on T4/L4/A100/P100.
 // - Unary transcendentals (O(N) compute vs O(N) PCIe copy): only worthwhile at large sizes (>= 4M f32).
 pub const default_matmul_min_ops: usize = 512 * 512 * 512;
+pub const default_matmul_f64_low_rate_min_ops: usize = 1024 * 1024 * 1024;
 pub const default_unary_min_len: usize = 4_194_304;
+
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
+const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
 
 const CUresult = c_int;
 const CUdevice = c_int;
@@ -28,6 +32,7 @@ const CublasStatus = c_int;
 const CublasHandle = *anyopaque;
 const CUBLAS_OP_N: c_int = 0;
 const CUBLAS_OP_T: c_int = 1;
+const CUBLAS_TF32_TENSOR_OP_MATH: c_int = 3;
 
 const NvrtcResult = c_int;
 const NvrtcProgram = *anyopaque;
@@ -36,6 +41,7 @@ const CuInitFn = *const fn (u32) callconv(.c) CUresult;
 const CuDeviceGetCountFn = *const fn (*c_int) callconv(.c) CUresult;
 const CuDeviceGetFn = *const fn (*CUdevice, c_int) callconv(.c) CUresult;
 const CuDeviceGetNameFn = *const fn ([*]u8, c_int, CUdevice) callconv(.c) CUresult;
+const CuDeviceGetAttributeFn = *const fn (*c_int, c_int, CUdevice) callconv(.c) CUresult;
 const CuDevicePrimaryCtxRetainFn = *const fn (*?CUcontext, CUdevice) callconv(.c) CUresult;
 const CuDevicePrimaryCtxReleaseFn = *const fn (CUdevice) callconv(.c) CUresult;
 const CuCtxSetCurrentFn = *const fn (?CUcontext) callconv(.c) CUresult;
@@ -71,6 +77,7 @@ const CuLaunchKernelFn = *const fn (
 const CublasCreateFn = *const fn (*?CublasHandle) callconv(.c) CublasStatus;
 const CublasDestroyFn = *const fn (CublasHandle) callconv(.c) CublasStatus;
 const CublasSetStreamFn = *const fn (CublasHandle, ?*anyopaque) callconv(.c) CublasStatus;
+const CublasSetMathModeFn = *const fn (CublasHandle, c_int) callconv(.c) CublasStatus;
 const CublasSgemmFn = *const fn (
     CublasHandle,
     c_int,
@@ -115,6 +122,7 @@ const CudaRuntime = struct {
     cuDeviceGetCount: CuDeviceGetCountFn,
     cuDeviceGet: CuDeviceGetFn,
     cuDeviceGetName: CuDeviceGetNameFn,
+    cuDeviceGetAttribute: ?CuDeviceGetAttributeFn,
     cuDevicePrimaryCtxRetain: CuDevicePrimaryCtxRetainFn,
     cuDevicePrimaryCtxRelease: ?CuDevicePrimaryCtxReleaseFn,
     cuCtxSetCurrent: CuCtxSetCurrentFn,
@@ -138,6 +146,7 @@ const CudaRuntime = struct {
     cublasCreate: ?CublasCreateFn,
     cublasDestroy: ?CublasDestroyFn,
     cublasSetStream: ?CublasSetStreamFn,
+    cublasSetMathMode: ?CublasSetMathModeFn,
     cublasSgemm: ?CublasSgemmFn,
     cublasDgemm: ?CublasDgemmFn,
 
@@ -228,6 +237,7 @@ fn initCudaRuntimeInternal() bool {
         .cuDeviceGetCount = cuDeviceGetCount,
         .cuDeviceGet = cuDeviceGet,
         .cuDeviceGetName = cuDeviceGetName,
+        .cuDeviceGetAttribute = lookup(CuDeviceGetAttributeFn, cuda_h, "cuDeviceGetAttribute"),
         .cuDevicePrimaryCtxRetain = cuDevicePrimaryCtxRetain,
         .cuDevicePrimaryCtxRelease = lookup(CuDevicePrimaryCtxReleaseFn, cuda_h, "cuDevicePrimaryCtxRelease_v2") orelse lookup(CuDevicePrimaryCtxReleaseFn, cuda_h, "cuDevicePrimaryCtxRelease"),
         .cuCtxSetCurrent = cuCtxSetCurrent,
@@ -250,6 +260,7 @@ fn initCudaRuntimeInternal() bool {
         .cublasCreate = if (cublas_h) |h| lookup(CublasCreateFn, h, "cublasCreate_v2") else null,
         .cublasDestroy = if (cublas_h) |h| lookup(CublasDestroyFn, h, "cublasDestroy_v2") else null,
         .cublasSetStream = if (cublas_h) |h| lookup(CublasSetStreamFn, h, "cublasSetStream_v2") else null,
+        .cublasSetMathMode = if (cublas_h) |h| lookup(CublasSetMathModeFn, h, "cublasSetMathMode") else null,
         .cublasSgemm = if (cublas_h) |h| lookup(CublasSgemmFn, h, "cublasSgemm_v2") else null,
         .cublasDgemm = if (cublas_h) |h| lookup(CublasDgemmFn, h, "cublasDgemm_v2") else null,
         .nvrtcCreateProgram = if (nvrtc_h) |h| lookup(NvrtcCreateProgramFn, h, "nvrtcCreateProgram") else null,
@@ -263,53 +274,68 @@ fn initCudaRuntimeInternal() bool {
 
 const cuda_unary_src: [*:0]const u8 =
     \\extern "C" {
-    \\__global__ void k_exp(const float* a, float* o, unsigned int n) {
-    \\    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    \\    if (i < n) o[i] = expf(a[i]);
+    \\#define DEF_UNARY4(NAME, FN) \
+    \\__global__ void NAME(const float* a, float* o, unsigned int n) { \
+    \\    unsigned int i4 = blockIdx.x * blockDim.x + threadIdx.x; \
+    \\    unsigned int n4 = n >> 2; \
+    \\    if (i4 < n4) { \
+    \\        float4 v = reinterpret_cast<const float4*>(a)[i4]; \
+    \\        float4 r; \
+    \\        r.x = FN(v.x); r.y = FN(v.y); r.z = FN(v.z); r.w = FN(v.w); \
+    \\        reinterpret_cast<float4*>(o)[i4] = r; \
+    \\    } else if (i4 == n4) { \
+    \\        for (unsigned int i = n4 << 2; i < n; ++i) o[i] = FN(a[i]); \
+    \\    } \
     \\}
-    \\__global__ void k_log(const float* a, float* o, unsigned int n) {
-    \\    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    \\    if (i < n) o[i] = logf(a[i]);
-    \\}
-    \\__global__ void k_sin(const float* a, float* o, unsigned int n) {
-    \\    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    \\    if (i < n) o[i] = sinf(a[i]);
-    \\}
-    \\__global__ void k_cos(const float* a, float* o, unsigned int n) {
-    \\    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    \\    if (i < n) o[i] = cosf(a[i]);
-    \\}
-    \\__global__ void k_tanh(const float* a, float* o, unsigned int n) {
-    \\    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    \\    if (i < n) o[i] = tanhf(a[i]);
-    \\}
-    \\__global__ void k_sqrt(const float* a, float* o, unsigned int n) {
-    \\    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    \\    if (i < n) o[i] = sqrtf(a[i]);
+    \\DEF_UNARY4(k_exp, expf)
+    \\DEF_UNARY4(k_log, logf)
+    \\DEF_UNARY4(k_sin, sinf)
+    \\DEF_UNARY4(k_cos, cosf)
+    \\DEF_UNARY4(k_tanh, tanhf)
+    \\DEF_UNARY4(k_sqrt, sqrtf)
+    \\__device__ __forceinline__ float apply_bin(float x, float y, int op) {
+    \\    if (op == 0) return x + y;
+    \\    if (op == 1) return x - y;
+    \\    if (op == 2) return x * y;
+    \\    if (op == 3) return x / y;
+    \\    if (op == 4) return fminf(x, y);
+    \\    return fmaxf(x, y);
     \\}
     \\__global__ void k_bin_f32(const float* a, const float* b, float* o, unsigned int n, int op) {
-    \\    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    \\    if (i >= n) return;
-    \\    float x = a[i], y = b[i], r = x + y;
-    \\    if (op == 1) r = x - y;
-    \\    else if (op == 2) r = x * y;
-    \\    else if (op == 3) r = x / y;
-    \\    else if (op == 4) r = fminf(x, y);
-    \\    else if (op == 5) r = fmaxf(x, y);
-    \\    o[i] = r;
+    \\    unsigned int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    \\    unsigned int n4 = n >> 2;
+    \\    if (i4 < n4) {
+    \\        float4 x = reinterpret_cast<const float4*>(a)[i4];
+    \\        float4 y = reinterpret_cast<const float4*>(b)[i4];
+    \\        float4 r;
+    \\        r.x = apply_bin(x.x, y.x, op); r.y = apply_bin(x.y, y.y, op);
+    \\        r.z = apply_bin(x.z, y.z, op); r.w = apply_bin(x.w, y.w, op);
+    \\        reinterpret_cast<float4*>(o)[i4] = r;
+    \\    } else if (i4 == n4) {
+    \\        for (unsigned int i = n4 << 2; i < n; ++i) o[i] = apply_bin(a[i], b[i], op);
+    \\    }
     \\}
     \\__global__ void k_bin_scalar_f32(const float* a, float s, float* o, unsigned int n, int op, int swap) {
-    \\    unsigned int i = blockIdx.x * blockDim.x + threadIdx.x;
-    \\    if (i >= n) return;
-    \\    float x = swap ? s : a[i];
-    \\    float y = swap ? a[i] : s;
-    \\    float r = x + y;
-    \\    if (op == 1) r = x - y;
-    \\    else if (op == 2) r = x * y;
-    \\    else if (op == 3) r = x / y;
-    \\    else if (op == 4) r = fminf(x, y);
-    \\    else if (op == 5) r = fmaxf(x, y);
-    \\    o[i] = r;
+    \\    unsigned int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+    \\    unsigned int n4 = n >> 2;
+    \\    if (i4 < n4) {
+    \\        float4 v = reinterpret_cast<const float4*>(a)[i4];
+    \\        float4 r;
+    \\        r.x = swap ? apply_bin(s, v.x, op) : apply_bin(v.x, s, op);
+    \\        r.y = swap ? apply_bin(s, v.y, op) : apply_bin(v.y, s, op);
+    \\        r.z = swap ? apply_bin(s, v.z, op) : apply_bin(v.z, s, op);
+    \\        r.w = swap ? apply_bin(s, v.w, op) : apply_bin(v.w, s, op);
+    \\        reinterpret_cast<float4*>(o)[i4] = r;
+    \\    } else if (i4 == n4) {
+    \\        for (unsigned int i = n4 << 2; i < n; ++i) {
+    \\            o[i] = swap ? apply_bin(s, a[i], op) : apply_bin(a[i], s, op);
+    \\        }
+    \\    }
+    \\}
+    \\__device__ __forceinline__ float reduce_comb(float acc, float v, int op) {
+    \\    if (op == 0) return acc + v;
+    \\    if (op == 1) return fminf(acc, v);
+    \\    return fmaxf(acc, v);
     \\}
     \\__global__ void k_reduce_f32(const float* a, float* partials, unsigned int n, int op) {
     \\    __shared__ float smem[256];
@@ -317,24 +343,31 @@ const cuda_unary_src: [*:0]const u8 =
     \\    unsigned int idx = blockIdx.x * blockDim.x + tid;
     \\    unsigned int stride = gridDim.x * blockDim.x;
     \\    float acc = (op == 0) ? 0.0f : ((op == 1) ? __int_as_float(0x7f800000) : __int_as_float(0xff800000));
-    \\    for (unsigned int i = idx; i < n; i += stride) {
-    \\        float v = a[i];
-    \\        if (op == 0) acc += v;
-    \\        else if (op == 1) acc = fminf(acc, v);
-    \\        else acc = fmaxf(acc, v);
+    \\    unsigned int n4 = n >> 2;
+    \\    const float4* a4 = reinterpret_cast<const float4*>(a);
+    \\    for (unsigned int i = idx; i < n4; i += stride) {
+    \\        float4 v = a4[i];
+    \\        acc = reduce_comb(acc, v.x, op);
+    \\        acc = reduce_comb(acc, v.y, op);
+    \\        acc = reduce_comb(acc, v.z, op);
+    \\        acc = reduce_comb(acc, v.w, op);
+    \\    }
+    \\    if (idx == 0) {
+    \\        for (unsigned int i = n4 << 2; i < n; ++i) acc = reduce_comb(acc, a[i], op);
     \\    }
     \\    smem[tid] = acc;
     \\    __syncthreads();
-    \\    for (unsigned int s = 128; s > 0; s >>= 1) {
-    \\        if (tid < s) {
-    \\            float o = smem[tid + s];
-    \\            if (op == 0) smem[tid] += o;
-    \\            else if (op == 1) smem[tid] = fminf(smem[tid], o);
-    \\            else smem[tid] = fmaxf(smem[tid], o);
-    \\        }
+    \\    for (unsigned int s = 128; s >= 32; s >>= 1) {
+    \\        if (tid < s) smem[tid] = reduce_comb(smem[tid], smem[tid + s], op);
     \\        __syncthreads();
     \\    }
-    \\    if (tid == 0) partials[blockIdx.x] = smem[0];
+    \\    if (tid < 32) {
+    \\        float v = smem[tid];
+    \\        for (int off = 16; off > 0; off >>= 1) {
+    \\            v = reduce_comb(v, __shfl_down_sync(0xffffffffu, v, off), op);
+    \\        }
+    \\        if (tid == 0) partials[blockIdx.x] = v;
+    \\    }
     \\}
     \\}
     \\
@@ -371,6 +404,7 @@ const DeviceBuf = struct {
 const PinnedBuf = struct {
     ptr: ?[*]u8 = null,
     cap: usize = 0,
+    in_flight: bool = false,
 
     fn ensure(self: *PinnedBuf, rt: *const CudaRuntime, bytes: usize) bool {
         if (bytes <= self.cap and self.ptr != null) return true;
@@ -381,6 +415,7 @@ const PinnedBuf = struct {
         if (alloc_fn(&raw, alloc_bytes) != 0 or raw == null) return false;
         self.ptr = @ptrCast(raw.?);
         self.cap = alloc_bytes;
+        self.in_flight = false;
         return true;
     }
 
@@ -389,9 +424,17 @@ const PinnedBuf = struct {
             if (rt.cuMemFreeHost) |free_fn| _ = free_fn(@ptrCast(p));
             self.ptr = null;
             self.cap = 0;
+            self.in_flight = false;
         }
     }
 };
+
+fn envTruthy(name: [*:0]const u8) bool {
+    if (comptime !is_cuda_host) return false;
+    const raw = std.c.getenv(name) orelse return false;
+    const val = std.mem.span(raw);
+    return std.mem.eql(u8, val, "1") or std.ascii.eqlIgnoreCase(val, "true") or std.ascii.eqlIgnoreCase(val, "on");
+}
 
 const VramPool = struct {
     const min_shift: u6 = 12; // 4 KiB
@@ -522,11 +565,29 @@ pub const CudaContext = struct {
 
     name_buf: [128]u8 = undefined,
     name_len: usize = 0,
+    cc_major: u32 = 0,
+    cc_minor: u32 = 0,
+    tf32_enabled: bool = false,
 
     dispatches_unary: u64 = 0,
     dispatches_matmul: u64 = 0,
     matmul_min_ops: usize = default_matmul_min_ops,
     unary_min_len: usize = default_unary_min_len,
+
+    /// Datacenter GPUs with full-rate (1:2) FP64: P100 (6.0), V100 (7.0), A100 (8.0), H100/H200 (9.0), Blackwell (10.0+).
+    pub fn hasFullRateF64(self: *const CudaContext) bool {
+        return (self.cc_major == 6 and self.cc_minor == 0) or
+            (self.cc_major == 7 and self.cc_minor == 0) or
+            (self.cc_major == 8 and self.cc_minor == 0) or
+            (self.cc_major >= 9 and self.cc_minor == 0);
+    }
+
+    pub fn matmulMinOps(self: *const CudaContext, comptime T: type) usize {
+        if (T == f64 and self.cc_major != 0 and !self.hasFullRateF64() and self.matmul_min_ops == default_matmul_min_ops) {
+            return default_matmul_f64_low_rate_min_ops;
+        }
+        return self.matmul_min_ops;
+    }
 
     pub fn init(allocator: std.mem.Allocator) ?*CudaContext {
         const rt = loadCudaRuntime() orelse return null;
@@ -556,6 +617,17 @@ pub const CudaContext = struct {
         if (rt.cuDeviceGetName(&self.name_buf, @intCast(self.name_buf.len - 1), dev) == 0) {
             self.name_len = std.mem.indexOfScalar(u8, &self.name_buf, 0) orelse 0;
         }
+        if (rt.cuDeviceGetAttribute) |get_attr| {
+            var maj: c_int = 0;
+            var min: c_int = 0;
+            if (get_attr(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == 0 and
+                get_attr(&min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) == 0 and
+                maj > 0 and min >= 0)
+            {
+                self.cc_major = @intCast(maj);
+                self.cc_minor = @intCast(min);
+            }
+        }
 
         if (rt.cuStreamCreate) |sc| {
             var st: ?*anyopaque = null;
@@ -568,6 +640,13 @@ pub const CudaContext = struct {
                 self.cublas = handle;
                 if (self.stream != null) {
                     if (rt.cublasSetStream) |set_st| _ = set_st(handle.?, self.stream);
+                }
+                if (self.cc_major >= 8 and envTruthy("KIWI_CUDA_TF32")) {
+                    if (rt.cublasSetMathMode) |set_mm| {
+                        if (set_mm(handle.?, CUBLAS_TF32_TENSOR_OP_MATH) == 0) {
+                            self.tf32_enabled = true;
+                        }
+                    }
                 }
             }
         }
@@ -595,9 +674,29 @@ pub const CudaContext = struct {
 
         var prog: ?NvrtcProgram = null;
         if (create_prog(&prog, cuda_unary_src, "kiwi_unary.cu", 0, null, null) != 0 or prog == null) return;
-        defer _ = destroy_prog(&prog);
+        defer if (prog != null) {
+            _ = destroy_prog(&prog);
+        };
 
-        if (compile_prog(prog.?, 0, null) != 0) return;
+        var compiled = false;
+        if (self.cc_major >= 5) {
+            var arch_buf: [48]u8 = undefined;
+            if (std.fmt.bufPrint(arch_buf[0 .. arch_buf.len - 1], "--gpu-architecture=compute_{d}{d}", .{ self.cc_major, self.cc_minor })) |arch_slice| {
+                arch_buf[arch_slice.len] = 0;
+                const arch_z: [*:0]const u8 = @ptrCast(&arch_buf);
+                var opts = [_][*:0]const u8{arch_z};
+                if (compile_prog(prog.?, 1, &opts) == 0) compiled = true;
+            } else |_| {}
+            if (!compiled) {
+                // Retry with NVRTC's default virtual arch if the installed NVRTC is older than the GPU.
+                _ = destroy_prog(&prog);
+                prog = null;
+                if (create_prog(&prog, cuda_unary_src, "kiwi_unary.cu", 0, null, null) != 0 or prog == null) return;
+            }
+        }
+        if (!compiled) {
+            if (compile_prog(prog.?, 0, null) != 0) return;
+        }
 
         var ptx_size: usize = 0;
         if (get_ptx_size(prog.?, &ptx_size) != 0 or ptx_size == 0) return;
@@ -631,6 +730,7 @@ pub const CudaContext = struct {
     pub fn deinit(self: *CudaContext) void {
         const rt = self.rt;
         _ = rt.cuCtxSetCurrent(self.ctx);
+        _ = self.syncStream();
         // Cleanly detach & free any resident entries still owned by this context
         var to_free: std.ArrayListUnmanaged(ResidentEntry) = .empty;
         defer to_free.deinit(std.heap.c_allocator);
@@ -681,18 +781,26 @@ pub const CudaContext = struct {
         self.allocator.destroy(self);
     }
 
+    fn ensurePinnedReady(self: *CudaContext, pin: *PinnedBuf, bytes: usize) bool {
+        if (pin.in_flight) {
+            if (!self.syncStream()) return false;
+        }
+        return pin.ensure(self.rt, bytes);
+    }
+
     fn downloadResidentToHost(self: *CudaContext, dense: *const DenseHeader, dptr: CUdeviceptr, bytes: usize) void {
         const rt = self.rt;
         if (rt.cuCtxSetCurrent(self.ctx) != 0) return;
         const dst_ptr: [*]u8 = @constCast(dense.rawBytesConst() + heap_mod.dense_payload_offset);
-        if (self.useAsyncPinned() and self.pin_out.ensure(rt, bytes)) {
+        if (self.useAsyncPinned() and self.ensurePinnedReady(&self.pin_out, bytes)) {
             if (rt.cuMemcpyDtoHAsync.?(self.pin_out.ptr.?, dptr, bytes, self.stream) == 0 and
-                rt.cuStreamSynchronize.?(self.stream.?) == 0)
+                self.syncStream())
             {
                 @memcpy(dst_ptr[0..bytes], self.pin_out.ptr.?[0..bytes]);
                 return;
             }
         }
+        _ = self.syncStream();
         _ = rt.cuMemcpyDtoH(dst_ptr, dptr, bytes);
     }
 
@@ -707,9 +815,11 @@ pub const CudaContext = struct {
         }
         const alloc = self.vram_pool.alloc(self.rt, bytes) orelse return null;
         const src_ptr: [*]const u8 = dense.rawBytesConst() + heap_mod.dense_payload_offset;
-        const ok = if (self.useAsyncPinned() and pin.ensure(self.rt, bytes)) blk: {
+        const ok = if (self.useAsyncPinned() and self.ensurePinnedReady(pin, bytes)) blk: {
             @memcpy(pin.ptr.?[0..bytes], src_ptr[0..bytes]);
-            break :blk self.rt.cuMemcpyHtoDAsync.?(alloc.dptr, pin.ptr.?, bytes, self.stream) == 0;
+            const launched = self.rt.cuMemcpyHtoDAsync.?(alloc.dptr, pin.ptr.?, bytes, self.stream) == 0;
+            if (launched) pin.in_flight = true;
+            break :blk launched;
         } else self.rt.cuMemcpyHtoD(alloc.dptr, src_ptr, bytes) == 0;
         if (!ok) {
             self.vram_pool.recycle(self.rt, alloc.dptr, alloc.cap);
@@ -758,11 +868,22 @@ pub const CudaContext = struct {
         return alloc.dptr;
     }
 
-    inline fn syncStream(self: *const CudaContext) bool {
-        if (self.stream) |st| {
-            if (self.rt.cuStreamSynchronize) |sync| return sync(st) == 0;
+    inline fn syncStream(self: *CudaContext) bool {
+        const ok = if (self.stream) |st|
+            (if (self.rt.cuStreamSynchronize) |sync| sync(st) == 0 else self.rt.cuCtxSynchronize() == 0)
+        else
+            self.rt.cuCtxSynchronize() == 0;
+        if (ok) {
+            self.pin_a.in_flight = false;
+            self.pin_b.in_flight = false;
+            self.pin_out.in_flight = false;
         }
-        return self.rt.cuCtxSynchronize() == 0;
+        return ok;
+    }
+
+    inline fn vec4Grid(n: usize, block: u32) u32 {
+        const items = (n >> 2) + @as(usize, @intFromBool((n & 3) != 0));
+        return @intCast((items + block - 1) / block);
     }
 
     /// VRAM-resident unary `f32` op: inputs stay cached in VRAM, output remains `gpu_dirty` until CPU reads it.
@@ -791,9 +912,8 @@ pub const CudaContext = struct {
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_o), @ptrCast(&n_u32) };
         const block: u32 = 256;
-        const grid: u32 = @intCast((n + block - 1) / block);
+        const grid: u32 = vec4Grid(n, block);
         if (launch(func, grid, 1, 1, block, 1, 1, 0, self.stream, &params, null) != 0) return false;
-        if (!self.syncStream()) return false;
         self.dispatches_unary += 1;
         return true;
     }
@@ -830,9 +950,8 @@ pub const CudaContext = struct {
         var op_c: c_int = op_code;
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_b), @ptrCast(&d_o), @ptrCast(&n_u32), @ptrCast(&op_c) };
         const block: u32 = 256;
-        const grid: u32 = @intCast((n + block - 1) / block);
+        const grid: u32 = vec4Grid(n, block);
         if (launch(func, grid, 1, 1, block, 1, 1, 0, self.stream, &params, null) != 0) return false;
-        if (!self.syncStream()) return false;
         self.dispatches_unary += 1;
         return true;
     }
@@ -868,14 +987,13 @@ pub const CudaContext = struct {
         var sw_c: c_int = if (swap) 1 else 0;
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&s_val), @ptrCast(&d_o), @ptrCast(&n_u32), @ptrCast(&op_c), @ptrCast(&sw_c) };
         const block: u32 = 256;
-        const grid: u32 = @intCast((n + block - 1) / block);
+        const grid: u32 = vec4Grid(n, block);
         if (launch(func, grid, 1, 1, block, 1, 1, 0, self.stream, &params, null) != 0) return false;
-        if (!self.syncStream()) return false;
         self.dispatches_unary += 1;
         return true;
     }
 
-    /// VRAM-resident `f32` reduction (`sum`/`min`/`max`): runs in GPU shared memory and downloads only <= 4 KB of partials.
+    /// VRAM-resident `f32` reduction (`sum`/`min`/`max`): runs in GPU shared memory + warp shuffle and downloads <= 4 KB of partials.
     pub fn reduceF32Resident(self: *CudaContext, op: ReduceOp, a_dense: *const DenseHeader, n: usize) ?f32 {
         const func = self.reduce_fn orelse return null;
         const launch = self.rt.cuLaunchKernel orelse return null;
@@ -886,7 +1004,7 @@ pub const CudaContext = struct {
         var d_a = self.ensureResident(a_dense, &self.pin_a, bytes) orelse return null;
 
         const block: u32 = 256;
-        const grid: u32 = @intCast(@min((n + block - 1) / block, 1024));
+        const grid: u32 = @max(@min(vec4Grid(n, block), 1024), 1);
         const part_bytes: usize = @as(usize, grid) * @sizeOf(f32);
         if (!self.buf_out.ensure(self.rt, part_bytes)) return null;
         var d_part: CUdeviceptr = self.buf_out.ptr;
@@ -896,7 +1014,7 @@ pub const CudaContext = struct {
 
         if (launch(func, grid, 1, 1, block, 1, 1, 0, self.stream, &params, null) != 0) return null;
         var host_part: [1024]f32 = undefined;
-        if (self.useAsyncPinned() and self.pin_out.ensure(self.rt, part_bytes)) {
+        if (self.useAsyncPinned() and self.ensurePinnedReady(&self.pin_out, part_bytes)) {
             if (self.rt.cuMemcpyDtoHAsync.?(self.pin_out.ptr.?, d_part, part_bytes, self.stream) != 0) return null;
             if (!self.syncStream()) return null;
             @memcpy(std.mem.sliceAsBytes(host_part[0..grid]), self.pin_out.ptr.?[0..part_bytes]);
@@ -1000,7 +1118,6 @@ pub const CudaContext = struct {
             ) != 0) return false;
         }
 
-        if (!self.syncStream()) return false;
         self.dispatches_matmul += 1;
         return true;
     }
@@ -1039,20 +1156,22 @@ pub const CudaContext = struct {
         if (!self.buf_out.ensure(rt, bytes)) return false;
 
         const block: u32 = 256;
-        const grid: u32 = @intCast((n + block - 1) / block);
+        const grid: u32 = vec4Grid(n, block);
         var d_a: CUdeviceptr = self.buf_a.ptr;
         var d_o: CUdeviceptr = self.buf_out.ptr;
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_o), @ptrCast(&n_u32) };
 
-        if (self.useAsyncPinned() and self.pin_a.ensure(rt, bytes) and self.pin_out.ensure(rt, bytes)) {
+        if (self.useAsyncPinned() and self.ensurePinnedReady(&self.pin_a, bytes) and self.ensurePinnedReady(&self.pin_out, bytes)) {
             @memcpy(self.pin_a.ptr.?[0..bytes], std.mem.sliceAsBytes(a));
             if (rt.cuMemcpyHtoDAsync.?(self.buf_a.ptr, self.pin_a.ptr.?, bytes, self.stream) != 0) return false;
+            self.pin_a.in_flight = true;
             if (launch(func, grid, 1, 1, block, 1, 1, 0, self.stream, &params, null) != 0) return false;
             if (rt.cuMemcpyDtoHAsync.?(self.pin_out.ptr.?, self.buf_out.ptr, bytes, self.stream) != 0) return false;
-            if (rt.cuStreamSynchronize.?(self.stream.?) != 0) return false;
+            if (!self.syncStream()) return false;
             @memcpy(std.mem.sliceAsBytes(out), self.pin_out.ptr.?[0..bytes]);
         } else {
+            _ = self.syncStream();
             if (rt.cuMemcpyHtoD(self.buf_a.ptr, a.ptr, bytes) != 0) return false;
             if (launch(func, grid, 1, 1, block, 1, 1, 0, null, &params, null) != 0) return false;
             if (rt.cuMemcpyDtoH(out.ptr, self.buf_out.ptr, bytes) != 0) return false;
@@ -1066,7 +1185,7 @@ pub const CudaContext = struct {
         const bytes = rows * cols * @sizeOf(T);
         if (!dst.ensure(self.rt, bytes)) return false;
 
-        if (self.useAsyncPinned() and pin.ensure(self.rt, bytes)) {
+        if (self.useAsyncPinned() and self.ensurePinnedReady(pin, bytes)) {
             if (ld == cols) {
                 @memcpy(pin.ptr.?[0..bytes], std.mem.sliceAsBytes(src[0 .. rows * cols]));
             } else {
@@ -1075,7 +1194,9 @@ pub const CudaContext = struct {
                     @memcpy(packed_dst[r * cols .. (r + 1) * cols], src[r * ld .. r * ld + cols]);
                 }
             }
-            return self.rt.cuMemcpyHtoDAsync.?(dst.ptr, pin.ptr.?, bytes, self.stream) == 0;
+            const ok = self.rt.cuMemcpyHtoDAsync.?(dst.ptr, pin.ptr.?, bytes, self.stream) == 0;
+            if (ok) pin.in_flight = true;
+            return ok;
         }
 
         if (ld == cols) {
@@ -1209,9 +1330,9 @@ pub const CudaContext = struct {
             ) != 0) return false;
         }
 
-        if (self.useAsyncPinned() and self.pin_out.ensure(rt, c_bytes)) {
+        if (self.useAsyncPinned() and self.ensurePinnedReady(&self.pin_out, c_bytes)) {
             if (rt.cuMemcpyDtoHAsync.?(self.pin_out.ptr.?, self.buf_out.ptr, c_bytes, self.stream) != 0) return false;
-            if (rt.cuStreamSynchronize.?(self.stream.?) != 0) return false;
+            if (!self.syncStream()) return false;
             if (ldc == n) {
                 @memcpy(std.mem.sliceAsBytes(out[0 .. m * n]), self.pin_out.ptr.?[0..c_bytes]);
             } else {
@@ -1221,8 +1342,10 @@ pub const CudaContext = struct {
                 }
             }
         } else if (ldc == n) {
+            _ = self.syncStream();
             if (rt.cuMemcpyDtoH(out.ptr, self.buf_out.ptr, c_bytes) != 0) return false;
         } else {
+            _ = self.syncStream();
             if (self.host_stage.len < c_bytes) {
                 if (self.host_stage.len != 0) self.allocator.free(self.host_stage);
                 self.host_stage = self.allocator.alloc(u8, c_bytes) catch return false;
@@ -1238,3 +1361,30 @@ pub const CudaContext = struct {
         return true;
     }
 };
+
+test "cuda cc fp64 rate and vec4Grid helpers" {
+    var ctx: CudaContext = undefined;
+    ctx.matmul_min_ops = default_matmul_min_ops;
+
+    // P100 (6.0), V100 (7.0), A100 (8.0), H100 (9.0), Blackwell (10.0) => full-rate FP64
+    for ([_][2]u32{ .{ 6, 0 }, .{ 7, 0 }, .{ 8, 0 }, .{ 9, 0 }, .{ 10, 0 } }) |cc| {
+        ctx.cc_major = cc[0];
+        ctx.cc_minor = cc[1];
+        try std.testing.expect(ctx.hasFullRateF64());
+        try std.testing.expectEqual(default_matmul_min_ops, ctx.matmulMinOps(f64));
+        try std.testing.expectEqual(default_matmul_min_ops, ctx.matmulMinOps(f32));
+    }
+    // T4 (7.5), RTX 30xx (8.6), L4 (8.9) => low-rate FP64 gets higher f64 threshold
+    for ([_][2]u32{ .{ 7, 5 }, .{ 8, 6 }, .{ 8, 9 } }) |cc| {
+        ctx.cc_major = cc[0];
+        ctx.cc_minor = cc[1];
+        try std.testing.expect(!ctx.hasFullRateF64());
+        try std.testing.expectEqual(default_matmul_f64_low_rate_min_ops, ctx.matmulMinOps(f64));
+        try std.testing.expectEqual(default_matmul_min_ops, ctx.matmulMinOps(f32));
+    }
+
+    try std.testing.expectEqual(@as(u32, 1), CudaContext.vec4Grid(1, 256));
+    try std.testing.expectEqual(@as(u32, 1), CudaContext.vec4Grid(1024, 256));
+    try std.testing.expectEqual(@as(u32, 2), CudaContext.vec4Grid(1025, 256));
+    try std.testing.expectEqual(@as(u32, 9766), CudaContext.vec4Grid(10_000_000, 256));
+}

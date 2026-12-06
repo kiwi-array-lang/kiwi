@@ -2071,7 +2071,7 @@ pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, left_hdr: *const 
                     const a_cols = if (la.trans) la.rows else la.cols;
                     const b_cols = if (rb.trans) rb.rows else rb.cols;
                     const ops = std.math.mul(usize, std.math.mul(usize, la.rows, rb.cols) catch std.math.maxInt(usize), la.cols) catch std.math.maxInt(usize);
-                    if (ops >= g.matmul_min_ops and la.data_offset == 0 and la.ld == a_cols and rb.data_offset == 0 and rb.ld == b_cols) {
+                    if (ops >= g.matmulMinOps(T) and la.data_offset == 0 and la.ld == a_cols and rb.data_offset == 0 and rb.ld == b_cols) {
                         if (g.matmulResident(T, la.base, rb.base, out, la.rows, rb.cols, la.cols, la.trans, rb.trans)) {
                             break :blk Value.obj(&out.header);
                         }
@@ -2085,7 +2085,7 @@ pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, left_hdr: *const 
 
             if (gpu) |g| {
                 const ops = std.math.mul(usize, std.math.mul(usize, la.rows, rb.cols) catch std.math.maxInt(usize), la.cols) catch std.math.maxInt(usize);
-                if (ops >= g.matmul_min_ops) {
+                if (ops >= g.matmulMinOps(T)) {
                     if (comptime dt == .f32) {
                         if (g.matmulF32NoCopy(
                             la.rows,
@@ -2311,7 +2311,7 @@ pub fn tryMatmulRowLists(
                     const a_cols = if (a_mat.trans) m else k;
                     const b_cols = if (b_mat.trans) k else n;
                     const ops = std.math.mul(usize, std.math.mul(usize, m, n) catch std.math.maxInt(usize), k) catch std.math.maxInt(usize);
-                    if (ops >= g.matmul_min_ops and a_mat.elem_offset == 0 and a_mat.ld == a_cols and b_mat.elem_offset == 0 and b_mat.ld == b_cols) {
+                    if (ops >= g.matmulMinOps(T) and a_mat.elem_offset == 0 and a_mat.ld == a_cols and b_mat.elem_offset == 0 and b_mat.ld == b_cols) {
                         did_gpu = g.matmulResident(T, a_mat.base_dense, b_mat.base_dense, flat_c, m, n, k, a_mat.trans, b_mat.trans);
                     }
                 }
@@ -2320,7 +2320,7 @@ pub fn tryMatmulRowLists(
                 const c_slice = flat_c.payloadMut(dt);
                 if (gpu) |g| {
                     const ops = std.math.mul(usize, std.math.mul(usize, m, n) catch std.math.maxInt(usize), k) catch std.math.maxInt(usize);
-                    if (ops >= g.matmul_min_ops) {
+                    if (ops >= g.matmulMinOps(T)) {
                         if (comptime dt == .f32) {
                             did_gpu = g.matmulF32NoCopy(
                                 m,

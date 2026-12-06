@@ -166,9 +166,9 @@ fn unaryFloatNative(comptime f: fn (f64) f64, comptime gpu_op: gpu_mod.UnaryOp, 
         // CUDA VRAM-resident fast path: dispatch BEFORE calling `payloadConst`/`payloadMut`
         // so chained GPU ops (`tanh exp x`) never trigger a host readback!
         if (comptime gpu_mod.is_cuda) {
-            if (hdr.kind == .dense_array and len >= 65_536 and (vm.gpu_mode == .metal or len >= gpu_mod.default_unary_min_len)) {
+            if (hdr.kind == .dense_array and (hdr.flags.gpu_cached or (len >= 65_536 and (vm.gpu_mode == .metal or len >= gpu_mod.default_unary_min_len)))) {
                 if (vm.ensureGpu()) |g| {
-                    if (len >= g.unary_min_len) {
+                    if (hdr.flags.gpu_cached or len >= g.unary_min_len) {
                         const ad: *const DenseHeader = @fieldParentPtr("header", hdr);
                         if (g.unaryF32Resident(gpu_op, ad, out, len)) {
                             return Value.obj(&out.header);
