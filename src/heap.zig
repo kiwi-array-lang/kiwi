@@ -410,12 +410,12 @@ fn ObjectPool(comptime T: type, comptime max_count: usize) type {
     };
 }
 
-/// Power-of-two byte-capped intrusive free-list cache for dense array blocks (64 B up to 16 MiB).
+/// Power-of-two byte-capped intrusive free-list cache for dense array blocks (64 B up to 64 MiB).
 /// Eliminates both small-block `malloc`/`free` churn (64 B..8 KiB) and OS `mmap`/`munmap`
-/// page-fault churn (16 KiB..16 MiB) in tight loops. Disabled when `budget_bytes == 0`.
+/// page-fault churn (16 KiB..64 MiB) in tight loops. Disabled when `budget_bytes == 0`.
 pub const LargeBufferPool = struct {
     pub const min_bin_shift: u6 = 6; // 64 B
-    pub const max_bin_shift: u6 = 24; // 16 MiB
+    pub const max_bin_shift: u6 = 26; // 64 MiB
     pub const bin_count: usize = (max_bin_shift - min_bin_shift) + 1;
 
     heads: [bin_count]?*FreeNode = @splat(null),

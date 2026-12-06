@@ -1122,6 +1122,10 @@ pub const CudaContext = struct {
         return true;
     }
 
+    pub fn backendLabel(_: *const CudaContext) []const u8 {
+        return "cuda";
+    }
+
     pub fn deviceName(self: *const CudaContext) []const u8 {
         return self.name_buf[0..self.name_len];
     }

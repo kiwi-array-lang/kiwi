@@ -1968,7 +1968,11 @@ inline fn pickReusableDense(v: Value, allow: bool) ?*DenseHeader {
 }
 
 fn scalarKeepsF32(v: Value) ?f32 {
-    if (v.tag() == .float32) return @floatCast(v.asFloat());
+    if (v.isFloat()) {
+        const f = v.asFloat();
+        if (!std.math.isFinite(f) or @abs(f) <= std.math.floatMax(f32)) return @floatCast(f);
+        return null;
+    }
     if (v.isBool()) return if (v.asBool()) 1.0 else 0.0;
     if (v.isInt()) {
         const x = v.asInt();

@@ -8,6 +8,7 @@ pub const morsel = @import("morsel.zig");
 pub const blas = @import("blas.zig");
 pub const gpu_metal = @import("gpu_metal.zig");
 pub const gpu_cuda = @import("gpu_cuda.zig");
+pub const gpu_tpu = @import("gpu_tpu.zig");
 pub const gpu = @import("gpu.zig");
 pub const kernels = @import("kernels.zig");
 pub const lexer = @import("lexer.zig");

@@ -412,6 +412,10 @@ pub const MetalContext = struct {
         self.allocator.destroy(self);
     }
 
+    pub fn backendLabel(_: *const MetalContext) []const u8 {
+        return "metal";
+    }
+
     pub fn deviceName(self: *const MetalContext) []const u8 {
         const rt = self.rt;
         const f_name = msgSend(rt, *const fn (Id, Sel) callconv(.c) ?Id);

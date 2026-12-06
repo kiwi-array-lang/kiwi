@@ -870,7 +870,11 @@ pub fn binaryArrayScalarReuse(
     reuse: ?*DenseHeader,
 ) KError!Value {
     const sc_dt = try scalarNumericDType(scalar);
-    const work_dt = try commonNumericDType(arr_hdr.dtype, sc_dt, op);
+    const keep_f32_scalar = arr_hdr.dtype == .f32 and scalar.isFloat() and blk: {
+        const f = scalar.asFloat();
+        break :blk !std.math.isFinite(f) or @abs(f) <= std.math.floatMax(f32);
+    };
+    const work_dt = if (keep_f32_scalar) .f32 else try commonNumericDType(arr_hdr.dtype, sc_dt, op);
 
     var scratch: [1]usize = undefined;
     const dims = array_mod.arrayDims(arr_hdr, &scratch);
@@ -2199,13 +2203,14 @@ pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, pool: ?*MorselPoo
             const out = try heap.allocDense(dt, la.rows * rb.cols, &out_dims);
             errdefer heap.releaseHeader(&out.header);
 
-            // CUDA VRAM-resident GEMM: dispatch BEFORE touching host slices so VRAM-resident inputs/outputs never bounce across PCIe!
+            // CUDA/TPU HBM-resident GEMM: dispatch BEFORE touching host slices so resident inputs/outputs never bounce across PCIe!
             if (comptime gpu_mod.is_cuda) {
                 if (gpu) |g| {
                     const a_cols = if (la.trans) la.rows else la.cols;
                     const b_cols = if (rb.trans) rb.rows else rb.cols;
                     const ops = std.math.mul(usize, std.math.mul(usize, la.rows, rb.cols) catch std.math.maxInt(usize), la.cols) catch std.math.maxInt(usize);
-                    if (ops >= g.matmulMinOps(T) and la.data_offset == 0 and la.ld == a_cols and rb.data_offset == 0 and rb.ld == b_cols) {
+                    const any_resident = la.base.header.flags.gpu_cached or rb.base.header.flags.gpu_cached;
+                    if ((any_resident or ops >= g.matmulMinOps(T)) and la.data_offset == 0 and la.ld == a_cols and rb.data_offset == 0 and rb.ld == b_cols) {
                         if (g.matmulResident(T, la.base, rb.base, out, la.rows, rb.cols, la.cols, la.trans, rb.trans)) {
                             break :blk Value.obj(&out.header);
                         }
@@ -2447,7 +2452,8 @@ pub fn tryMatmulRowLists(
                     const a_cols = if (a_mat.trans) m else k;
                     const b_cols = if (b_mat.trans) k else n;
                     const ops = std.math.mul(usize, std.math.mul(usize, m, n) catch std.math.maxInt(usize), k) catch std.math.maxInt(usize);
-                    if (ops >= g.matmulMinOps(T) and a_mat.elem_offset == 0 and a_mat.ld == a_cols and b_mat.elem_offset == 0 and b_mat.ld == b_cols) {
+                    const any_resident = a_mat.base_dense.header.flags.gpu_cached or b_mat.base_dense.header.flags.gpu_cached;
+                    if ((any_resident or ops >= g.matmulMinOps(T)) and a_mat.elem_offset == 0 and a_mat.ld == a_cols and b_mat.elem_offset == 0 and b_mat.ld == b_cols) {
                         did_gpu = g.matmulResident(T, a_mat.base_dense, b_mat.base_dense, flat_c, m, n, k, a_mat.trans, b_mat.trans);
                     }
                 }

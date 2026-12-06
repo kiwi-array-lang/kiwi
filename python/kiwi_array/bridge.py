@@ -31,6 +31,8 @@ DTYPE_CODES = {
     "int64": 3,
     "float32": 4,
     "float64": 5,
+    "int8": 6,
+    "int16": 7,
 }
 
 CODE_TO_CTYPE = {
@@ -39,6 +41,8 @@ CODE_TO_CTYPE = {
     3: ctypes.c_int64,
     4: ctypes.c_float,
     5: ctypes.c_double,
+    6: ctypes.c_int8,
+    7: ctypes.c_int16,
 }
 
 
@@ -187,12 +191,37 @@ def _load_cdll(path: Path) -> ctypes.CDLL:
     return lib
 
 
+def _maybe_hint_tpu_library() -> None:
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
+        return
+    if os.environ.get("TPU_LIBRARY_PATH") or os.environ.get("PJRT_TPU_PATH"):
+        return
+    if os.environ.get("KIWI_TPU", "0") in ("", "0", "false", "False"):
+        return
+    if not (os.path.exists("/dev/vfio/0") or os.path.exists("/dev/accel0") or os.environ.get("COLAB_TPU_ADDR") or os.environ.get("TPU_NAME")):
+        return
+    try:
+        import importlib.util
+
+        spec = importlib.util.find_spec("libtpu")
+        if spec and spec.submodule_search_locations:
+            for loc in spec.submodule_search_locations:
+                cand = Path(loc) / "libtpu.so"
+                if cand.is_file():
+                    os.environ["TPU_LIBRARY_PATH"] = str(cand)
+                    return
+    except Exception:
+        pass
+
+
 class KiwiSession:
     """In-process Kiwi v2 session over the unified `kiwi.h` C ABI (zero per-call FFI frees)."""
 
     def __init__(self, device: str = "auto", library_path: Optional[Path | str] = None) -> None:
         if device not in DEVICE_VALUES:
             raise ValueError(f"Unknown device {device!r}; expected one of {tuple(DEVICE_VALUES)}")
+        if device != "cpu":
+            _maybe_hint_tpu_library()
         self.device = device
         self.library_path = Path(library_path) if library_path else find_library_path()
         self._lib = _load_cdll(self.library_path)

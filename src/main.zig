@@ -108,7 +108,7 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
     }
 
     const session = try kiwi.Session.create(alloc, .{
-        .pool_budget_bytes = 16 * 1024 * 1024,
+        .pool_budget_bytes = 64 * 1024 * 1024,
         .max_workers = workers,
         .gpu_mode = gpu_mode,
     });

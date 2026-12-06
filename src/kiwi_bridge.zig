@@ -94,7 +94,7 @@ pub export fn kiwi_create(device: c_int) ?*anyopaque {
     };
     const h = c_alloc.create(BridgeHandle) catch return null;
     const s = kiwi.Session.create(c_alloc, .{
-        .pool_budget_bytes = 16 * 1024 * 1024,
+        .pool_budget_bytes = 64 * 1024 * 1024,
         .max_workers = 0,
         .gpu_mode = gpu_mode,
     }) catch {
@@ -211,7 +211,7 @@ fn parseDims(dims_ptr: ?[*]const i64, ndim: usize, out_dims: *[8]usize) kiwi.KEr
     return total;
 }
 
-/// Polymorphic typed array setter supporting bool(0), u8(1), i32(2), i64(3), f32(4), f64(5).
+/// Polymorphic typed array setter supporting bool(0), u8(1), i32(2), i64(3), f32(4), f64(5), i8(6), i16(7).
 pub export fn kiwi_set_array(
     raw: ?*anyopaque,
     name_ptr: ?[*]const u8,
@@ -241,6 +241,8 @@ pub export fn kiwi_set_array(
             3 => h.session.heap.intValue(@as(*const i64, @ptrCast(@alignCast(data_ptr.?))).*) catch |err| return errorToStatus(err),
             4 => kiwi.Value.float(@floatCast(@as(*const f32, @ptrCast(@alignCast(data_ptr.?))).*)),
             5 => kiwi.Value.float(@as(*const f64, @ptrCast(@alignCast(data_ptr.?))).*),
+            6 => kiwi.Value.inlineInt(@as(*const i8, @ptrCast(@alignCast(data_ptr.?))).*),
+            7 => kiwi.Value.inlineInt(@as(*const i16, @ptrCast(@alignCast(data_ptr.?))).*),
             else => return 2,
         };
         defer h.session.heap.release(v);
@@ -255,6 +257,8 @@ pub export fn kiwi_set_array(
         3 => .i64,
         4 => .f32,
         5 => .f64,
+        6 => .i8,
+        7 => .i16,
         else => return 2,
     };
 
@@ -273,6 +277,8 @@ pub export fn kiwi_set_array(
                 }
             },
             .u8 => @memcpy(arr.payloadMut(.u8), @as([*]const u8, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
+            .i8 => @memcpy(arr.payloadMut(.i8), @as([*]const i8, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
+            .i16 => @memcpy(arr.payloadMut(.i16), @as([*]const i16, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
             .i32 => @memcpy(arr.payloadMut(.i32), @as([*]const i32, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
             .i64 => @memcpy(arr.payloadMut(.i64), @as([*]const i64, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
             .f32 => @memcpy(arr.payloadMut(.f32), @as([*]const f32, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
@@ -313,6 +319,8 @@ pub export fn kiwi_get_array(
         .i64 => 3,
         .f32 => 4,
         .f64 => 5,
+        .i8 => 6,
+        .i16 => 7,
         else => return 2,
     };
 
@@ -322,6 +330,8 @@ pub export fn kiwi_get_array(
 
     const data_ptr: ?*const anyopaque = if (dense.len == 0) null else switch (dense.header.dtype) {
         .u8 => @ptrCast(dense.payloadConst(.u8).ptr),
+        .i8 => @ptrCast(dense.payloadConst(.i8).ptr),
+        .i16 => @ptrCast(dense.payloadConst(.i16).ptr),
         .i32 => @ptrCast(dense.payloadConst(.i32).ptr),
         .i64 => @ptrCast(dense.payloadConst(.i64).ptr),
         .f32 => @ptrCast(dense.payloadConst(.f32).ptr),
@@ -353,7 +363,7 @@ pub export fn kiwi_runtime_info(raw: ?*anyopaque, out_len: ?*usize) [*:0]const u
     const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
     const blas_name = kiwi.blas.backendName();
     const msg = if (h.session.vm.ensureGpu()) |g|
-        std.fmt.bufPrint(h.info_buf[0 .. h.info_buf.len - 1], "kiwi-zig-v2 blas={s} gpu={s}({s})", .{ blas_name, kiwi.gpu.backend_label, g.deviceName() }) catch "kiwi-zig-v2"
+        std.fmt.bufPrint(h.info_buf[0 .. h.info_buf.len - 1], "kiwi-zig-v2 blas={s} gpu={s}({s})", .{ blas_name, g.backendLabel(), g.deviceName() }) catch "kiwi-zig-v2"
     else
         std.fmt.bufPrint(h.info_buf[0 .. h.info_buf.len - 1], "kiwi-zig-v2 blas={s} gpu=off", .{blas_name}) catch "kiwi-zig-v2";
     h.info_buf[msg.len] = 0;
