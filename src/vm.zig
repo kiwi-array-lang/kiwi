@@ -1,0 +1,1240 @@
+const std = @import("std");
+const lexer = @import("lexer.zig");
+const ast_mod = @import("ast.zig");
+const compile_mod = @import("compile.zig");
+const value_mod = @import("value.zig");
+const heap_mod = @import("heap.zig");
+const array_mod = @import("array.zig");
+const table_mod = @import("table.zig");
+const verbs_mod = @import("verbs.zig");
+const adverbs_mod = @import("adverbs.zig");
+const kernels = @import("kernels.zig");
+const blas_mod = @import("blas.zig");
+const gpu_mod = @import("gpu.zig");
+const morsel_mod = @import("morsel.zig");
+const accounting = @import("accounting_allocator.zig");
+
+const Value = value_mod.Value;
+const KError = value_mod.KError;
+const BuiltinId = value_mod.BuiltinId;
+const VerbKind = lexer.VerbKind;
+const Opcode = compile_mod.Opcode;
+const Inst = compile_mod.Inst;
+const Code = compile_mod.Code;
+const MoveFlags = compile_mod.MoveFlags;
+const FastAdverbOp = compile_mod.FastAdverbOp;
+const SymbolTable = compile_mod.SymbolTable;
+const Heap = heap_mod.Heap;
+const ObjHeader = heap_mod.ObjHeader;
+const ClosureObj = heap_mod.ClosureObj;
+const AdverbKind = heap_mod.AdverbKind;
+const MorselPool = morsel_mod.MorselPool;
+
+pub const max_reg_stack: usize = 4096;
+pub const max_call_frames: usize = 64;
+
+pub const NativeFn = *const fn (user_ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value;
+
+/// Sentinel stored in empty slots of the dense `globals` array (non-heap, distinct from `Value.nil()`).
+const unset_global = Value{ .raw = Value.bool_tag | Value.imm_nil_subtag | 0xdead };
+
+const CallFrame = struct {
+    code: *const Code,
+    upvalues: []const Value,
+    base: usize,
+    needed: usize,
+    pc: usize,
+    ret_dst: u8,
+};
+
+pub const Vm = struct {
+    allocator: std.mem.Allocator,
+    heap: *Heap,
+    symbols: *SymbolTable,
+    pool: ?*MorselPool = null,
+    gpu: ?*gpu_mod.GpuContext = null,
+    gpu_mode: gpu_mod.GpuMode = .off,
+    gpu_tried_init: bool = false,
+    globals: std.ArrayListUnmanaged(Value) = .empty,
+    /// Keeps compiled chunks that define child closures alive across REPL turns.
+    retained_codes: std.ArrayListUnmanaged(*Code) = .empty,
+    max_steps: u64 = 0, // 0 = unlimited
+    steps: u64 = 0,
+
+    // Bounded execution stack (heap-allocated once per Vm so Session stays small)
+    regs: []Value,
+    reg_top: usize = 0,
+    call_depth: usize = 0,
+
+    pub fn init(allocator: std.mem.Allocator, heap: *Heap, symbols: *SymbolTable) KError!Vm {
+        const regs = try allocator.alloc(Value, max_reg_stack);
+        @memset(regs, Value.nil());
+        return .{
+            .allocator = allocator,
+            .heap = heap,
+            .symbols = symbols,
+            .regs = regs,
+        };
+    }
+
+    pub fn deinit(self: *Vm) void {
+        for (self.globals.items) |v| {
+            if (v.raw != unset_global.raw) self.heap.release(v);
+        }
+        self.globals.deinit(self.allocator);
+        for (self.regs) |r| self.heap.release(r);
+        self.allocator.free(self.regs);
+        for (self.retained_codes.items) |c| {
+            c.deinit(self.allocator, self.heap);
+            self.allocator.destroy(c);
+        }
+        self.retained_codes.deinit(self.allocator);
+        if (self.gpu) |g| {
+            g.deinit();
+            self.gpu = null;
+        }
+    }
+
+    pub fn setGlobal(self: *Vm, sym_id: u32, val: Value) KError!void {
+        const retained = self.heap.retain(val);
+        errdefer self.heap.release(retained);
+        const idx: usize = sym_id;
+        if (idx >= self.globals.items.len) {
+            const old_len = self.globals.items.len;
+            try self.globals.resize(self.allocator, idx + 1);
+            @memset(self.globals.items[old_len .. idx + 1], unset_global);
+        }
+        const prev = self.globals.items[idx];
+        if (prev.raw != unset_global.raw) {
+            self.heap.release(prev);
+        }
+        self.globals.items[idx] = retained;
+    }
+
+    pub inline fn getGlobal(self: *const Vm, sym_id: u32) ?Value {
+        const idx: usize = sym_id;
+        if (idx < self.globals.items.len) {
+            const v = self.globals.items[idx];
+            if (v.raw != unset_global.raw) return v;
+        }
+        return null;
+    }
+
+    pub fn ensureGpu(self: *Vm) ?*gpu_mod.GpuContext {
+        if (self.gpu) |g| return g;
+        if (self.gpu_mode == .off or self.gpu_tried_init) return null;
+        self.gpu_tried_init = true;
+        self.gpu = gpu_mod.GpuContext.init(self.allocator);
+        if (self.gpu) |g| {
+            if (self.gpu_mode == .metal) {
+                // Explicit `--gpu` mode lowers dispatch thresholds so user benchmarks hit GPU readily.
+                g.matmul_min_ops = 128 * 128 * 128;
+                g.unary_min_len = 65_536;
+            }
+        }
+        return self.gpu;
+    }
+
+    pub fn evalSource(self: *Vm, src: []const u8) KError!Value {
+        const code = try compile_mod.compileSource(self.allocator, self.heap, self.symbols, src);
+        var keep = false;
+        defer if (!keep) {
+            code.deinit(self.allocator, self.heap);
+            self.allocator.destroy(code);
+        };
+        if (code.children.len > 0) {
+            try self.retained_codes.append(self.allocator, code);
+            keep = true;
+        }
+        self.steps = 0;
+        return self.runCode(code, &.{}, &.{});
+    }
+
+    /// Executes `code` with `args` placed in registers `0..args.len` and captured `upvalues`.
+    /// Uses an explicit call-frame stack for bytecode-to-bytecode calls (zero native recursion!).
+    /// Returns an owned `Value` (caller must `heap.release`).
+    pub fn runCode(self: *Vm, init_code: *const Code, init_args: []const Value, init_upvalues: []const Value) KError!Value {
+        if (self.call_depth >= max_call_frames) return error.Domain;
+        const init_needed: usize = @max(@as(usize, init_code.num_regs), @max(@as(usize, init_code.arity), init_args.len));
+        if (self.reg_top + init_needed > self.regs.len) return error.Domain;
+
+        const entry_reg_top = self.reg_top;
+        const entry_call_depth = self.call_depth;
+
+        var frames: [max_call_frames]CallFrame = undefined;
+        var local_depth: usize = 0;
+
+        var code: *const Code = init_code;
+        var upvalues: []const Value = init_upvalues;
+        var base: usize = entry_reg_top;
+        var needed: usize = init_needed;
+        self.reg_top = base + needed;
+        self.call_depth = entry_call_depth + 1;
+
+        errdefer {
+            for (self.regs[entry_reg_top..self.reg_top]) |*slot| {
+                if (slot.isHeap()) self.heap.release(slot.*);
+                slot.* = Value.nil();
+            }
+            self.reg_top = entry_reg_top;
+            self.call_depth = entry_call_depth;
+        }
+
+        var frame = self.regs[base .. base + needed];
+        for (init_args, 0..) |arg, i| {
+            if (i < frame.len) frame[i] = if (arg.isHeap()) self.heap.retain(arg) else arg;
+        }
+
+        var insts = code.code;
+        if (insts.len == 0) {
+            for (frame) |*slot| {
+                if (slot.isHeap()) self.heap.release(slot.*);
+                slot.* = Value.nil();
+            }
+            self.reg_top = entry_reg_top;
+            self.call_depth = entry_call_depth;
+            return Value.nil();
+        }
+
+        var pc: usize = 0;
+
+        // Labeled-switch threaded dispatch loop
+        @setEvalBranchQuota(4000);
+        dispatch: switch (insts[pc].op) {
+            .nop => {
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .move => {
+                const inst = insts[pc];
+                const is_move = (code.move_flags[pc] & MoveFlags.move_a) != 0;
+                const val = self.readReg(frame, inst.a, is_move);
+                self.writeReg(frame, inst.dst, val);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .load_const => {
+                const inst = insts[pc];
+                const c = code.consts[inst.uimm16()];
+                const val = if (c.isHeap()) self.heap.retain(c) else c;
+                self.writeReg(frame, inst.dst, val);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .load_int => {
+                const inst = insts[pc];
+                self.writeReg(frame, inst.dst, Value.inlineInt(inst.imm16()));
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .load_nil => {
+                const inst = insts[pc];
+                self.writeReg(frame, inst.dst, Value.nil());
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .load_builtin => {
+                const inst = insts[pc];
+                const bid: BuiltinId = @fromBackingInt(inst.a);
+                const val = if (inst.b != 0) blk: {
+                    const c = try self.heap.allocClosureForcedMonad(bid);
+                    break :blk Value.closurePtr(&c.header);
+                } else Value.builtin(bid);
+                self.writeReg(frame, inst.dst, val);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .load_global => {
+                const inst = insts[pc];
+                const g = self.getGlobal(inst.uimm16()) orelse return error.Name;
+                self.writeReg(frame, inst.dst, if (g.isHeap()) self.heap.retain(g) else g);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .store_global => {
+                const inst = insts[pc];
+                try self.setGlobal(inst.uimm16(), frame[inst.dst]);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .load_upval => {
+                const inst = insts[pc];
+                if (inst.a >= upvalues.len) return error.Internal;
+                const uv = upvalues[inst.a];
+                self.writeReg(frame, inst.dst, if (uv.isHeap()) self.heap.retain(uv) else uv);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .make_closure => {
+                const inst = insts[pc];
+                const child = code.children[inst.uimm16()];
+                var cap_buf: [64]Value = undefined;
+                if (child.upvalues.len > cap_buf.len) return error.Domain;
+                for (child.upvalues, 0..) |spec, i| {
+                    cap_buf[i] = if (spec.is_local) frame[spec.index] else upvalues[spec.index];
+                }
+                const clos = try self.heap.allocClosureBytecode(child, cap_buf[0..child.upvalues.len]);
+                self.writeReg(frame, inst.dst, Value.closurePtr(&clos.header));
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .make_list => {
+                const inst = insts[pc];
+                const count: usize = inst.b;
+                const list = try array_mod.initDense(self.heap, .val, count);
+                const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", list.asObj());
+                const slots = dense.payloadMut(.val);
+                for (0..count) |i| {
+                    slots[i] = self.heap.retain(frame[inst.a + i]);
+                }
+                const tight = table_mod.tightenList(self.heap, list) catch |err| {
+                    self.heap.release(list);
+                    return err;
+                };
+                self.writeReg(frame, inst.dst, tight);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .make_adverb => {
+                const inst = insts[pc];
+                const adv: AdverbKind = @fromBackingInt(inst.b);
+                const clos = try self.heap.allocClosureDerived(frame[inst.a], adv);
+                self.writeReg(frame, inst.dst, Value.closurePtr(&clos.header));
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .make_left_proj => {
+                const inst = insts[pc];
+                const proj_args = [_]Value{ frame[inst.a], Value.nil() };
+                const clos = try self.heap.allocClosureProjection(frame[inst.b], &proj_args);
+                self.writeReg(frame, inst.dst, Value.closurePtr(&clos.header));
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .make_compose => {
+                const inst = insts[pc];
+                const clos = try self.heap.allocClosureComposition(frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, Value.closurePtr(&clos.header));
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_adverb_1 => {
+                const inst = insts[pc];
+                const fop: FastAdverbOp = @fromBackingInt(inst.b);
+                const res = try self.evalFastAdverb1(fop, frame[inst.a]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_dot => {
+                const inst = insts[pc];
+                const res = try self.evalFastDot(frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_group_count => {
+                const inst = insts[pc];
+                const res = try self.evalFastGroupCount(frame[inst.a]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_group_sum => {
+                const inst = insts[pc];
+                const res = try self.evalFastGroupAgg(.sum, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_group_min => {
+                const inst = insts[pc];
+                const res = try self.evalFastGroupAgg(.min, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_group_max => {
+                const inst = insts[pc];
+                const res = try self.evalFastGroupAgg(.max, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .jmp => {
+                const off = insts[pc].imm16();
+                const next_pc: i64 = @as(i64, @intCast(pc)) + 1 + off;
+                pc = @intCast(next_pc);
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .jmp_if_false => {
+                const inst = insts[pc];
+                const truthy = try isTruthy(frame[inst.dst]);
+                if (!truthy) {
+                    const next_pc: i64 = @as(i64, @intCast(pc)) + 1 + inst.imm16();
+                    pc = @intCast(next_pc);
+                } else {
+                    pc += 1;
+                }
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .call => {
+                const inst = insts[pc];
+                try self.tick();
+                const callee = frame[inst.a];
+                const argc: usize = inst.b;
+                const call_args = frame[inst.a + 1 .. inst.a + 1 + argc];
+                // Fast flat-frame call for direct bytecode closures with exact arity & no elided holes
+                if ((callee.raw & Value.tag_mask) == Value.closure_tag) {
+                    const clos: *ClosureObj = @fieldParentPtr("header", callee.asHeapHeader());
+                    if (clos.payload == .bytecode) {
+                        const bc = clos.payload.bytecode;
+                        const target: *const Code = @ptrCast(@alignCast(bc.code));
+                        const arity_ok = (argc == target.arity) or (argc == 1 and target.arity == 0);
+                        if (arity_ok) {
+                            var has_hole = false;
+                            for (call_args) |ca| {
+                                if (ca.isNil()) {
+                                    has_hole = true;
+                                    break;
+                                }
+                            }
+                            if (!has_hole) {
+                                if (self.call_depth >= max_call_frames or local_depth >= max_call_frames) return error.Domain;
+                                const new_needed: usize = @max(@as(usize, target.num_regs), @max(@as(usize, target.arity), argc));
+                                if (self.reg_top + new_needed > self.regs.len) return error.Domain;
+
+                                frames[local_depth] = .{
+                                    .code = code,
+                                    .upvalues = upvalues,
+                                    .base = base,
+                                    .needed = needed,
+                                    .pc = pc + 1,
+                                    .ret_dst = inst.dst,
+                                };
+                                local_depth += 1;
+                                const new_base = self.reg_top;
+                                self.reg_top = new_base + new_needed;
+                                self.call_depth += 1;
+                                const new_frame = self.regs[new_base .. new_base + new_needed];
+                                for (call_args, 0..) |ca, ci| {
+                                    new_frame[ci] = if (ca.isHeap()) self.heap.retain(ca) else ca;
+                                }
+                                code = target;
+                                upvalues = bc.upvalues;
+                                base = new_base;
+                                needed = new_needed;
+                                frame = new_frame;
+                                insts = target.code;
+                                pc = 0;
+                                continue :dispatch insts[0].op;
+                            }
+                        }
+                    }
+                }
+                const res = try self.callValue(callee, call_args);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .index_assign => {
+                const inst = insts[pc];
+                const sym_id = frame[inst.a].asSym();
+                const idx_val = frame[inst.a + 1];
+                const rhs_val = frame[inst.a + 2];
+                const cv: ?VerbKind = if (inst.b == 0) null else @fromBackingInt(inst.b - 1);
+                const res = try verbs_mod.evalIndexAssign(self, sym_id, idx_val, rhs_val, cv);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .ret => {
+                const inst = insts[pc];
+                const is_move = (code.move_flags[pc] & MoveFlags.move_a) != 0;
+                const ret_val = self.readReg(frame, inst.dst, is_move);
+                for (frame) |*slot| {
+                    if (slot.isHeap()) self.heap.release(slot.*);
+                    slot.* = Value.nil();
+                }
+                self.reg_top = base;
+                self.call_depth -= 1;
+                if (local_depth == 0) return ret_val;
+                local_depth -= 1;
+                const caller = frames[local_depth];
+                code = caller.code;
+                upvalues = caller.upvalues;
+                base = caller.base;
+                needed = caller.needed;
+                frame = self.regs[base .. base + needed];
+                insts = code.code;
+                pc = caller.pc;
+                self.writeReg(frame, caller.ret_dst, ret_val);
+                continue :dispatch insts[pc].op;
+            },
+
+            // Hot arithmetic & comparison opcodes (inline NaN-boxed scalar fast paths + COW in-place array reuse!)
+            .add => {
+                const inst = insts[pc];
+                const a = frame[inst.a];
+                const b = frame[inst.b];
+                if (a.isInlineInt() and b.isInlineInt()) {
+                    const s = a.asInlineInt() + b.asInlineInt();
+                    self.writeReg(frame, inst.dst, if (Value.fitsInlineInt(s)) Value.inlineInt(s) else try self.heap.intValue(s));
+                } else if (a.isFloat64() and b.isFloat64()) {
+                    self.writeReg(frame, inst.dst, Value.float(a.asFloat64() + b.asFloat64()));
+                } else {
+                    const mf = code.move_flags[pc];
+                    const ma = (mf & MoveFlags.move_a) != 0;
+                    const mb = (mf & MoveFlags.move_b) != 0;
+                    const res = try verbs_mod.evalDyadReuse(self, .plus, a, b, ma, mb);
+                    self.writeReg(frame, inst.dst, res);
+                    self.releaseMoved(frame, inst, ma, mb);
+                }
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .sub => {
+                const inst = insts[pc];
+                const a = frame[inst.a];
+                const b = frame[inst.b];
+                if (a.isInlineInt() and b.isInlineInt()) {
+                    const d = a.asInlineInt() - b.asInlineInt();
+                    self.writeReg(frame, inst.dst, if (Value.fitsInlineInt(d)) Value.inlineInt(d) else try self.heap.intValue(d));
+                } else if (a.isFloat64() and b.isFloat64()) {
+                    self.writeReg(frame, inst.dst, Value.float(a.asFloat64() - b.asFloat64()));
+                } else {
+                    const mf = code.move_flags[pc];
+                    const ma = (mf & MoveFlags.move_a) != 0;
+                    const mb = (mf & MoveFlags.move_b) != 0;
+                    const res = try verbs_mod.evalDyadReuse(self, .minus, a, b, ma, mb);
+                    self.writeReg(frame, inst.dst, res);
+                    self.releaseMoved(frame, inst, ma, mb);
+                }
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .mul => {
+                const inst = insts[pc];
+                const a = frame[inst.a];
+                const b = frame[inst.b];
+                if (a.isInlineInt() and b.isInlineInt()) {
+                    const prod = @mulWithOverflow(a.asInlineInt(), b.asInlineInt());
+                    const res = if (prod[1] == 0 and Value.fitsInlineInt(prod[0]))
+                        Value.inlineInt(prod[0])
+                    else
+                        try self.evalDyad(.star, a, b);
+                    self.writeReg(frame, inst.dst, res);
+                } else if (a.isFloat64() and b.isFloat64()) {
+                    self.writeReg(frame, inst.dst, Value.float(a.asFloat64() * b.asFloat64()));
+                } else {
+                    const mf = code.move_flags[pc];
+                    const ma = (mf & MoveFlags.move_a) != 0;
+                    const mb = (mf & MoveFlags.move_b) != 0;
+                    const res = try verbs_mod.evalDyadReuse(self, .star, a, b, ma, mb);
+                    self.writeReg(frame, inst.dst, res);
+                    self.releaseMoved(frame, inst, ma, mb);
+                }
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .div => {
+                const inst = insts[pc];
+                const mf = code.move_flags[pc];
+                const ma = (mf & MoveFlags.move_a) != 0;
+                const mb = (mf & MoveFlags.move_b) != 0;
+                const res = try verbs_mod.evalDyadReuse(self, .percent, frame[inst.a], frame[inst.b], ma, mb);
+                self.writeReg(frame, inst.dst, res);
+                self.releaseMoved(frame, inst, ma, mb);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .min => {
+                const inst = insts[pc];
+                const a = frame[inst.a];
+                const b = frame[inst.b];
+                if (a.isInlineInt() and b.isInlineInt()) {
+                    self.writeReg(frame, inst.dst, Value.inlineInt(@min(a.asInlineInt(), b.asInlineInt())));
+                } else {
+                    const mf = code.move_flags[pc];
+                    const ma = (mf & MoveFlags.move_a) != 0;
+                    const mb = (mf & MoveFlags.move_b) != 0;
+                    const res = try verbs_mod.evalDyadReuse(self, .amp, a, b, ma, mb);
+                    self.writeReg(frame, inst.dst, res);
+                    self.releaseMoved(frame, inst, ma, mb);
+                }
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .max => {
+                const inst = insts[pc];
+                const a = frame[inst.a];
+                const b = frame[inst.b];
+                if (a.isInlineInt() and b.isInlineInt()) {
+                    self.writeReg(frame, inst.dst, Value.inlineInt(@max(a.asInlineInt(), b.asInlineInt())));
+                } else {
+                    const mf = code.move_flags[pc];
+                    const ma = (mf & MoveFlags.move_a) != 0;
+                    const mb = (mf & MoveFlags.move_b) != 0;
+                    const res = try verbs_mod.evalDyadReuse(self, .pipe, a, b, ma, mb);
+                    self.writeReg(frame, inst.dst, res);
+                    self.releaseMoved(frame, inst, ma, mb);
+                }
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .less => {
+                const inst = insts[pc];
+                const a = frame[inst.a];
+                const b = frame[inst.b];
+                const res = if (a.isInlineInt() and b.isInlineInt())
+                    Value.fromBool(a.asInlineInt() < b.asInlineInt())
+                else if (a.isFloat64() and b.isFloat64())
+                    Value.fromBool(a.asFloat64() < b.asFloat64())
+                else
+                    try self.evalDyad(.lt, a, b);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .more => {
+                const inst = insts[pc];
+                const a = frame[inst.a];
+                const b = frame[inst.b];
+                const res = if (a.isInlineInt() and b.isInlineInt())
+                    Value.fromBool(a.asInlineInt() > b.asInlineInt())
+                else if (a.isFloat64() and b.isFloat64())
+                    Value.fromBool(a.asFloat64() > b.asFloat64())
+                else
+                    try self.evalDyad(.gt, a, b);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+            .equal => {
+                const inst = insts[pc];
+                const a = frame[inst.a];
+                const b = frame[inst.b];
+                const res = if (a.isInlineInt() and b.isInlineInt())
+                    Value.fromBool(a.raw == b.raw)
+                else if (a.isFloat64() and b.isFloat64())
+                    Value.fromBool(a.asFloat64() == b.asFloat64())
+                else
+                    try self.evalDyad(.eq, a, b);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                continue :dispatch insts[pc].op;
+            },
+
+            // Structural dyads
+            .concat => {
+                const inst = insts[pc];
+                const res = try self.evalDyad(.comma, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .take => {
+                const inst = insts[pc];
+                const res = try self.evalDyad(.hash, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .drop => {
+                const inst = insts[pc];
+                const res = try self.evalDyad(.underscore, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .cast => {
+                const inst = insts[pc];
+                const res = try self.evalDyad(.dollar, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .find => {
+                const inst = insts[pc];
+                const res = try self.evalDyad(.question, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .at => {
+                const inst = insts[pc];
+                const res = try self.evalDyad(.at, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .dot => {
+                const inst = insts[pc];
+                const res = try self.evalDyad(.dot, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .match => {
+                const inst = insts[pc];
+                const res = try self.evalDyad(.tilde, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .bang => {
+                const inst = insts[pc];
+                const res = try self.evalDyad(.bang, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .caret => {
+                const inst = insts[pc];
+                const res = try self.evalDyad(.caret, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+
+            .monad_verb => {
+                const inst = insts[pc];
+                const verb: VerbKind = @fromBackingInt(inst.b);
+                const res = try self.evalMonad(verb, frame[inst.a]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+        }
+    }
+
+    inline fn tick(self: *Vm) KError!void {
+        if (self.max_steps != 0) {
+            self.steps += 1;
+            if (self.steps > self.max_steps) return error.Domain;
+        }
+    }
+
+    inline fn readReg(self: *Vm, frame: []Value, idx: u8, is_move: bool) Value {
+        if (is_move) {
+            const v = frame[idx];
+            frame[idx] = Value.nil();
+            return v;
+        }
+        return self.heap.retain(frame[idx]);
+    }
+
+    inline fn writeReg(self: *Vm, frame: []Value, idx: u8, val: Value) void {
+        if (frame[idx].isHeap()) self.heap.release(frame[idx]);
+        frame[idx] = val;
+    }
+
+    inline fn releaseMoved(self: *Vm, frame: []Value, inst: Inst, move_a: bool, move_b: bool) void {
+        if (move_a and inst.a != inst.dst and frame[inst.a].isHeap()) {
+            self.heap.release(frame[inst.a]);
+            frame[inst.a] = Value.nil();
+        }
+        if (move_b and inst.b != inst.dst and frame[inst.b].isHeap()) {
+            self.heap.release(frame[inst.b]);
+            frame[inst.b] = Value.nil();
+        }
+    }
+
+    pub fn callValue(self: *Vm, callee: Value, args: []const Value) KError!Value {
+        try self.tick();
+        switch (callee.tag()) {
+            .builtin => {
+                const verb = builtinToVerb(callee.asBuiltin()) orelse return error.Unsupported;
+                if (args.len == 1) {
+                    if (args[0].isNil()) return self.heap.retain(callee);
+                    return self.evalMonad(verb, args[0]);
+                }
+                if (args.len == 2) {
+                    if (args[0].isNil() or args[1].isNil()) {
+                        const p = try self.heap.allocClosureProjection(callee, args);
+                        return Value.closurePtr(&p.header);
+                    }
+                    return self.evalDyad(verb, args[0], args[1]);
+                }
+                if ((args.len == 3 or args.len == 4) and (verb == .at or verb == .dot)) {
+                    return verbs_mod.evalAmendDispatch(self, verb == .dot, args);
+                }
+                if (args.len == 3 and verb == .question) {
+                    return verbs_mod.evalSplice(self, args);
+                }
+                return error.Arity;
+            },
+            .closure => {
+                const clos: *ClosureObj = @fieldParentPtr("header", callee.asHeapHeader());
+                switch (clos.payload) {
+                    .bytecode => |bc| {
+                        const target: *const Code = @ptrCast(@alignCast(bc.code));
+                        if (args.len == 0 and target.arity <= 1) {
+                            return self.runCode(target, &.{}, bc.upvalues);
+                        }
+                        // Check for elided slots or partial application -> projection
+                        var has_hole = false;
+                        for (args) |a| {
+                            if (a.isNil()) {
+                                has_hole = true;
+                                break;
+                            }
+                        }
+                        if (has_hole or (args.len < target.arity and !(args.len == 1 and target.arity == 0))) {
+                            var bound: [16]Value = undefined;
+                            const total = @max(args.len, @as(usize, target.arity));
+                            if (total > bound.len) return error.Arity;
+                            for (0..total) |i| {
+                                bound[i] = if (i < args.len) args[i] else Value.nil();
+                            }
+                            const p = try self.heap.allocClosureProjection(callee, bound[0..total]);
+                            return Value.closurePtr(&p.header);
+                        }
+                        if (args.len > target.arity and target.arity > 0) return error.Arity;
+                        return self.runCode(target, args, bc.upvalues);
+                    },
+                    .projection => |proj| {
+                        var filled: [16]Value = undefined;
+                        if (proj.args.len > filled.len) return error.Arity;
+                        var ai: usize = 0;
+                        var still_has_hole = false;
+                        for (proj.args, 0..) |slot, i| {
+                            if (slot.isNil() and ai < args.len) {
+                                filled[i] = args[ai];
+                                ai += 1;
+                            } else {
+                                filled[i] = slot;
+                            }
+                            if (filled[i].isNil()) still_has_hole = true;
+                        }
+                        if (ai < args.len) return error.Arity;
+                        if (still_has_hole) {
+                            const p = try self.heap.allocClosureProjection(proj.callee, filled[0..proj.args.len]);
+                            return Value.closurePtr(&p.header);
+                        }
+                        return self.callValue(proj.callee, filled[0..proj.args.len]);
+                    },
+                    .derived => |d| {
+                        for (args) |a| {
+                            if (a.isNil()) {
+                                const p = try self.heap.allocClosureProjection(callee, args);
+                                return Value.closurePtr(&p.header);
+                            }
+                        }
+                        return adverbs_mod.evalAdverb(self, d.base, d.adverb, args);
+                    },
+                    .forced_monad => |fm| {
+                        if (args.len != 1) return error.Arity;
+                        const verb = builtinToVerb(fm.verb) orelse return error.Unsupported;
+                        return self.evalMonad(verb, args[0]);
+                    },
+                    .composition => |comp| {
+                        const mid = try self.callValue(comp.g, args);
+                        defer self.heap.release(mid);
+                        return self.callValue(comp.f, &.{mid});
+                    },
+                    .native => |nat| {
+                        const fn_ptr: NativeFn = @ptrCast(@alignCast(nat.fn_ptr));
+                        return fn_ptr(nat.user_ctx, self, args);
+                    },
+                }
+            },
+            .obj => return verbs_mod.evalIndex(self, callee, args),
+            .sym => {
+                if (args.len == 1) {
+                    const sname = self.symbols.nameOf(callee.asSym());
+                    // Growler float-bit constructor: `` `fb 0x3ff0000000000000 `` -> `1.0`
+                    if (std.mem.eql(u8, sname, "fb")) {
+                        const arg = args[0];
+                        if (arg.isObj() and isArrayObj(arg.asObj()) and arg.asObj().dtype == .u8 and array_mod.arrayLen(arg.asObj()) == 8) {
+                            const dense = try array_mod.ensureDense(self.heap, @constCast(arg.asObj()));
+                            defer self.heap.releaseHeader(&dense.header);
+                            const bits = std.mem.readInt(u64, dense.payloadConst(.u8)[0..8], .big);
+                            return Value.float(@bitCast(bits));
+                        }
+                        return error.Domain;
+                    }
+                    // JSON serializer: `` `j@x `` / `` `j x ``
+                    if (std.mem.eql(u8, sname, "j")) {
+                        return verbs_mod.encodeJsonValue(self, args[0]);
+                    }
+                }
+                return error.Type;
+            },
+            else => return error.Type,
+        }
+    }
+
+    fn evalFastDot(self: *Vm, lhs: Value, rhs: Value) KError!Value {
+        if (lhs.isObj() and rhs.isObj()) {
+            const lh = lhs.asObj();
+            const rh = rhs.asObj();
+            if (isArrayObj(lh) and isArrayObj(rh) and lh.rank == 1 and rh.rank == 1) {
+                const len = array_mod.arrayLen(lh);
+                if (len != array_mod.arrayLen(rh)) return error.Length;
+                // Zero-intermediate BLAS / SIMD float dot product
+                if (lh.dtype == .f64 and rh.dtype == .f64) {
+                    if (array_mod.contiguousSlice(.f64, lh)) |la| {
+                        if (array_mod.contiguousSlice(.f64, rh)) |rb| {
+                            return Value.float(blas_mod.dot(f64, la, rb));
+                        }
+                    }
+                }
+                if (lh.dtype == .f32 and rh.dtype == .f32) {
+                    const use_cuda_dot = (comptime gpu_mod.is_cuda) and
+                        (lh.flags.gpu_cached or rh.flags.gpu_cached or
+                            (self.gpu_mode == .metal and len >= 65_536) or
+                            len >= gpu_mod.default_unary_min_len) and
+                        self.ensureGpu() != null;
+                    if (!use_cuda_dot) {
+                        if (array_mod.contiguousSlice(.f32, lh)) |la| {
+                            if (array_mod.contiguousSlice(.f32, rh)) |rb| {
+                                return Value.float(@floatCast(blas_mod.dot(f32, la, rb)));
+                            }
+                        }
+                    }
+                }
+                // Zero-intermediate exact SIMD i32 dot product:
+                // Splits each exact i64 product into signed hi32 (`p >> 32`, in -2^30..2^30) and unsigned lo32 (`p & 0xFFFFFFFF`),
+                // so 4x SIMD i64/u64 accumulators handle up to 2^32 elements with zero overflow and zero inner-loop scalar flushes.
+                if (lh.dtype == .i32 and rh.dtype == .i32) {
+                    if (array_mod.contiguousSlice(.i32, lh)) |la| {
+                        if (array_mod.contiguousSlice(.i32, rh)) |rb| {
+                            const V4_32 = @Vector(4, i32);
+                            const V4_64 = @Vector(4, i64);
+                            const V4_U64 = @Vector(4, u64);
+                            const mask_lo: V4_U64 = @splat(0xFFFF_FFFF);
+                            var hi0: V4_64 = @splat(0);
+                            var hi1: V4_64 = @splat(0);
+                            var lo0: V4_U64 = @splat(0);
+                            var lo1: V4_U64 = @splat(0);
+                            var i: usize = 0;
+                            while (i + 8 <= len) : (i += 8) {
+                                const a0: V4_64 = @intCast(@as(V4_32, la[i..][0..4].*));
+                                const b0: V4_64 = @intCast(@as(V4_32, rb[i..][0..4].*));
+                                const p0 = a0 * b0;
+                                hi0 += p0 >> @splat(32);
+                                lo0 += @as(V4_U64, @bitCast(p0)) & mask_lo;
+
+                                const a1: V4_64 = @intCast(@as(V4_32, la[i + 4 ..][0..4].*));
+                                const b1: V4_64 = @intCast(@as(V4_32, rb[i + 4 ..][0..4].*));
+                                const p1 = a1 * b1;
+                                hi1 += p1 >> @splat(32);
+                                lo1 += @as(V4_U64, @bitCast(p1)) & mask_lo;
+                            }
+                            var total: i128 = (@as(i128, @reduce(.Add, hi0 + hi1)) << 32) + @as(i128, @reduce(.Add, lo0 + lo1));
+                            while (i < len) : (i += 1) {
+                                total += @as(i128, la[i]) * @as(i128, rb[i]);
+                            }
+                            const total_i64 = std.math.cast(i64, total) orelse return error.Domain;
+                            return self.heap.intValue(total_i64);
+                        }
+                    }
+                }
+            }
+        }
+        const prod = try self.evalDyad(.star, lhs, rhs);
+        defer self.heap.release(prod);
+        return self.evalFastAdverb1(.sum_over, prod);
+    }
+
+    pub fn tryGpuReduceF32(self: *Vm, rop: gpu_mod.ReduceOp, hdr: *const heap_mod.ObjHeader) ?Value {
+        if (comptime !gpu_mod.is_gpu_host) return null;
+        if (hdr.kind != .dense_array or hdr.dtype != .f32) return null;
+        const ad: *const heap_mod.DenseHeader = @fieldParentPtr("header", hdr);
+        if (ad.len == 0) return null;
+        if (comptime gpu_mod.is_cuda) {
+            if (hdr.flags.gpu_cached or (self.gpu_mode == .metal and ad.len >= 65_536) or ad.len >= gpu_mod.default_unary_min_len) {
+                if (self.ensureGpu()) |g| {
+                    if (g.reduceF32Resident(rop, ad, ad.len)) |res| {
+                        return Value.float32(res);
+                    }
+                }
+            }
+        } else if (comptime gpu_mod.is_metal) {
+            if (self.gpu_mode == .metal and ad.len >= 65_536) {
+                if (self.ensureGpu()) |g| {
+                    const a_nc: gpu_mod.NoCopySpan = .{
+                        .base = @constCast(ad.rawBytesConst()),
+                        .total_bytes = heap_mod.DenseHeader.allocTotalBytes(ad.cap_bytes),
+                        .offset = heap_mod.dense_payload_offset,
+                    };
+                    if (g.reduceF32NoCopy(rop, ad.payloadConst(.f32), a_nc)) |res| {
+                        return Value.float32(res);
+                    }
+                }
+            }
+        }
+        return null;
+    }
+
+    fn evalFastAdverb1(self: *Vm, fop: FastAdverbOp, arg: Value) KError!Value {
+        if (arg.isObj()) {
+            const hdr = arg.asObj();
+            if (hdr.kind == .dense_array or hdr.kind == .strided_view or hdr.kind == .range_array) {
+                if (hdr.dtype.isNumeric()) {
+                    const gpu_rop: ?gpu_mod.ReduceOp = switch (fop) {
+                        .sum_over => .sum,
+                        .min_over => .min,
+                        .max_over => .max,
+                        else => null,
+                    };
+                    if (gpu_rop) |rop| {
+                        if (self.tryGpuReduceF32(rop, hdr)) |res| return res;
+                    }
+                    return switch (fop) {
+                        .sum_over => kernels.reduceFlat(self.heap, self.pool, .sum, hdr),
+                        .min_over => kernels.reduceFlat(self.heap, self.pool, .min, hdr),
+                        .max_over => kernels.reduceFlat(self.heap, self.pool, .max, hdr),
+                        .sum_scan => kernels.scanFlat(self.heap, .add, hdr),
+                        .min_scan => kernels.scanFlat(self.heap, .min, hdr),
+                        .max_scan => kernels.scanFlat(self.heap, .max, hdr),
+                    };
+                }
+            }
+        }
+        // Fallback through general adverb handler (e.g., scalars or nested `.val` lists)
+        const base_verb: VerbKind = switch (fop) {
+            .sum_over, .sum_scan => .plus,
+            .min_over, .min_scan => .amp,
+            .max_over, .max_scan => .pipe,
+        };
+        const adv: AdverbKind = switch (fop) {
+            .sum_over, .min_over, .max_over => .over,
+            .sum_scan, .min_scan, .max_scan => .scan,
+        };
+        const base_val = Value.builtin(base_verb.toBuiltinId());
+        return adverbs_mod.evalAdverb(self, base_val, adv, &.{arg});
+    }
+
+    fn evalFastGroupCount(self: *Vm, k_val: Value) KError!Value {
+        if (try verbs_mod.tryGroupedCount(self, k_val)) |res| return res;
+        const grouped = try verbs_mod.evalMonad(self, .eq, k_val);
+        defer self.heap.release(grouped);
+        return adverbs_mod.evalAdverb(self, Value.builtin(.count), .each, &.{grouped});
+    }
+
+    fn evalFastGroupAgg(self: *Vm, comptime op: verbs_mod.GroupAggOp, v_val: Value, k_val: Value) KError!Value {
+        if (try verbs_mod.tryGroupedAgg(self, op, v_val, k_val)) |res| return res;
+        const grouped = try verbs_mod.evalMonad(self, .eq, k_val);
+        defer self.heap.release(grouped);
+        const indexed = try verbs_mod.evalIndex(self, v_val, &.{grouped});
+        defer self.heap.release(indexed);
+        const base_b: BuiltinId = switch (op) {
+            .sum => .add,
+            .min => .minimum,
+            .max => .maximum,
+        };
+        const derived = try self.heap.allocClosureDerived(Value.builtin(base_b), .over);
+        const dval = Value.closurePtr(&derived.header);
+        defer self.heap.release(dval);
+        return adverbs_mod.evalAdverb(self, dval, .each, &.{indexed});
+    }
+
+    inline fn evalMonad(self: *Vm, verb: VerbKind, rhs: Value) KError!Value {
+        return verbs_mod.evalMonad(self, verb, rhs);
+    }
+
+    inline fn evalDyad(self: *Vm, verb: VerbKind, lhs: Value, rhs: Value) KError!Value {
+        return verbs_mod.evalDyad(self, verb, lhs, rhs);
+    }
+};
+
+fn isTruthy(v: Value) KError!bool {
+    return switch (v.tag()) {
+        .bool => v.asBool(),
+        .int => v.asInt() != 0,
+        else => error.Type,
+    };
+}
+
+fn builtinToVerb(id: BuiltinId) ?VerbKind {
+    return switch (id) {
+        .identity => .colon,
+        .add => .plus,
+        .sub => .minus,
+        .mul => .star,
+        .div => .percent,
+        .minimum => .amp,
+        .maximum => .pipe,
+        .less => .lt,
+        .more => .gt,
+        .equal => .eq,
+        .not => .tilde,
+        .iota => .bang,
+        .concat => .comma,
+        .null_fill_without => .caret,
+        .take => .hash,
+        .drop => .underscore,
+        .cast => .dollar,
+        .find => .question,
+        .apply => .at,
+        .eval_string => .dot,
+        else => null,
+    };
+}
+
+fn isArrayObj(hdr: *const ObjHeader) bool {
+    return hdr.kind == .dense_array or hdr.kind == .strided_view or hdr.kind == .range_array;
+}
+
+// ---------------------------------------------------------------------------
+// End-to-End VM, Closure, Conditional, OOM & Fuzz Tests
+// ---------------------------------------------------------------------------
+
+test "VM executes K arithmetic, vectors, lambdas, closures, projections, cond, and adverbs with zero leaks" {
+    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
+    {
+        var heap = Heap.init(acct.allocator(), 0);
+        defer heap.deinit();
+        var syms = try SymbolTable.init(acct.allocator());
+        defer syms.deinit();
+        var vm = try Vm.init(acct.allocator(), &heap, &syms);
+        defer vm.deinit();
+
+        // Right-to-left precedence & dot product via SIMD + fast_adverb_1
+        {
+            const r1 = try vm.evalSource("2*5+3");
+            defer heap.release(r1);
+            try std.testing.expectEqual(@as(i64, 16), r1.asInt());
+
+            const r2 = try vm.evalSource("+/1 2 3*4 5 6");
+            defer heap.release(r2);
+            try std.testing.expectEqual(@as(i64, 32), r2.asInt());
+
+            const r3 = try vm.evalSource("+/101b+011b");
+            defer heap.release(r3);
+            try std.testing.expectEqual(@as(i64, 4), r3.asInt());
+        }
+
+        // Prefix scan & range & reverse
+        {
+            const r = try vm.evalSource("+\\1 2 3 4");
+            defer heap.release(r);
+            try std.testing.expectEqual(@as(usize, 4), array_mod.arrayLen(r.asObj()));
+            try std.testing.expectEqual(@as(i64, 10), (try array_mod.getElement(&heap, r.asObj(), 3)).asInt());
+
+            const r2 = try vm.evalSource("+/|!10");
+            defer heap.release(r2);
+            try std.testing.expectEqual(@as(i64, 45), r2.asInt());
+        }
+
+        // Lambdas, lexical closures (upvalues), projections, and short-circuiting `$[...]`
+        {
+            const r = try vm.evalSource("adder:{[k] {k+x}}; inc10:adder 10; inc10 32");
+            defer heap.release(r);
+            try std.testing.expectEqual(@as(i64, 42), r.asInt());
+
+            const r_proj = try vm.evalSource("f:{x-y}; sub3:f[;3]; sub3 10");
+            defer heap.release(r_proj);
+            try std.testing.expectEqual(@as(i64, 7), r_proj.asInt());
+
+            const r_lproj = try vm.evalSource("add5:(5+); add5 17");
+            defer heap.release(r_lproj);
+            try std.testing.expectEqual(@as(i64, 22), r_lproj.asInt());
+
+            // Short-circuit cond: untaken branch calls undefined `nope` and must NOT error!
+            const r_cond = try vm.evalSource("$[1b;42;nope 1]");
+            defer heap.release(r_cond);
+            try std.testing.expectEqual(@as(i64, 42), r_cond.asInt());
+
+            // Converge adverb `/` with short-circuit `$[...]`
+            const r_conv = try vm.evalSource("({$[x<5;x+1;x]}/)0");
+            defer heap.release(r_conv);
+            try std.testing.expectEqual(@as(i64, 5), r_conv.asInt());
+
+            // Recursive factorial
+            const r_fact = try vm.evalSource("fact:{$[x<2;1;x*fact x-1]}; fact 6");
+            defer heap.release(r_fact);
+            try std.testing.expectEqual(@as(i64, 720), r_fact.asInt());
+        }
+
+        // Compound assign & spaced minus
+        {
+            const r = try vm.evalSource("a:10; a+:5; a*:2; a");
+            defer heap.release(r);
+            try std.testing.expectEqual(@as(i64, 30), r.asInt());
+
+            const r_neg = try vm.evalSource("+/- 1 -2");
+            defer heap.release(r_neg);
+            try std.testing.expectEqual(@as(i64, 1), r_neg.asInt());
+        }
+    }
+    try acct.expectZeroLeaks();
+}
+
+fn vmOomScenario(allocator: std.mem.Allocator) !void {
+    var heap = Heap.init(allocator, 0);
+    defer heap.deinit();
+    var syms = try SymbolTable.init(allocator);
+    defer syms.deinit();
+    var vm = try Vm.init(allocator, &heap, &syms);
+    defer vm.deinit();
+
+    const r = try vm.evalSource("f:{[k] {k+x}}; g:f 10; +/g 1 2 3 4");
+    defer heap.release(r);
+}
+
+test "OOM fault injection across lex -> parse -> compile -> VM leaks zero bytes" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, vmOomScenario, .{});
+}
+
+fn fuzzVmEval(_: void, smith: *std.testing.Smith) !void {
+    var raw: [64]u8 = undefined;
+    const n = smith.slice(&raw);
+    const src = raw[0..n];
+
+    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
+    {
+        var heap = Heap.init(acct.allocator(), 0);
+        defer heap.deinit();
+        var syms = try SymbolTable.init(acct.allocator());
+        defer syms.deinit();
+        var vm = try Vm.init(acct.allocator(), &heap, &syms);
+        defer vm.deinit();
+        vm.max_steps = 256;
+
+        if (vm.evalSource(src)) |res| {
+            heap.release(res);
+        } else |_| {}
+    }
+    try acct.expectZeroLeaks();
+}
+
+test "fuzz lex -> parse -> compile -> VM on arbitrary bytes (no panic, step-bounded, 0 leaks)" {
+    try std.testing.fuzz({}, fuzzVmEval, .{
+        .corpus = &.{
+            "1+2",
+            "+/1 2 3*4 5 6",
+            "{$[x<3;x+1;x]}/0",
+            "f:{x+y}; f[;2] 5",
+            "- 1 -2",
+            "(((()))",
+            "{[a;b] a+:b; a}[1;2]",
+        },
+    });
+}

@@ -1,0 +1,74 @@
+const std = @import("std");
+const ast_mod = @import("ast.zig");
+const session_mod = @import("session.zig");
+const render_mod = @import("render.zig");
+const value_mod = @import("value.zig");
+
+const Session = session_mod.Session;
+const KError = value_mod.KError;
+
+pub const EvalOutcome = union(enum) {
+    empty,
+    quit,
+    ok: []u8, // caller owns slice allocated with `allocator`
+    err: []const u8, // static error name
+};
+
+/// Returns `false` if `line` is a pure top-level assignment (`a:1`, `a[0]:2`, `a+:1`) or ends with `;`,
+/// matching Kiwi REPL / browser / Apple app transcript echo rules.
+pub fn lineShouldEcho(allocator: std.mem.Allocator, raw_line: []const u8) bool {
+    const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
+    if (trimmed.len == 0 or trimmed[0] == '/' or trimmed[trimmed.len - 1] == ';') return false;
+    var parsed = ast_mod.parse(allocator, trimmed) catch return true;
+    defer parsed.deinit(allocator);
+    const root_node = parsed.nodes.items[parsed.root];
+    return switch (root_node) {
+        .assign, .index_assign => false,
+        .seq => |s| blk: {
+            if (s.items_len == 0) break :blk false;
+            const last = parsed.nodes.items[parsed.extraSlice(s.items_start, s.items_len)[s.items_len - 1]];
+            break :blk switch (last) {
+                .assign, .index_assign => false,
+                else => true,
+            };
+        },
+        else => true,
+    };
+}
+
+/// Shared single-line / script evaluator used by CLI/REPL, Wasm API, and C bridge.
+/// Keeps formatting, directive handling (`\\`), and suppression rules in one place.
+pub fn evalLine(allocator: std.mem.Allocator, session: *Session, raw_line: []const u8) KError!EvalOutcome {
+    const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
+    if (trimmed.len == 0) return .empty;
+    if (std.mem.eql(u8, trimmed, "\\\\")) return .quit;
+    if (trimmed[0] == '/' and std.mem.indexOfScalar(u8, trimmed, '\n') == null) return .empty;
+
+    const suppress_output = trimmed[trimmed.len - 1] == ';';
+    const val = session.eval(trimmed) catch |err| {
+        if (err == error.OutOfMemory) return error.OutOfMemory;
+        return .{ .err = @errorName(err) };
+    };
+    defer session.heap.release(val);
+
+    if (suppress_output or val.isNil()) return .empty;
+    const text = try render_mod.formatValue(allocator, &session.heap, &session.symbols, val);
+    return .{ .ok = text };
+}
+
+test "repl_eval handles empty lines, comments, suppression, quit, values, and errors" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+
+    try std.testing.expectEqual(EvalOutcome.empty, try evalLine(alloc, s, "   / comment"));
+    try std.testing.expectEqual(EvalOutcome.quit, try evalLine(alloc, s, "\\\\"));
+    try std.testing.expectEqual(EvalOutcome.empty, try evalLine(alloc, s, "a:42;"));
+
+    const r1 = try evalLine(alloc, s, "a+8");
+    defer alloc.free(r1.ok);
+    try std.testing.expectEqualStrings("50", r1.ok);
+
+    const r2 = try evalLine(alloc, s, "unknown_name");
+    try std.testing.expectEqualStrings("Name", r2.err);
+}

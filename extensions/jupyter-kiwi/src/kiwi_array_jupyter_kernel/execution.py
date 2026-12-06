@@ -15,7 +15,6 @@ class SessionProtocol(Protocol):
 class CellOutput:
     line_no: int
     text: str
-    autograd_path: str
     display_mime: str | None = None
     display_data: str | None = None
 
@@ -79,7 +78,6 @@ def execute_cell(session: SessionProtocol, code: str) -> list[CellOutput]:
                 CellOutput(
                     line_no=line_no,
                     text=result.text,
-                    autograd_path=result.autograd_path,
                     display_mime=result.display_mime,
                     display_data=result.display_data,
                 )

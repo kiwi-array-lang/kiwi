@@ -1,0 +1,947 @@
+const std = @import("std");
+const value_mod = @import("value.zig");
+const heap_mod = @import("heap.zig");
+const array_mod = @import("array.zig");
+const kernels = @import("kernels.zig");
+const table_mod = @import("table.zig");
+const verbs = @import("verbs.zig");
+const vm_mod = @import("vm.zig");
+
+const Value = value_mod.Value;
+const KError = value_mod.KError;
+const Heap = heap_mod.Heap;
+const DenseHeader = heap_mod.DenseHeader;
+const AdverbKind = heap_mod.AdverbKind;
+const Vm = vm_mod.Vm;
+
+const isArray = table_mod.isArray;
+
+pub fn evalAdverb(vm: *Vm, base: Value, adverb: AdverbKind, args: []const Value) KError!Value {
+    if (args.len == 0) return error.Arity;
+    return switch (adverb) {
+        .over => evalOver(vm, base, args),
+        .scan => evalScan(vm, base, args),
+        .each => evalEach(vm, base, args),
+        .each_right => evalEachRight(vm, base, args),
+        .each_left => evalEachLeft(vm, base, args),
+        .each_prior => evalEachPrior(vm, base, args),
+    };
+}
+
+fn evalOver(vm: *Vm, base: Value, args: []const Value) KError!Value {
+    const heap = vm.heap;
+
+    // Non-callable `base`: string join (`sep / strs`) or base decode (`b / digits`)
+    if (!isCallable(base)) {
+        if (args.len != 1) return error.Arity;
+        if (base.isChar() or (isArray(base) and base.asObj().dtype == .u8)) {
+            return stringJoin(heap, base, args[0]);
+        }
+        if (base.isInt() or (isArray(base) and base.asObj().dtype.isSignedInt())) {
+            return baseDecode(heap, base, args[0]);
+        }
+        return error.Type;
+    }
+
+    // Variadic projection: e.g. `{(x,y,z)}/[1; 2 3 4]` when `args.len < closure.arity`
+    if (closureArity(base)) |arity| {
+        if (arity >= 3 and args.len < arity and arity <= 16) {
+            const derived = try heap.allocClosureDerived(base, .over);
+            const dval = Value.closurePtr(&derived.header);
+            defer heap.release(dval);
+            var padded: [16]Value = undefined;
+            for (0..args.len) |i| padded[i] = args[i];
+            for (args.len..arity) |i| padded[i] = Value.nil();
+            const proj = try heap.allocClosureProjection(dval, padded[0..arity]);
+            return Value.closurePtr(&proj.header);
+        }
+    }
+
+    if (args.len == 1) {
+        const x = args[0];
+        // Dict fold: `f/ d` folds over `d.values`
+        if (table_mod.isDict(x)) {
+            const d: *const heap_mod.DictObj = @fieldParentPtr("header", x.asHeapHeader());
+            return evalOver(vm, base, &.{d.values});
+        }
+        // Builtin SIMD / GPU fast path for `+/`, `&/`, `|/`
+        if (base.tag() == .builtin and isArray(x) and x.asObj().dtype.isNumeric()) {
+            switch (base.asBuiltin()) {
+                .add => return vm.tryGpuReduceF32(.sum, x.asObj()) orelse kernels.reduceFlat(heap, vm.pool, .sum, x.asObj()),
+                .minimum => return vm.tryGpuReduceF32(.min, x.asObj()) orelse kernels.reduceFlat(heap, vm.pool, .min, x.asObj()),
+                .maximum => return vm.tryGpuReduceF32(.max, x.asObj()) orelse kernels.reduceFlat(heap, vm.pool, .max, x.asObj()),
+                else => {},
+            }
+        }
+        // Builtin verb over scalar returns scalar unchanged (`+/42` -> 42, `&/2` -> 2, `-/3` -> 3)
+        if (base.tag() == .builtin and !isArray(x)) {
+            return heap.retain(x);
+        }
+        // Converge fixed point if `base` is a 1-arg lambda/closure or `x` is non-array
+        if (isMonadicClosure(base) or !isArray(x)) {
+            var cur = heap.retain(x);
+            errdefer heap.release(cur);
+            while (true) {
+                const next = try vm.callValue(base, &.{cur});
+                if (try verbs.deepMatch(heap, cur, next) or try verbs.deepMatch(heap, x, next)) {
+                    heap.release(next);
+                    return cur;
+                }
+                heap.release(cur);
+                cur = next;
+            }
+        }
+        // General left fold over array elements
+        const hdr = x.asObj();
+        const len = array_mod.arrayLen(hdr);
+        if (len == 0) return emptyReduceIdentity(heap, base, hdr);
+        var acc = try array_mod.getElement(heap, hdr, 0);
+        errdefer heap.release(acc);
+        for (1..len) |i| {
+            const elem = try array_mod.getElement(heap, hdr, i);
+            defer heap.release(elem);
+            const next = try vm.callValue(base, &.{ acc, elem });
+            heap.release(acc);
+            acc = next;
+        }
+        return acc;
+    }
+
+    if (args.len == 2) {
+        const lhs = args[0];
+        const rhs = args[1];
+        // Do-N (`n f/ x`) or While (`cond f/ x`) when `base` is a 1-arg callable
+        if (isMonadicClosure(base)) {
+            if (lhs.isInt()) {
+                const n = lhs.asInt();
+                if (n < 0) return error.Domain;
+                var cur = heap.retain(rhs);
+                errdefer heap.release(cur);
+                var step: i64 = 0;
+                while (step < n) : (step += 1) {
+                    const next = try vm.callValue(base, &.{cur});
+                    heap.release(cur);
+                    cur = next;
+                }
+                return cur;
+            }
+            if (isCallable(lhs)) {
+                var cur = heap.retain(rhs);
+                errdefer heap.release(cur);
+                while (true) {
+                    const cond = try vm.callValue(lhs, &.{cur});
+                    defer heap.release(cond);
+                    if (!try isTruthyValue(cond)) return cur;
+                    const next = try vm.callValue(base, &.{cur});
+                    heap.release(cur);
+                    cur = next;
+                }
+            }
+        }
+        // Seeded fold: `seed f/ dict` or `seed f/ list`
+        if (table_mod.isDict(rhs)) {
+            const d: *const heap_mod.DictObj = @fieldParentPtr("header", rhs.asHeapHeader());
+            return evalOver(vm, base, &.{ lhs, d.values });
+        }
+        if (!isArray(rhs)) return vm.callValue(base, &.{ lhs, rhs });
+        const rh = rhs.asObj();
+        const len = array_mod.arrayLen(rh);
+        var acc = heap.retain(lhs);
+        errdefer heap.release(acc);
+        for (0..len) |i| {
+            const elem = try array_mod.getElement(heap, rh, i);
+            defer heap.release(elem);
+            const next = try vm.callValue(base, &.{ acc, elem });
+            heap.release(acc);
+            acc = next;
+        }
+        return acc;
+    }
+
+    // Multi-arg fold: `f/[seed; xs; ys; ...]`
+    if (args.len >= 3 and args.len <= 16) {
+        var len: ?usize = null;
+        for (args[1..]) |a| {
+            if (isArray(a)) {
+                const n = array_mod.arrayLen(a.asObj());
+                if (len) |l| {
+                    if (l != n) return error.Length;
+                } else len = n;
+            }
+        }
+        const n = len orelse return vm.callValue(base, args);
+        var acc = heap.retain(args[0]);
+        errdefer heap.release(acc);
+        var call_buf: [16]Value = undefined;
+        for (0..n) |i| {
+            call_buf[0] = acc;
+            var loaded: usize = 0;
+            defer for (call_buf[1 .. 1 + loaded]) |v| heap.release(v);
+            for (args[1..], 0..) |a, k| {
+                call_buf[1 + k] = if (isArray(a)) try array_mod.getElement(heap, a.asObj(), i) else heap.retain(a);
+                loaded += 1;
+            }
+            const next = try vm.callValue(base, call_buf[0..args.len]);
+            heap.release(acc);
+            acc = next;
+        }
+        return acc;
+    }
+
+    return error.Arity;
+}
+
+fn evalScan(vm: *Vm, base: Value, args: []const Value) KError!Value {
+    const heap = vm.heap;
+
+    // Non-callable `base`: string split (`sep \ str`) or base encode (`b \ n`)
+    if (!isCallable(base)) {
+        if (args.len != 1) return error.Arity;
+        if (base.isChar() or (isArray(base) and base.asObj().dtype == .u8)) {
+            return stringSplit(heap, base, args[0]);
+        }
+        if (base.isInt() or (isArray(base) and base.asObj().dtype.isSignedInt())) {
+            return baseEncode(heap, base, args[0]);
+        }
+        return error.Type;
+    }
+
+    // Variadic projection: e.g. `{(x,y,z)}\[1; 2 3 4]` when `args.len < closure.arity`
+    if (closureArity(base)) |arity| {
+        if (arity >= 3 and args.len < arity and arity <= 16) {
+            const derived = try heap.allocClosureDerived(base, .scan);
+            const dval = Value.closurePtr(&derived.header);
+            defer heap.release(dval);
+            var padded: [16]Value = undefined;
+            for (0..args.len) |i| padded[i] = args[i];
+            for (args.len..arity) |i| padded[i] = Value.nil();
+            const proj = try heap.allocClosureProjection(dval, padded[0..arity]);
+            return Value.closurePtr(&proj.header);
+        }
+    }
+
+    if (args.len == 1) {
+        const x = args[0];
+        // Dict scan: `f\ d` scans `d.values` and preserves `d.keys`
+        if (table_mod.isDict(x)) {
+            const d: *const heap_mod.DictObj = @fieldParentPtr("header", x.asHeapHeader());
+            const scanned = try evalScan(vm, base, &.{d.values});
+            defer heap.release(scanned);
+            return table_mod.makeDict(heap, d.keys, scanned);
+        }
+        // Table scan: `f\ t` scans each column and preserves column names
+        if (table_mod.isTable(x)) {
+            const t: *const heap_mod.TableObj = @fieldParentPtr("header", x.asHeapHeader());
+            const vh = t.values.asObj();
+            const ncols = array_mod.arrayLen(vh);
+            const out_cols = try array_mod.initDense(heap, .val, ncols);
+            defer heap.release(out_cols);
+            const cslots = @as(*DenseHeader, @fieldParentPtr("header", out_cols.asObj())).payloadMut(.val);
+            @memset(cslots, Value.nil());
+            for (0..ncols) |c| {
+                const col = try array_mod.getElement(heap, vh, c);
+                defer heap.release(col);
+                cslots[c] = try evalScan(vm, base, &.{col});
+            }
+            const tbl = try heap.allocTable(t.columns, out_cols);
+            return Value.obj(&tbl.header);
+        }
+        if (base.tag() == .builtin and isArray(x) and x.asObj().dtype.isNumeric()) {
+            switch (base.asBuiltin()) {
+                .add => return kernels.scanFlat(heap, .add, x.asObj()),
+                .minimum => return kernels.scanFlat(heap, .min, x.asObj()),
+                .maximum => return kernels.scanFlat(heap, .max, x.asObj()),
+                else => {},
+            }
+        }
+        // Converge scan
+        if (isMonadicClosure(base) or !isArray(x)) {
+            var items: std.ArrayListUnmanaged(Value) = .empty;
+            defer {
+                for (items.items) |it| heap.release(it);
+                items.deinit(heap.backing);
+            }
+            var cur = heap.retain(x);
+            errdefer heap.release(cur);
+            try items.append(heap.backing, cur);
+            while (true) {
+                const next = try vm.callValue(base, &.{cur});
+                if (try verbs.deepMatch(heap, cur, next) or try verbs.deepMatch(heap, x, next)) {
+                    heap.release(next);
+                    break;
+                }
+                try items.append(heap.backing, next);
+                cur = next;
+            }
+            return listFromSliceTighten(heap, items.items);
+        }
+        // General running scan over array
+        const hdr = x.asObj();
+        const len = array_mod.arrayLen(hdr);
+        if (len == 0) return array_mod.initDense(heap, hdr.dtype, 0);
+        const out = try array_mod.initDense(heap, .val, len);
+        errdefer heap.release(out);
+        const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
+        @memset(slots, Value.nil());
+        const first_elem = try array_mod.getElement(heap, hdr, 0);
+        if (base.tag() == .builtin and base.asBuiltin() == .concat and !isArray(first_elem)) {
+            defer heap.release(first_elem);
+            slots[0] = try verbs.evalMonad(vm, .comma, first_elem);
+        } else {
+            slots[0] = first_elem;
+        }
+        for (1..len) |i| {
+            const elem = try array_mod.getElement(heap, hdr, i);
+            defer heap.release(elem);
+            slots[i] = try vm.callValue(base, &.{ slots[i - 1], elem });
+        }
+        return table_mod.tightenList(heap, out);
+    }
+
+    if (args.len == 2) {
+        const lhs = args[0];
+        const rhs = args[1];
+        if (isMonadicClosure(base)) {
+            if (lhs.isInt()) {
+                const n = lhs.asInt();
+                if (n < 0) return error.Domain;
+                const out = try array_mod.initDense(heap, .val, @intCast(n + 1));
+                errdefer heap.release(out);
+                const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
+                @memset(slots, Value.nil());
+                slots[0] = heap.retain(rhs);
+                for (1..@as(usize, @intCast(n + 1))) |i| {
+                    slots[i] = try vm.callValue(base, &.{slots[i - 1]});
+                }
+                return table_mod.tightenList(heap, out);
+            }
+            if (isCallable(lhs)) {
+                var items: std.ArrayListUnmanaged(Value) = .empty;
+                defer {
+                    for (items.items) |it| heap.release(it);
+                    items.deinit(heap.backing);
+                }
+                var cur = heap.retain(rhs);
+                errdefer heap.release(cur);
+                try items.append(heap.backing, cur);
+                while (true) {
+                    const cond = try vm.callValue(lhs, &.{cur});
+                    defer heap.release(cond);
+                    if (!try isTruthyValue(cond)) break;
+                    const next = try vm.callValue(base, &.{cur});
+                    try items.append(heap.backing, next);
+                    cur = next;
+                }
+                return listFromSliceTighten(heap, items.items);
+            }
+        }
+        if (table_mod.isDict(rhs)) {
+            const d: *const heap_mod.DictObj = @fieldParentPtr("header", rhs.asHeapHeader());
+            const scanned = try evalScan(vm, base, &.{ lhs, d.values });
+            defer heap.release(scanned);
+            return table_mod.makeDict(heap, d.keys, scanned);
+        }
+        if (!isArray(rhs)) return vm.callValue(base, &.{ lhs, rhs });
+        const rh = rhs.asObj();
+        const len = array_mod.arrayLen(rh);
+        const out = try array_mod.initDense(heap, .val, len);
+        errdefer heap.release(out);
+        const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
+        @memset(slots, Value.nil());
+        var acc = heap.retain(lhs);
+        defer heap.release(acc);
+        for (0..len) |i| {
+            const elem = try array_mod.getElement(heap, rh, i);
+            defer heap.release(elem);
+            const next = try vm.callValue(base, &.{ acc, elem });
+            heap.release(acc);
+            acc = next;
+            slots[i] = heap.retain(acc);
+        }
+        return table_mod.tightenList(heap, out);
+    }
+
+    // Multi-arg scan: `f\[seed; xs; ys; ...]`
+    if (args.len >= 3 and args.len <= 16) {
+        var len: ?usize = null;
+        for (args[1..]) |a| {
+            if (isArray(a)) {
+                const n = array_mod.arrayLen(a.asObj());
+                if (len) |l| {
+                    if (l != n) return error.Length;
+                } else len = n;
+            }
+        }
+        const n = len orelse {
+            const res = try vm.callValue(base, args);
+            defer heap.release(res);
+            return verbs.evalMonad(vm, .comma, res);
+        };
+        const out = try array_mod.initDense(heap, .val, n);
+        errdefer heap.release(out);
+        const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
+        @memset(slots, Value.nil());
+        var acc = heap.retain(args[0]);
+        defer heap.release(acc);
+        var call_buf: [16]Value = undefined;
+        for (0..n) |i| {
+            call_buf[0] = acc;
+            var loaded: usize = 0;
+            defer for (call_buf[1 .. 1 + loaded]) |v| heap.release(v);
+            for (args[1..], 0..) |a, k| {
+                call_buf[1 + k] = if (isArray(a)) try array_mod.getElement(heap, a.asObj(), i) else heap.retain(a);
+                loaded += 1;
+            }
+            const next = try vm.callValue(base, call_buf[0..args.len]);
+            heap.release(acc);
+            acc = next;
+            slots[i] = heap.retain(acc);
+        }
+        return table_mod.tightenList(heap, out);
+    }
+
+    return error.Arity;
+}
+
+fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
+    const heap = vm.heap;
+    if (args.len == 1) {
+        const x = args[0];
+        if (table_mod.isDict(x)) {
+            const d: *const heap_mod.DictObj = @fieldParentPtr("header", x.asHeapHeader());
+            const mapped = try evalEach(vm, base, &.{d.values});
+            defer heap.release(mapped);
+            return table_mod.makeDict(heap, d.keys, mapped);
+        }
+        if (!isArray(x)) return vm.callValue(base, &.{x});
+        const hdr = x.asObj();
+        const len = array_mod.arrayLen(hdr);
+        const out = try table_mod.ValListBuilder.init(heap, len);
+        errdefer out.deinit();
+        for (0..len) |i| {
+            const elem = try array_mod.getElement(heap, hdr, i);
+            defer heap.release(elem);
+            out.slots[i] = try vm.callValue(base, &.{elem});
+        }
+        return out.finishTighten();
+    }
+
+    if (args.len == 2) {
+        const a = args[0];
+        const b = args[1];
+        const a_arr = isArray(a);
+        const b_arr = isArray(b);
+        if (!a_arr and !b_arr) return vm.callValue(base, &.{ a, b });
+        const len: usize = if (a_arr and b_arr) blk: {
+            const al = array_mod.arrayLen(a.asObj());
+            const bl = array_mod.arrayLen(b.asObj());
+            if (al != bl) return error.Length;
+            break :blk al;
+        } else if (a_arr) array_mod.arrayLen(a.asObj()) else array_mod.arrayLen(b.asObj());
+
+        const out = try table_mod.ValListBuilder.init(heap, len);
+        errdefer out.deinit();
+        for (0..len) |i| {
+            const ea = if (a_arr) try array_mod.getElement(heap, a.asObj(), i) else heap.retain(a);
+            defer heap.release(ea);
+            const eb = if (b_arr) try array_mod.getElement(heap, b.asObj(), i) else heap.retain(b);
+            defer heap.release(eb);
+            out.slots[i] = try vm.callValue(base, &.{ ea, eb });
+        }
+        return out.finishTighten();
+    }
+
+    // Multi-arg each: `f'[xs; ys; zs; ...]`
+    if (args.len >= 3 and args.len <= 16) {
+        var len: ?usize = null;
+        for (args) |a| {
+            if (isArray(a)) {
+                const n = array_mod.arrayLen(a.asObj());
+                if (len) |l| {
+                    if (l != n) return error.Length;
+                } else len = n;
+            }
+        }
+        const n = len orelse return vm.callValue(base, args);
+        const out = try table_mod.ValListBuilder.init(heap, n);
+        errdefer out.deinit();
+        var call_buf: [16]Value = undefined;
+        for (0..n) |i| {
+            var loaded: usize = 0;
+            defer for (call_buf[0..loaded]) |v| heap.release(v);
+            for (args, 0..) |a, k| {
+                call_buf[k] = if (isArray(a)) try array_mod.getElement(heap, a.asObj(), i) else heap.retain(a);
+                loaded += 1;
+            }
+            out.slots[i] = try vm.callValue(base, call_buf[0..args.len]);
+        }
+        return out.finishTighten();
+    }
+
+    return error.Arity;
+}
+
+fn evalEachRight(vm: *Vm, base: Value, args: []const Value) KError!Value {
+    if (args.len != 2) return error.Arity;
+    const heap = vm.heap;
+    const lhs = args[0];
+    const rhs = args[1];
+    if (!isArray(rhs)) return vm.callValue(base, &.{ lhs, rhs });
+    const rh = rhs.asObj();
+    const len = array_mod.arrayLen(rh);
+    const out = try table_mod.ValListBuilder.init(heap, len);
+    errdefer out.deinit();
+    for (0..len) |i| {
+        const eb = try array_mod.getElement(heap, rh, i);
+        defer heap.release(eb);
+        out.slots[i] = try vm.callValue(base, &.{ lhs, eb });
+    }
+    return out.finishTighten();
+}
+
+fn isSumProdCompose(base: Value) bool {
+    if (base.tag() != .closure) return false;
+    const clos: *const heap_mod.ClosureObj = @fieldParentPtr("header", base.asHeapHeader());
+    switch (clos.payload) {
+        .composition => |comp| {
+            if (comp.g.tag() != .builtin or comp.g.asBuiltin() != .mul) return false;
+            if (comp.f.tag() != .closure) return false;
+            const fc: *const heap_mod.ClosureObj = @fieldParentPtr("header", comp.f.asHeapHeader());
+            return switch (fc.payload) {
+                .derived => |d| d.adverb == .over and d.base.tag() == .builtin and d.base.asBuiltin() == .add,
+                else => false,
+            };
+        },
+        else => return false,
+    }
+}
+
+fn evalEachLeft(vm: *Vm, base: Value, args: []const Value) KError!Value {
+    if (args.len != 2) return error.Arity;
+    const heap = vm.heap;
+    const lhs = args[0];
+    const rhs = args[1];
+    if (!isArray(lhs)) return vm.callValue(base, &.{ lhs, rhs });
+    const lh = lhs.asObj();
+
+    // Idiomatic K matmul fusion: `(+/*)\:[A; B]` -> 2D BLAS / Apple Metal GEMM
+    if (isArray(rhs) and isSumProdCompose(base)) {
+        const rh = rhs.asObj();
+        const min_dim: usize = if (vm.gpu_mode == .metal) 128 else 512;
+        const maybe_large = array_mod.arrayLen(lh) >= min_dim;
+        const gpu = if (maybe_large) vm.ensureGpu() else vm.gpu;
+        if (lh.rank == 2 and rh.rank == 2 and lh.dtype.isFloat() and lh.dtype == rh.dtype) {
+            return kernels.matmul2DWithGpu(heap, gpu, lh, rh);
+        }
+        if (try kernels.tryMatmulRowLists(heap, gpu, lh, rh)) |mat_val| {
+            return mat_val;
+        }
+    }
+
+    const len = array_mod.arrayLen(lh);
+    const out = try table_mod.ValListBuilder.init(heap, len);
+    errdefer out.deinit();
+    for (0..len) |i| {
+        const ea = try array_mod.getElement(heap, lh, i);
+        defer heap.release(ea);
+        out.slots[i] = try vm.callValue(base, &.{ ea, rhs });
+    }
+    return out.finishTighten();
+}
+
+fn evalEachPrior(vm: *Vm, base: Value, args: []const Value) KError!Value {
+    const heap = vm.heap;
+    if (args.len == 1) {
+        const x = args[0];
+        if (!isArray(x)) return heap.retain(x);
+        const hdr = x.asObj();
+        const len = array_mod.arrayLen(hdr);
+        if (len == 0) return array_mod.initDense(heap, hdr.dtype, 0);
+        const out = try table_mod.ValListBuilder.init(heap, len);
+        errdefer out.deinit();
+        out.slots[0] = try array_mod.getElement(heap, hdr, 0);
+        for (1..len) |i| {
+            const cur = try array_mod.getElement(heap, hdr, i);
+            defer heap.release(cur);
+            const prev = try array_mod.getElement(heap, hdr, i - 1);
+            defer heap.release(prev);
+            out.slots[i] = try vm.callValue(base, &.{ cur, prev });
+        }
+        return out.finishTighten();
+    }
+
+    if (args.len == 2) {
+        const seed = args[0];
+        const x = args[1];
+        if (!isArray(x)) return vm.callValue(base, &.{ x, seed });
+        const hdr = x.asObj();
+        const len = array_mod.arrayLen(hdr);
+
+        // Sliding-window fold: `w (f/)': x` (e.g. `1+/':11 22 33` -> `11 22 33`)
+        if (seed.isInt() and base.tag() == .closure) {
+            const clos: *const heap_mod.ClosureObj = @fieldParentPtr("header", base.asHeapHeader());
+            if (clos.payload == .derived and clos.payload.derived.adverb == .over) {
+                const wi = seed.asInt();
+                if (wi > 0) {
+                    const w: usize = @intCast(wi);
+                    const nwin = if (len >= w) len - w + 1 else 0;
+                    const out = try array_mod.initDense(heap, .val, nwin);
+                    errdefer heap.release(out);
+                    const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
+                    @memset(slots, Value.nil());
+                    for (0..nwin) |i| {
+                        const win = try array_mod.initDense(heap, .val, w);
+                        errdefer heap.release(win);
+                        const wslots = @as(*DenseHeader, @fieldParentPtr("header", win.asObj())).payloadMut(.val);
+                        @memset(wslots, Value.nil());
+                        for (0..w) |j| wslots[j] = try array_mod.getElement(heap, hdr, i + j);
+                        const tight_win = try table_mod.tightenList(heap, win);
+                        defer heap.release(tight_win);
+                        slots[i] = try vm.callValue(base, &.{tight_win});
+                    }
+                    return table_mod.tightenList(heap, out);
+                }
+            }
+        }
+
+        // Word-level 64x fast path for `seed &': bit_arr` and `seed |': bit_arr` (e.g. `0&':s=" "`)
+        if (base.tag() == .builtin and hdr.dtype == .bit and (seed.isBool() or (seed.isInt() and (seed.asInt() == 0 or seed.asInt() == 1)))) {
+            const bid = base.asBuiltin();
+            if (bid == .minimum or bid == .maximum) {
+                if (array_mod.contiguousSlice(.bit, hdr)) |src_words| {
+                    const out = try array_mod.initDense(heap, .bit, len);
+                    errdefer heap.release(out);
+                    const dst_words = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.bit);
+                    var carry: u64 = if (seed.isBool()) @intFromBool(seed.asBool()) else @intCast(seed.asInt());
+                    for (src_words, dst_words) |w, *d| {
+                        const prev_w = (w << 1) | carry;
+                        d.* = if (bid == .minimum) (w & prev_w) else (w | prev_w);
+                        carry = w >> 63;
+                    }
+                    array_mod.clearUnusedBitTail(dst_words, len);
+                    return out;
+                }
+            }
+        }
+
+        const out = try array_mod.initDense(heap, .val, len);
+        errdefer heap.release(out);
+        const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
+        @memset(slots, Value.nil());
+        var prev = heap.retain(seed);
+        defer heap.release(prev);
+        for (0..len) |i| {
+            const cur = try array_mod.getElement(heap, hdr, i);
+            defer heap.release(cur);
+            slots[i] = try vm.callValue(base, &.{ cur, prev });
+            heap.release(prev);
+            prev = heap.retain(cur);
+        }
+        return table_mod.tightenList(heap, out);
+    }
+
+    return error.Arity;
+}
+
+// ---------------------------------------------------------------------------
+// String Join/Split & Base Encode/Decode Helpers
+// ---------------------------------------------------------------------------
+
+fn stringJoin(heap: *Heap, sep_val: Value, list_val: Value) KError!Value {
+    if (!isArray(list_val)) return error.Type;
+    var sep_single: [1]u8 = undefined;
+    var sep_owned: ?*DenseHeader = null;
+    defer if (sep_owned) |d| heap.releaseHeader(&d.header);
+    const sep: []const u8 = if (sep_val.isChar()) blk: {
+        sep_single[0] = sep_val.asChar();
+        break :blk &sep_single;
+    } else blk: {
+        const d = try array_mod.ensureDense(heap, @constCast(sep_val.asObj()));
+        sep_owned = d;
+        break :blk d.payloadConst(.u8);
+    };
+
+    const lh = list_val.asObj();
+    const len = array_mod.arrayLen(lh);
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(heap.backing);
+    for (0..len) |i| {
+        if (i > 0) try out.appendSlice(heap.backing, sep);
+        const elem = try array_mod.getElement(heap, lh, i);
+        defer heap.release(elem);
+        if (elem.isChar()) {
+            try out.append(heap.backing, elem.asChar());
+        } else if (isArray(elem) and elem.asObj().dtype == .u8) {
+            const d = try array_mod.ensureDense(heap, @constCast(elem.asObj()));
+            defer heap.releaseHeader(&d.header);
+            try out.appendSlice(heap.backing, d.payloadConst(.u8));
+        } else return error.Type;
+    }
+    return array_mod.fromSlice(heap, .u8, out.items);
+}
+
+fn stringSplit(heap: *Heap, sep_val: Value, str_val: Value) KError!Value {
+    if (!isArray(str_val) or str_val.asObj().dtype != .u8) return error.Type;
+    const str_dense = try array_mod.ensureDense(heap, @constCast(str_val.asObj()));
+    defer heap.releaseHeader(&str_dense.header);
+    const text = str_dense.payloadConst(.u8);
+
+    var sep_single: [1]u8 = undefined;
+    var sep_owned: ?*DenseHeader = null;
+    defer if (sep_owned) |d| heap.releaseHeader(&d.header);
+    const sep: []const u8 = if (sep_val.isChar()) blk: {
+        sep_single[0] = sep_val.asChar();
+        break :blk &sep_single;
+    } else blk: {
+        const d = try array_mod.ensureDense(heap, @constCast(sep_val.asObj()));
+        sep_owned = d;
+        break :blk d.payloadConst(.u8);
+    };
+
+    var parts: std.ArrayListUnmanaged(Value) = .empty;
+    defer {
+        for (parts.items) |p| heap.release(p);
+        parts.deinit(heap.backing);
+    }
+
+    if (sep.len == 0) {
+        for (text) |c| try parts.append(heap.backing, try array_mod.fromSlice(heap, .u8, &.{c}));
+    } else {
+        var it = std.mem.splitSequence(u8, text, sep);
+        while (it.next()) |chunk| {
+            try parts.append(heap.backing, try array_mod.fromSlice(heap, .u8, chunk));
+        }
+    }
+    return listFromSliceTighten(heap, parts.items);
+}
+
+fn getIntElem(heap: *Heap, hdr: *const heap_mod.ObjHeader, idx: usize) KError!i64 {
+    const e = try array_mod.getElement(heap, hdr, idx);
+    defer heap.release(e);
+    if (!e.isInt()) return error.Type;
+    return e.asInt();
+}
+
+fn baseDecode(heap: *Heap, base_val: Value, digits_val: Value) KError!Value {
+    if (!isArray(digits_val)) {
+        if (digits_val.isInt()) return heap.retain(digits_val);
+        return error.Type;
+    }
+    const dh = digits_val.asObj();
+    const len = array_mod.arrayLen(dh);
+
+    // Matrix-column decode: e.g. `2/(1 1 0;0 1 0;1 0 1)` -> `5 2 1`
+    if (dh.dtype == .val and len > 0) {
+        const first = try array_mod.getElement(heap, dh, 0);
+        defer heap.release(first);
+        if (isArray(first)) {
+            const ncols = array_mod.arrayLen(first.asObj());
+            const out = try array_mod.initDense(heap, .i64, ncols);
+            errdefer heap.release(out);
+            const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.i64);
+            @memset(dst, 0);
+            for (0..len) |r| {
+                const row = try array_mod.getElement(heap, dh, r);
+                defer heap.release(row);
+                if (!isArray(row) or array_mod.arrayLen(row.asObj()) != ncols) return error.Length;
+                const b: i64 = if (base_val.isInt()) base_val.asInt() else try getIntElem(heap, base_val.asObj(), r);
+                for (0..ncols) |c| {
+                    const d = try getIntElem(heap, row.asObj(), c);
+                    dst[c] = dst[c] * b + d;
+                }
+            }
+            return out;
+        }
+    }
+
+    var acc: i64 = 0;
+    if (base_val.isInt()) {
+        const b = base_val.asInt();
+        for (0..len) |i| {
+            const d = try getIntElem(heap, dh, i);
+            acc = acc * b + d;
+        }
+        return heap.intValue(acc);
+    }
+    const bh = base_val.asObj();
+    if (array_mod.arrayLen(bh) != len) return error.Length;
+    for (0..len) |i| {
+        const b = try getIntElem(heap, bh, i);
+        const d = try getIntElem(heap, dh, i);
+        acc = acc * b + d;
+    }
+    return heap.intValue(acc);
+}
+
+fn encodeScalarBase(allocator: std.mem.Allocator, b: i64, start_rem: i64) KError![]i64 {
+    if (b == 0 or b == 1 or b == -1) return error.Domain;
+    var digits: std.ArrayListUnmanaged(i64) = .empty;
+    errdefer digits.deinit(allocator);
+    var rem = start_rem;
+    if (b > 0) {
+        if (rem < 0) return error.Domain;
+        while (rem > 0) {
+            try digits.append(allocator, @mod(rem, b));
+            rem = @divFloor(rem, b);
+        }
+    } else {
+        // Negative radix (e.g. `-3\146`, `-2\-10`)
+        const abs_b = -b;
+        while (rem != 0) {
+            const d = @mod(rem, abs_b);
+            try digits.append(allocator, d);
+            rem = @divExact(rem - d, b);
+        }
+    }
+    std.mem.reverse(i64, digits.items);
+    return digits.toOwnedSlice(allocator);
+}
+
+fn baseEncode(heap: *Heap, base_val: Value, n_val: Value) KError!Value {
+    // Vector right: `b \ vec` -> matrix (list of digit rows)
+    if (isArray(n_val)) {
+        const nh = n_val.asObj();
+        const ncols = array_mod.arrayLen(nh);
+        if (base_val.isInt()) {
+            const b = base_val.asInt();
+            var cols = try heap.backing.alloc([]i64, ncols);
+            var built: usize = 0;
+            defer {
+                for (cols[0..built]) |sl| heap.backing.free(sl);
+                heap.backing.free(cols);
+            }
+            var max_rows: usize = 0;
+            for (0..ncols) |c| {
+                const v = try getIntElem(heap, nh, c);
+                cols[c] = try encodeScalarBase(heap.backing, b, v);
+                built += 1;
+                max_rows = @max(max_rows, cols[c].len);
+            }
+            const out = try array_mod.initDense(heap, .val, max_rows);
+            errdefer heap.release(out);
+            const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
+            @memset(slots, Value.nil());
+            for (0..max_rows) |r| {
+                const row = try array_mod.initDense(heap, .i64, ncols);
+                const rdst = @as(*DenseHeader, @fieldParentPtr("header", row.asObj())).payloadMut(.i64);
+                for (0..ncols) |c| {
+                    const pad = max_rows - cols[c].len;
+                    rdst[c] = if (r < pad) 0 else cols[c][r - pad];
+                }
+                slots[r] = row;
+            }
+            return out;
+        }
+        // Fixed vector base `bh \ vec`
+        const bh = base_val.asObj();
+        const nrows = array_mod.arrayLen(bh);
+        const out = try array_mod.initDense(heap, .val, nrows);
+        errdefer heap.release(out);
+        const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
+        @memset(slots, Value.nil());
+        for (0..nrows) |r| {
+            slots[r] = try array_mod.initDense(heap, .i64, ncols);
+        }
+        for (0..ncols) |c| {
+            var rem = try getIntElem(heap, nh, c);
+            var r: usize = nrows;
+            while (r > 0) {
+                r -= 1;
+                const b = try getIntElem(heap, bh, r);
+                const rdst = @as(*DenseHeader, @fieldParentPtr("header", slots[r].asObj())).payloadMut(.i64);
+                if (b == 0) {
+                    rdst[c] = rem;
+                    rem = 0;
+                } else {
+                    rdst[c] = @mod(rem, b);
+                    rem = @divFloor(rem, b);
+                }
+            }
+        }
+        return out;
+    }
+
+    if (!n_val.isInt()) return error.Type;
+    var rem = n_val.asInt();
+    if (base_val.isInt()) {
+        const b = base_val.asInt();
+        const digits = try encodeScalarBase(heap.backing, b, rem);
+        defer heap.backing.free(digits);
+        return array_mod.fromSlice(heap, .i64, digits);
+    }
+    const bh = base_val.asObj();
+    const len = array_mod.arrayLen(bh);
+    const out = try array_mod.initDense(heap, .i64, len);
+    errdefer heap.release(out);
+    const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.i64);
+    var i: usize = len;
+    while (i > 0) {
+        i -= 1;
+        const b = try getIntElem(heap, bh, i);
+        if (b == 0) {
+            dst[i] = rem;
+            rem = 0;
+        } else {
+            dst[i] = @mod(rem, b);
+            rem = @divFloor(rem, b);
+        }
+    }
+    return out;
+}
+
+fn isCallable(v: Value) bool {
+    return v.tag() == .builtin or v.tag() == .closure;
+}
+
+fn closureArity(v: Value) ?usize {
+    if (v.tag() != .closure) return null;
+    const clos: *const heap_mod.ClosureObj = @fieldParentPtr("header", v.asHeapHeader());
+    return switch (clos.payload) {
+        .bytecode => |bc| @as(*const @import("compile.zig").Code, @ptrCast(@alignCast(bc.code))).arity,
+        .native => |n| n.arity,
+        else => null,
+    };
+}
+
+fn isMonadicClosure(v: Value) bool {
+    if (v.tag() != .closure) return false;
+    const clos: *const heap_mod.ClosureObj = @fieldParentPtr("header", v.asHeapHeader());
+    return switch (clos.payload) {
+        .bytecode => |bc| @as(*const @import("compile.zig").Code, @ptrCast(@alignCast(bc.code))).arity == 1,
+        .forced_monad, .composition => true,
+        .projection => |p| blk: {
+            var holes: usize = 0;
+            for (p.args) |a| {
+                if (a.isNil()) holes += 1;
+            }
+            break :blk holes == 1;
+        },
+        else => false,
+    };
+}
+
+fn isTruthyValue(v: Value) KError!bool {
+    return switch (v.tag()) {
+        .bool => v.asBool(),
+        .int => v.asInt() != 0,
+        else => error.Type,
+    };
+}
+
+fn emptyReduceIdentity(heap: *Heap, base: Value, hdr: *const heap_mod.ObjHeader) KError!Value {
+    if (base.tag() != .builtin) return error.Domain;
+    return switch (base.asBuiltin()) {
+        .add => Value.inlineInt(0),
+        .mul => Value.inlineInt(1),
+        .concat => array_mod.initDense(heap, if (hdr.dtype.isNumeric()) .i64 else hdr.dtype, 0),
+        else => error.Domain,
+    };
+}
+
+fn listFromSliceTighten(heap: *Heap, items: []const Value) KError!Value {
+    const out = try array_mod.initDense(heap, .val, items.len);
+    errdefer heap.release(out);
+    const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
+    for (items, slots) |it, *d| d.* = heap.retain(it);
+    return table_mod.tightenList(heap, out);
+}

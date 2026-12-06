@@ -1,0 +1,108 @@
+#ifndef KIWI_H
+#define KIWI_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct kiwi_session kiwi_t;
+
+typedef enum {
+  KIWI_DEVICE_AUTO = 0,
+  KIWI_DEVICE_CPU  = 1,
+  KIWI_DEVICE_GPU  = 2,
+} kiwi_device_t;
+
+typedef enum {
+  KIWI_OK     = 0,
+  KIWI_PARSE  = 1,
+  KIWI_TYPE   = 2,
+  KIWI_NAME   = 3,
+  KIWI_DOMAIN = 4,
+  KIWI_RANK   = 5,
+  KIWI_NYI    = 6,
+  KIWI_LENGTH = 7,
+  KIWI_INDEX  = 8,
+  KIWI_DEVICE = 9,
+  KIWI_ERROR  = 10,
+  KIWI_OOM    = 11,
+} kiwi_status_t;
+
+typedef enum {
+  KIWI_DTYPE_BOOL = 0,
+  KIWI_DTYPE_U8   = 1,
+  KIWI_DTYPE_I32  = 2,
+  KIWI_DTYPE_I64  = 3,
+  KIWI_DTYPE_F32  = 4,
+  KIWI_DTYPE_F64  = 5,
+} kiwi_dtype_t;
+
+/* Borrowed views owned by the session; valid until the next kiwi_eval or kiwi_destroy. */
+typedef struct {
+  kiwi_status_t status;
+  bool          echoed;
+  const char*   text;
+  size_t        text_len;
+  const char*   display_mime; /* NULL when plain text only */
+  size_t        display_mime_len;
+  const char*   display_data;
+  size_t        display_data_len;
+} kiwi_result_t;
+
+/* Zero-copy borrowed view of a dense global array; valid until next eval/mutation. */
+typedef struct {
+  kiwi_dtype_t dtype;
+  const void*  data;
+  size_t       len;
+  size_t       ndim;
+  int64_t      dims[8];
+} kiwi_array_view_t;
+
+typedef enum {
+  KIWI_TOK_PLAIN        = 0,
+  KIWI_TOK_NUMBER       = 1,
+  KIWI_TOK_STRING       = 2,
+  KIWI_TOK_SYMBOL       = 3,
+  KIWI_TOK_IDENTIFIER   = 4,
+  KIWI_TOK_BUILTIN      = 5,
+  KIWI_TOK_ADVERB       = 6,
+  KIWI_TOK_COMMENT      = 7,
+  KIWI_TOK_PUNCTUATION  = 8,
+  KIWI_TOK_LAMBDA_BRACE = 9,
+} kiwi_tok_kind_t;
+
+typedef struct {
+  uint32_t kind;  /* kiwi_tok_kind_t */
+  uint32_t start; /* UTF-8 byte offset */
+  uint32_t end;   /* UTF-8 byte offset */
+} kiwi_tok_t;
+
+/* Lifecycle */
+kiwi_t*       kiwi_create(kiwi_device_t device);
+void          kiwi_destroy(kiwi_t* s);
+
+/* Evaluation (zero FFI alloc/free per call; output pointers are session-owned) */
+kiwi_status_t kiwi_eval(kiwi_t* s, const char* src, size_t src_len, kiwi_result_t* out);
+
+/* Typed array interop */
+kiwi_status_t kiwi_set_array(kiwi_t* s, const char* name, size_t name_len,
+                             kiwi_dtype_t dtype, const void* data,
+                             const int64_t* dims, size_t ndim);
+kiwi_status_t kiwi_get_array(kiwi_t* s, const char* name, size_t name_len,
+                             kiwi_array_view_t* out);
+
+/* Diagnostics & stateless syntax highlighting */
+const char*   kiwi_status_name(kiwi_status_t status);
+const char*   kiwi_runtime_info(kiwi_t* s, size_t* out_len);
+size_t        kiwi_tokenize(const char* src, size_t src_len,
+                            kiwi_tok_t* out, size_t out_cap);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* KIWI_H */

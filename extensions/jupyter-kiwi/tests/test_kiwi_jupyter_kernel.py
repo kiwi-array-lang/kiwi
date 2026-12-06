@@ -10,27 +10,21 @@ import pytest
 
 JUPYTER_ROOT = Path(__file__).resolve().parents[1]
 WORKSPACE_ROOT = JUPYTER_ROOT.parents[1]
-KIWI_ROOT = (
-    WORKSPACE_ROOT
-    if (WORKSPACE_ROOT / "src" / "kiwi_bridge.zig").is_file()
-    else WORKSPACE_ROOT / "implementations" / "kiwi-zig-main"
-)
+V2_ROOT = WORKSPACE_ROOT / "implementations" / "kiwi-zig-v2"
 PACKAGE_SRC = JUPYTER_ROOT / "src"
-RUNTIME_SRC = KIWI_ROOT / "python" / "runtime" / "src"
-for src in (PACKAGE_SRC, RUNTIME_SRC):
+V2_PYTHON_SRC = V2_ROOT / "python"
+for src in (PACKAGE_SRC, V2_PYTHON_SRC):
     if str(src) not in sys.path:
         sys.path.insert(0, str(src))
 
 from kiwi_array_jupyter_kernel.binding import (
-    LEGACY_LIB_ENV_VAR,
     LIB_ENV_VAR,
     KiwiEvalResult,
+    KiwiSession,
     experiment_root,
     find_library_path,
-    implementation_root,
     platform_library_name,
-    runtime_library_env_var,
-    runtime_library_search_dir,
+    v2_library_path,
 )
 from kiwi_array_jupyter_kernel.execution import (
     CellExecutionError,
@@ -40,7 +34,13 @@ from kiwi_array_jupyter_kernel.execution import (
     iter_executable_statements,
     simple_is_complete,
 )
-from kiwi_array_jupyter_kernel.install import build_bridge, build_kernel_spec, find_logo_path, install_kernel, write_kernel_logos
+from kiwi_array_jupyter_kernel.install import (
+    build_bridge,
+    build_kernel_spec,
+    find_logo_path,
+    install_kernel,
+    write_kernel_logos,
+)
 from kiwi_array_jupyter_kernel.kernel import _display_data_for_output
 
 
@@ -70,26 +70,23 @@ def test_iter_executable_statements_groups_balanced_multiline_source():
 def test_execute_cell_returns_echoed_outputs_in_order():
     session = FakeSession(
         {
-            "a:1 2 3": KiwiEvalResult(status="ok", echoed=False, autograd_path="none", text=None),
-            "+/a": KiwiEvalResult(status="ok", echoed=True, autograd_path="none", text="6"),
-            "grad[{x*x}][3]": KiwiEvalResult(status="ok", echoed=True, autograd_path="mlx", text="6"),
+            "a:1 2 3": KiwiEvalResult(status="ok", echoed=False, text=None),
+            "+/a": KiwiEvalResult(status="ok", echoed=True, text="6"),
+            "*/a": KiwiEvalResult(status="ok", echoed=True, text="6"),
         }
     )
 
-    outputs = execute_cell(session, "a:1 2 3\n+/a\ngrad[{x*x}][3]\n")
+    outputs = execute_cell(session, "a:1 2 3\n+/a\n*/a\n")
 
-    assert session.calls == ["a:1 2 3", "+/a", "grad[{x*x}][3]"]
-    assert [(item.line_no, item.text, item.autograd_path) for item in outputs] == [
-        (2, "6", "none"),
-        (3, "6", "mlx"),
-    ]
+    assert session.calls == ["a:1 2 3", "+/a", "*/a"]
+    assert [(item.line_no, item.text) for item in outputs] == [(2, "6"), (3, "6")]
 
 
 def test_execute_cell_sends_multiline_statements_as_one_eval():
     session = FakeSession(
         {
-            "f:{\nx+1\n}": KiwiEvalResult(status="ok", echoed=False, autograd_path="none", text=None),
-            "f 3": KiwiEvalResult(status="ok", echoed=True, autograd_path="none", text="4"),
+            "f:{\nx+1\n}": KiwiEvalResult(status="ok", echoed=False, text=None),
+            "f 3": KiwiEvalResult(status="ok", echoed=True, text="4"),
         }
     )
 
@@ -102,8 +99,8 @@ def test_execute_cell_sends_multiline_statements_as_one_eval():
 def test_execute_cell_strips_inline_comments_before_eval():
     session = FakeSession(
         {
-            "f:{\nx+1\n}": KiwiEvalResult(status="ok", echoed=False, autograd_path="none", text=None),
-            "f 3": KiwiEvalResult(status="ok", echoed=True, autograd_path="none", text="4"),
+            "f:{\nx+1\n}": KiwiEvalResult(status="ok", echoed=False, text=None),
+            "f 3": KiwiEvalResult(status="ok", echoed=True, text="4"),
         }
     )
 
@@ -116,7 +113,7 @@ def test_execute_cell_strips_inline_comments_before_eval():
 def test_execute_cell_reports_multiline_statement_start_line_on_error():
     session = FakeSession(
         {
-            "f:{\nx+1\n}": KiwiEvalResult(status="parse", echoed=False, autograd_path="none", text=None),
+            "f:{\nx+1\n}": KiwiEvalResult(status="parse", echoed=False, text=None),
         }
     )
 
@@ -134,7 +131,6 @@ def test_execute_cell_preserves_display_bundle():
             "plot": KiwiEvalResult(
                 status="ok",
                 echoed=True,
-                autograd_path="none",
                 text=f'"{display_json}"',
                 display_mime="application/vnd.vegalite.v5+json",
                 display_data=display_json,
@@ -148,7 +144,6 @@ def test_execute_cell_preserves_display_bundle():
         CellOutput(
             line_no=1,
             text=f'"{display_json}"',
-            autograd_path="none",
             display_mime="application/vnd.vegalite.v5+json",
             display_data=display_json,
         )
@@ -159,7 +154,6 @@ def test_display_data_for_output_parses_json_mime_payload():
     output = CellOutput(
         line_no=1,
         text='"{}"',
-        autograd_path="none",
         display_mime="application/vnd.vegalite.v5+json",
         display_data='{"$schema":"https://vega.github.io/schema/vega-lite/v5.json"}',
     )
@@ -173,81 +167,77 @@ def test_display_data_for_output_parses_json_mime_payload():
 def test_execute_cell_reports_error_line_number():
     session = FakeSession(
         {
-            "a:5": KiwiEvalResult(status="ok", echoed=False, autograd_path="none", text=None),
-            "a+b": KiwiEvalResult(status="name", echoed=False, autograd_path="none", text=None),
+            "a:5": KiwiEvalResult(status="ok", echoed=False, text=None),
+            "a+b": KiwiEvalResult(status="name", echoed=False, text=None),
         }
     )
 
-    try:
+    with pytest.raises(CellExecutionError) as exc_info:
         execute_cell(session, "a:5\na+b\n")
-    except CellExecutionError as exc:
-        assert exc.line_no == 2
-        assert exc.status == "name"
-        assert str(exc) == "line 2: !name"
-    else:  # pragma: no cover - defensive
-        raise AssertionError("expected CellExecutionError")
+
+    assert exc_info.value.line_no == 2
+    assert exc_info.value.status == "name"
+    assert str(exc_info.value) == "line 2: !name"
 
 
 def test_simple_is_complete_tracks_basic_delimiter_balance():
-    assert simple_is_complete("grad[{x*x}][3]") == "complete"
-    assert simple_is_complete("grad[{x*x}][3") == "incomplete"
+    assert simple_is_complete("matmul[a;b]") == "complete"
+    assert simple_is_complete("matmul[a;b") == "incomplete"
     assert simple_is_complete("{[x;y]\n x+y") == "incomplete"
     assert simple_is_complete('/ comment only\n"abc') == "incomplete"
     assert simple_is_complete(")]") == "invalid"
     assert simple_is_complete("{]") == "invalid"
 
 
-def test_build_kernel_spec_uses_module_entrypoint(monkeypatch):
-    monkeypatch.delenv("PYTHONPATH", raising=False)
-    spec = build_kernel_spec(display_name="Kiwi Test", device="cpu", python_executable="python")
-
-    expected_env = {
-        "KIWI_JUPYTER_DEVICE": "cpu",
-    }
-    env_var = runtime_library_env_var()
-    if env_var is not None:
-        expected_env[env_var] = str(runtime_library_search_dir())
-
-    assert spec["argv"] == ["python", "-m", "kiwi_array_jupyter_kernel", "-f", "{connection_file}"]
-    assert spec["display_name"] == "Kiwi Test"
-    assert spec["language"] == "kiwi"
-    assert spec["env"] == expected_env
-
-
-def test_build_kernel_spec_can_pin_bridge_library(tmp_path, monkeypatch):
+def test_build_kernel_spec_uses_clean_v2_env(tmp_path, monkeypatch):
     monkeypatch.delenv("PYTHONPATH", raising=False)
     library_path = tmp_path / platform_library_name("kiwi_bridge")
     spec = build_kernel_spec(
-        display_name="Kiwi Test",
+        display_name="Kiwi v2",
         device="cpu",
         python_executable="python",
         library_path=str(library_path),
     )
-
-    expected_env = {
+    assert spec["argv"] == ["python", "-m", "kiwi_array_jupyter_kernel", "-f", "{connection_file}"]
+    assert spec["env"] == {
         "KIWI_JUPYTER_DEVICE": "cpu",
         "KIWI_BRIDGE_LIB": str(library_path),
     }
-    env_var = runtime_library_env_var()
-    if env_var is not None:
-        expected_env[env_var] = str(runtime_library_search_dir())
-
-    assert spec["env"] == expected_env
 
 
-def test_bridge_helpers_point_at_main_bridge():
-    assert experiment_root() == JUPYTER_ROOT
-    assert implementation_root() == KIWI_ROOT
-    assert platform_library_name("kiwi_bridge").startswith("libkiwi_bridge")
+def test_v2_bridge_executes_cells_vegalite_and_typed_arrays():
+    import ctypes
 
+    lib = v2_library_path()
+    if not lib.exists():
+        build_bridge()
 
-def test_find_library_path_accepts_legacy_bridge_env_alias(tmp_path, monkeypatch):
-    legacy_path = tmp_path / platform_library_name("kiwi_bridge")
-    legacy_path.write_bytes(b"")
-    monkeypatch.delenv(LIB_ENV_VAR, raising=False)
-    monkeypatch.setenv(LEGACY_LIB_ENV_VAR, str(legacy_path))
+    with KiwiSession(library_path=lib) as session:
+        outs = execute_cell(session, "a:1 2 3\n+/a\nf:{\n x+1 / inline comment\n}\nf 3")
+        assert [(o.line_no, o.text) for o in outs] == [(2, "6"), (6, "4")]
 
-    assert find_library_path() == legacy_path
+        vl = (
+            "`j@(\"$schema\";\"data\";\"mark\";\"encoding\")!"
+            "(\"https://vega.github.io/schema/vega-lite/v5.json\";"
+            "(,\"values\")!(,+(`x`y!(1 2;3 4)));"
+            "`point;"
+            "`x`y!(`field`type!(\"x\";\"quantitative\");`field`type!(\"y\";\"quantitative\")))"
+        )
+        vl_outs = execute_cell(session, vl)
+        assert len(vl_outs) == 1
+        data = _display_data_for_output(vl_outs[0])
+        assert data["application/vnd.vegalite.v5+json"]["mark"] == "point"
+        assert data["application/vnd.vegalite.v5+json"]["data"]["values"] == [
+            {"x": 1, "y": 3},
+            {"x": 2, "y": 4},
+        ]
+
+        # Test unified kiwi_set_array directly (no NumPy required in test venv)
+        f_arr = (ctypes.c_float * 3)(1.5, 2.5, 3.0)
+        f_dims = (ctypes.c_int64 * 1)(3)
+        assert session._lib.kiwi_set_array(session._handle, b"xf", 2, 4, ctypes.cast(f_arr, ctypes.c_void_p), f_dims, 1) == 0
+        assert float(session.eval("+/xf").text) == 7.0
+        assert session.eval("no_such_var").status == "name"
 
 
 def test_logo_helpers_find_current_kernel_icon_and_copy_kernel_assets(tmp_path):
@@ -394,12 +384,12 @@ def test_kernel_reports_errors_over_jupyter_protocol(kernel_client):
 
 
 def test_kernel_inspect_returns_symbol_docs(kernel_client):
-    msg_id = kernel_client.inspect("grad", cursor_pos=4)
+    msg_id = kernel_client.inspect("matmul", cursor_pos=6)
     reply = _shell_reply(kernel_client, msg_id)
 
     assert reply["content"]["status"] == "ok"
     assert reply["content"]["found"] is True
-    assert "grad[f]" in reply["content"]["data"]["text/plain"]
+    assert "matmul[a;b]" in reply["content"]["data"]["text/plain"]
 
 
 def test_kernel_is_complete_marks_invalid_delimiters(kernel_client):

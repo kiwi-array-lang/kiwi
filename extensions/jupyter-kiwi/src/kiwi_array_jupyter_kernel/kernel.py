@@ -13,17 +13,12 @@ from .execution import CellExecutionError, CellOutput, execute_cell, simple_is_c
 
 SYMBOL_DOCS = {
     "exp": "exp[x] applies the elementwise exponential.",
-    "grad": (
-        "grad[f] returns a function that differentiates scalar-returning f "
-        "with respect to its first argument."
-    ),
+    "fromcsv": "fromcsv[s] parses a CSV string into a typed Kiwi table.",
     "log": "log[x] applies the elementwise natural logarithm.",
-    "sigmoid": "sigmoid[x] applies the elementwise logistic sigmoid.",
+    "matmul": "matmul[a;b] multiplies two 2D float matrices (Accelerate/OpenBLAS/Metal/CUDA).",
+    "sin": "sin[x] applies the elementwise sine.",
+    "sqrt": "sqrt[x] applies the elementwise square root.",
     "tanh": "tanh[x] applies the elementwise hyperbolic tangent.",
-    "valuegrad": (
-        "valuegrad[f] returns a function that yields both the scalar result "
-        "of f and its gradient."
-    ),
 }
 COMPLETION_WORDS = tuple(SYMBOL_DOCS)
 
@@ -95,7 +90,7 @@ class KiwiKernel(Kernel):
                     {
                         "execution_count": self.execution_count,
                         "data": _display_data_for_output(last),
-                        "metadata": {"kiwi_autograd_path": last.autograd_path},
+                        "metadata": {},
                     },
                 )
 

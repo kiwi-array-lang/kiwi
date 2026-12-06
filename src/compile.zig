@@ -1,0 +1,1199 @@
+const std = @import("std");
+const lexer = @import("lexer.zig");
+const ast_mod = @import("ast.zig");
+const value_mod = @import("value.zig");
+const heap_mod = @import("heap.zig");
+const array_mod = @import("array.zig");
+
+const Value = value_mod.Value;
+const KError = value_mod.KError;
+const VerbKind = lexer.VerbKind;
+const AdverbKind = heap_mod.AdverbKind;
+const Heap = heap_mod.Heap;
+const DType = heap_mod.DType;
+const Ast = ast_mod.Ast;
+const NodeIdx = ast_mod.NodeIdx;
+
+pub const SymbolTable = struct {
+    allocator: std.mem.Allocator,
+    names: std.ArrayListUnmanaged([]u8) = .empty,
+    map: std.StringHashMapUnmanaged(u32) = .empty,
+
+    pub fn init(allocator: std.mem.Allocator) KError!SymbolTable {
+        var st = SymbolTable{ .allocator = allocator };
+        errdefer st.deinit();
+        // Symbol ID 0 is always the empty symbol `` ` ``.
+        _ = try st.intern("");
+        return st;
+    }
+
+    pub fn deinit(self: *SymbolTable) void {
+        for (self.names.items) |name| self.allocator.free(name);
+        self.names.deinit(self.allocator);
+        self.map.deinit(self.allocator);
+    }
+
+    pub fn intern(self: *SymbolTable, name: []const u8) KError!u32 {
+        if (self.map.get(name)) |id| return id;
+        const owned = try self.allocator.dupe(u8, name);
+        errdefer self.allocator.free(owned);
+        const id: u32 = @intCast(self.names.items.len);
+        try self.names.append(self.allocator, owned);
+        errdefer _ = self.names.pop();
+        try self.map.put(self.allocator, owned, id);
+        return id;
+    }
+
+    pub fn lookup(self: *const SymbolTable, name: []const u8) ?u32 {
+        return self.map.get(name);
+    }
+
+    pub fn nameOf(self: *const SymbolTable, id: u32) []const u8 {
+        return self.names.items[id];
+    }
+};
+
+/// 39 orthogonal opcodes for the fixed-width 32-bit register VM.
+pub const Opcode = enum(u8) {
+    nop,
+    move,
+    load_const,
+    load_int,
+    load_nil,
+    load_builtin,
+    load_global,
+    store_global,
+    load_upval,
+    make_closure,
+    make_list,
+    make_adverb,
+    make_left_proj,
+    make_compose,
+    fast_adverb_1,
+    fast_dot,
+    fast_group_count,
+    fast_group_sum,
+    fast_group_min,
+    fast_group_max,
+    jmp,
+    jmp_if_false,
+    call,
+    index_assign,
+    ret,
+
+    // Hot dyadic math & comparison ops (dst = reg[a] op reg[b])
+    add,
+    sub,
+    mul,
+    div,
+    min,
+    max,
+    less,
+    more,
+    equal,
+
+    // Structural dyadic K verbs (dst = reg[a] op reg[b])
+    concat, // ,
+    take, // #
+    drop, // _
+    cast, // $
+    find, // ?
+    at, // @
+    dot, // .
+    match, // ~
+    bang, // ! (dict / mod)
+    caret, // ^ (fill / without)
+
+    // Monadic K verb (dst = verb(b)(reg[a]))
+    monad_verb,
+};
+
+pub const Inst = packed struct(u32) {
+    op: Opcode,
+    dst: u8,
+    a: u8,
+    b: u8,
+
+    pub inline fn imm16(self: Inst) i16 {
+        return @bitCast(@as(u16, self.a) | (@as(u16, self.b) << 8));
+    }
+
+    pub inline fn uimm16(self: Inst) u16 {
+        return @as(u16, self.a) | (@as(u16, self.b) << 8);
+    }
+
+    pub inline fn withU16(op: Opcode, dst: u8, imm: u16) Inst {
+        return .{ .op = op, .dst = dst, .a = @truncate(imm), .b = @truncate(imm >> 8) };
+    }
+
+    pub inline fn withI16(op: Opcode, dst: u8, imm: i16) Inst {
+        return withU16(op, dst, @bitCast(imm));
+    }
+};
+
+comptime {
+    if (@sizeOf(Inst) != 4) @compileError("VM instruction must be exactly 4 bytes");
+}
+
+pub const MoveFlags = struct {
+    pub const move_a: u8 = 1 << 0;
+    pub const move_b: u8 = 1 << 1;
+};
+
+/// Packs a builtin verb + adverb into a single `u8` for `fast_adverb_1` (zero closure alloc).
+pub const FastAdverbOp = enum(u8) {
+    sum_over, // +/
+    min_over, // &/
+    max_over, // |/
+    sum_scan, // +\
+    min_scan, // &\
+    max_scan, // |\
+};
+
+pub const UpvalueSpec = struct {
+    is_local: bool,
+    index: u8,
+};
+
+pub const Code = struct {
+    code: []Inst,
+    move_flags: []u8,
+    consts: []Value,
+    upvalues: []UpvalueSpec,
+    children: []*Code,
+    source: []u8 = &.{},
+    arity: u8,
+    num_regs: u8,
+
+    pub fn deinit(self: *Code, allocator: std.mem.Allocator, heap: *Heap) void {
+        for (self.children) |child| {
+            child.deinit(allocator, heap);
+            allocator.destroy(child);
+        }
+        allocator.free(self.children);
+        for (self.consts) |v| {
+            heap.release(v);
+        }
+        allocator.free(self.consts);
+        allocator.free(self.upvalues);
+        allocator.free(self.move_flags);
+        allocator.free(self.code);
+        if (self.source.len != 0) allocator.free(self.source);
+    }
+};
+
+pub fn compileAst(
+    allocator: std.mem.Allocator,
+    heap: *Heap,
+    symbols: *SymbolTable,
+    ast: *const Ast,
+) KError!*Code {
+    var comp = try Compiler.init(allocator, heap, symbols, ast, null, true, 0);
+    defer comp.deinitTemporary();
+    return comp.compileNodeToCode(ast.root);
+}
+
+pub fn compileSource(
+    allocator: std.mem.Allocator,
+    heap: *Heap,
+    symbols: *SymbolTable,
+    src: []const u8,
+) KError!*Code {
+    var ast = try ast_mod.parse(allocator, src);
+    defer ast.deinit(allocator);
+    return compileAst(allocator, heap, symbols, &ast);
+}
+
+const LocalSlot = struct {
+    name: []const u8,
+    reg: u8,
+    initialized: bool = true,
+};
+
+const Compiler = struct {
+    allocator: std.mem.Allocator,
+    heap: *Heap,
+    symbols: *SymbolTable,
+    ast: *const Ast,
+    parent: ?*Compiler,
+    is_top_level: bool,
+    arity: u8,
+
+    insts: std.ArrayListUnmanaged(Inst) = .empty,
+    consts: std.ArrayListUnmanaged(Value) = .empty,
+    upvalues: std.ArrayListUnmanaged(UpvalueSpec) = .empty,
+    children: std.ArrayListUnmanaged(*Code) = .empty,
+    locals: std.ArrayListUnmanaged(LocalSlot) = .empty,
+
+    next_reg: u8 = 0,
+    max_reg: u8 = 0,
+
+    fn init(
+        allocator: std.mem.Allocator,
+        heap: *Heap,
+        symbols: *SymbolTable,
+        ast: *const Ast,
+        parent: ?*Compiler,
+        is_top_level: bool,
+        arity: u8,
+    ) KError!Compiler {
+        return .{
+            .allocator = allocator,
+            .heap = heap,
+            .symbols = symbols,
+            .ast = ast,
+            .parent = parent,
+            .is_top_level = is_top_level,
+            .arity = arity,
+        };
+    }
+
+    fn deinitTemporary(self: *Compiler) void {
+        self.locals.deinit(self.allocator);
+        // Any remaining partial state on error path:
+        for (self.children.items) |child| {
+            child.deinit(self.allocator, self.heap);
+            self.allocator.destroy(child);
+        }
+        self.children.deinit(self.allocator);
+        for (self.consts.items) |v| {
+            self.heap.release(v);
+        }
+        self.consts.deinit(self.allocator);
+        self.upvalues.deinit(self.allocator);
+        self.insts.deinit(self.allocator);
+    }
+
+    fn allocReg(self: *Compiler) KError!u8 {
+        if (self.next_reg >= 250) return error.Domain;
+        const r = self.next_reg;
+        self.next_reg += 1;
+        if (self.next_reg > self.max_reg) self.max_reg = self.next_reg;
+        return r;
+    }
+
+    fn freeRegTo(self: *Compiler, mark: u8) void {
+        self.next_reg = mark;
+    }
+
+    fn declareLocal(self: *Compiler, name: []const u8) KError!u8 {
+        return self.declareLocalInit(name, true);
+    }
+
+    fn declareLocalInit(self: *Compiler, name: []const u8, initialized: bool) KError!u8 {
+        for (self.locals.items) |*slot| {
+            if (std.mem.eql(u8, slot.name, name)) {
+                if (initialized) slot.initialized = true;
+                return slot.reg;
+            }
+        }
+        const r = try self.allocReg();
+        try self.locals.append(self.allocator, .{ .name = name, .reg = r, .initialized = initialized });
+        return r;
+    }
+
+    fn findLocal(self: *const Compiler, name: []const u8) ?u8 {
+        for (self.locals.items) |slot| {
+            if (slot.initialized and std.mem.eql(u8, slot.name, name)) return slot.reg;
+        }
+        return null;
+    }
+
+    fn findLocalSlotMut(self: *Compiler, name: []const u8) ?*LocalSlot {
+        for (self.locals.items) |*slot| {
+            if (std.mem.eql(u8, slot.name, name)) return slot;
+        }
+        return null;
+    }
+
+    fn resolveUpvalue(self: *Compiler, name: []const u8) KError!?u8 {
+        const par = self.parent orelse return null;
+        if (par.is_top_level) return null;
+        if (par.findLocal(name)) |local_reg| {
+            return try self.addUpvalue(.{ .is_local = true, .index = local_reg });
+        }
+        if (try par.resolveUpvalue(name)) |up_idx| {
+            return try self.addUpvalue(.{ .is_local = false, .index = up_idx });
+        }
+        return null;
+    }
+
+    fn addUpvalue(self: *Compiler, spec: UpvalueSpec) KError!u8 {
+        for (self.upvalues.items, 0..) |existing, i| {
+            if (existing.is_local == spec.is_local and existing.index == spec.index) {
+                return @intCast(i);
+            }
+        }
+        if (self.upvalues.items.len >= 250) return error.Domain;
+        const idx: u8 = @intCast(self.upvalues.items.len);
+        try self.upvalues.append(self.allocator, spec);
+        return idx;
+    }
+
+    fn addConst(self: *Compiler, v: Value) KError!u16 {
+        errdefer self.heap.release(v);
+        if (self.consts.items.len >= std.math.maxInt(u16)) return error.Domain;
+        const idx: u16 = @intCast(self.consts.items.len);
+        try self.consts.append(self.allocator, v);
+        return idx;
+    }
+
+    fn emit(self: *Compiler, inst: Inst) KError!u32 {
+        const pc: u32 = @intCast(self.insts.items.len);
+        try self.insts.append(self.allocator, inst);
+        return pc;
+    }
+
+    fn patchJump(self: *Compiler, jump_pc: u32, target_pc: u32) KError!void {
+        const diff: i64 = @as(i64, target_pc) - @as(i64, jump_pc) - 1;
+        const off = std.math.cast(i16, diff) orelse return error.Domain;
+        const orig = self.insts.items[jump_pc];
+        self.insts.items[jump_pc] = Inst.withI16(orig.op, orig.dst, off);
+    }
+
+    fn buildDottedSymArray(self: *Compiler, name: []const u8) KError!Value {
+        var count: usize = 1;
+        for (name) |c| {
+            if (c == '.') count += 1;
+        }
+        const arr = try array_mod.initDense(self.heap, .sym, count);
+        errdefer self.heap.release(arr);
+        const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
+        const syms = dense.payloadMut(.sym);
+        var it = std.mem.splitScalar(u8, name, '.');
+        var k: usize = 0;
+        while (it.next()) |seg| {
+            syms[k] = try self.symbols.intern(seg);
+            k += 1;
+        }
+        return arr;
+    }
+
+    fn predeclareLocalAssigns(self: *Compiler, idx: NodeIdx) KError!void {
+        if (idx == ast_mod.invalid_node) return;
+        switch (self.ast.nodes.items[idx]) {
+            .assign => |a| {
+                const name = a.name.slice(self.ast.src);
+                if (!a.is_global and a.compound_verb == null and std.mem.indexOfScalar(u8, name, '.') == null) {
+                    _ = try self.declareLocalInit(name, false);
+                }
+                try self.predeclareLocalAssigns(a.rhs);
+            },
+            .lambda => {}, // nested lambda has its own scope
+            .seq => |s| {
+                for (self.ast.extraSlice(s.items_start, s.items_len)) |it| try self.predeclareLocalAssigns(it);
+            },
+            .cond => |c| {
+                for (self.ast.extraSlice(c.branches_start, c.branches_len)) |b| try self.predeclareLocalAssigns(b);
+            },
+            .list => |l| {
+                for (self.ast.extraSlice(l.items_start, l.items_len)) |it| try self.predeclareLocalAssigns(it);
+            },
+            .monad => |m| try self.predeclareLocalAssigns(m.rhs),
+            .dyad => |d| {
+                try self.predeclareLocalAssigns(d.lhs);
+                try self.predeclareLocalAssigns(d.rhs);
+            },
+            .apply => |a| {
+                try self.predeclareLocalAssigns(a.callee);
+                for (self.ast.extraSlice(a.args_start, a.args_len)) |arg| try self.predeclareLocalAssigns(arg);
+            },
+            .index_assign => |a| {
+                for (self.ast.extraSlice(a.args_start, a.args_len)) |arg| try self.predeclareLocalAssigns(arg);
+                try self.predeclareLocalAssigns(a.rhs);
+            },
+            else => {},
+        }
+    }
+
+    fn compileNodeToCode(self: *Compiler, root: NodeIdx) KError!*Code {
+        if (!self.is_top_level) {
+            try self.predeclareLocalAssigns(root);
+        }
+        const dst = try self.allocReg();
+        try self.compileExpr(root, dst);
+        _ = try self.emit(.{ .op = .ret, .dst = dst, .a = 0, .b = 0 });
+
+        const move_flags = try computeMoveFlags(self.allocator, self.insts.items, @intCast(self.locals.items.len));
+
+        const out = self.allocator.create(Code) catch |err| {
+            self.allocator.free(move_flags);
+            return err;
+        };
+        out.* = .{
+            .code = &.{},
+            .move_flags = move_flags,
+            .consts = &.{},
+            .upvalues = &.{},
+            .children = &.{},
+            .arity = self.arity,
+            .num_regs = self.max_reg,
+        };
+        errdefer {
+            out.deinit(self.allocator, self.heap);
+            self.allocator.destroy(out);
+        }
+
+        out.code = try self.insts.toOwnedSlice(self.allocator);
+        out.consts = try self.consts.toOwnedSlice(self.allocator);
+        out.upvalues = try self.upvalues.toOwnedSlice(self.allocator);
+        out.children = try self.children.toOwnedSlice(self.allocator);
+        return out;
+    }
+
+    fn compileExpr(self: *Compiler, idx: NodeIdx, dst: u8) KError!void {
+        const node = self.ast.nodes.items[idx];
+        switch (node) {
+            .nil_lit => {
+                _ = try self.emit(.{ .op = .load_nil, .dst = dst, .a = 0, .b = 0 });
+            },
+            .empty_list => {
+                const empty = try array_mod.initDense(self.heap, .val, 0);
+                const ci = try self.addConst(empty);
+                _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+            },
+            .int_lit => |v| {
+                if (v >= std.math.minInt(i16) and v <= std.math.maxInt(i16)) {
+                    _ = try self.emit(Inst.withI16(.load_int, dst, @intCast(v)));
+                } else {
+                    const val = try self.heap.intValue(v);
+                    const ci = try self.addConst(val);
+                    _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+                }
+            },
+            .float_lit => |f| {
+                const ci = try self.addConst(Value.float(f));
+                _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+            },
+            .float32_lit => |f| {
+                const ci = try self.addConst(Value.float32(f));
+                _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+            },
+            .bool_lit => |b| {
+                const ci = try self.addConst(Value.fromBool(b));
+                _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+            },
+            .char_lit => |c| {
+                const ci = try self.addConst(Value.char(c));
+                _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+            },
+            .bool_vec_lit => |tok| {
+                const s = tok.slice(self.ast.src);
+                const bit_len = s.len - 1; // strip trailing 'b' or 'B'
+                if (s[bit_len] == 'B') {
+                    // Uppercase `101B` -> integer vector `[1, 0, 1]` per K/Growler
+                    const arr = try array_mod.initDense(self.heap, .i8, bit_len);
+                    errdefer self.heap.release(arr);
+                    const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
+                    const dst_i8 = dense.payloadMut(.i8);
+                    for (0..bit_len) |i| dst_i8[i] = if (s[i] == '1') 1 else 0;
+                    const ci = try self.addConst(arr);
+                    _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+                } else {
+                    const arr = try array_mod.initDense(self.heap, .bit, bit_len);
+                    errdefer self.heap.release(arr);
+                    const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
+                    const words = dense.payloadMut(.bit);
+                    for (0..bit_len) |i| {
+                        if (s[i] == '1') array_mod.bitSet(words, i, true);
+                    }
+                    const ci = try self.addConst(arr);
+                    _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+                }
+            },
+            .bytes_lit => |tok| {
+                const s = tok.slice(self.ast.src);
+                const hex = s[2..]; // strip "0x"
+                const byte_len = hex.len / 2;
+                if (byte_len == 1) {
+                    const b = std.fmt.parseInt(u8, hex[0..2], 16) catch return error.Parse;
+                    const ci = try self.addConst(Value.char(b));
+                    _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+                } else {
+                    const arr = try array_mod.initDense(self.heap, .u8, byte_len);
+                    errdefer self.heap.release(arr);
+                    const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
+                    const dst_bytes = dense.payloadMut(.u8);
+                    for (0..byte_len) |i| {
+                        dst_bytes[i] = std.fmt.parseInt(u8, hex[i * 2 .. i * 2 + 2], 16) catch return error.Parse;
+                    }
+                    const ci = try self.addConst(arr);
+                    _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+                }
+            },
+            .string_lit => |tok| {
+                const bytes = try ast_mod.unescapeString(self.allocator, tok.slice(self.ast.src));
+                defer self.allocator.free(bytes);
+                const arr = try array_mod.fromSlice(self.heap, .u8, bytes);
+                const ci = try self.addConst(arr);
+                _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+            },
+            .sym_lit => |tok| {
+                const name = try ast_mod.parseSymbolName(self.allocator, tok.slice(self.ast.src));
+                defer self.allocator.free(name);
+                const sym_id = try self.symbols.intern(name);
+                const ci = try self.addConst(Value.sym(sym_id));
+                _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+            },
+            .num_vec_lit => |nv| {
+                const arr = try self.buildNumVecConst(nv.tok_start, nv.tok_count, nv.is_float);
+                const ci = try self.addConst(arr);
+                _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+            },
+            .sym_vec_lit => |sv| {
+                const arr = try array_mod.initDense(self.heap, .sym, sv.tok_count);
+                errdefer self.heap.release(arr);
+                const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
+                const dst_syms = dense.payloadMut(.sym);
+                for (0..sv.tok_count) |i| {
+                    const tok = self.ast.tokens[sv.tok_start + i];
+                    const name = try ast_mod.parseSymbolName(self.allocator, tok.slice(self.ast.src));
+                    defer self.allocator.free(name);
+                    dst_syms[i] = try self.symbols.intern(name);
+                }
+                const ci = try self.addConst(arr);
+                _ = try self.emit(Inst.withU16(.load_const, dst, ci));
+            },
+            .ident => |tok| {
+                const name = tok.slice(self.ast.src);
+                if (std.mem.indexOfScalar(u8, name, '.') != null) {
+                    const path_arr = try self.buildDottedSymArray(name);
+                    const ci = try self.addConst(path_arr);
+                    const mark = self.next_reg;
+                    defer self.freeRegTo(mark);
+                    const r_path = try self.allocReg();
+                    _ = try self.emit(Inst.withU16(.load_const, r_path, ci));
+                    _ = try self.emit(.{ .op = .monad_verb, .dst = dst, .a = r_path, .b = @backingInt(VerbKind.dot) });
+                    return;
+                }
+                if (!self.is_top_level) {
+                    if (self.findLocal(name)) |local_reg| {
+                        if (local_reg != dst) {
+                            _ = try self.emit(.{ .op = .move, .dst = dst, .a = local_reg, .b = 0 });
+                        }
+                        return;
+                    }
+                    if (try self.resolveUpvalue(name)) |up_idx| {
+                        _ = try self.emit(.{ .op = .load_upval, .dst = dst, .a = up_idx, .b = 0 });
+                        return;
+                    }
+                }
+                const sym_id = try self.symbols.intern(name);
+                if (sym_id > std.math.maxInt(u16)) return error.Domain;
+                _ = try self.emit(Inst.withU16(.load_global, dst, @intCast(sym_id)));
+            },
+            .verb => |v| {
+                _ = try self.emit(.{
+                    .op = .load_builtin,
+                    .dst = dst,
+                    .a = @backingInt(v.kind.toBuiltinId()),
+                    .b = @intFromBool(v.forced_monad),
+                });
+            },
+            .adverb_mod => |m| {
+                const mark = self.next_reg;
+                defer self.freeRegTo(mark);
+                const base_reg = try self.allocReg();
+                try self.compileExpr(m.base, base_reg);
+                _ = try self.emit(.{ .op = .make_adverb, .dst = dst, .a = base_reg, .b = @backingInt(m.adverb) });
+            },
+            .monad => |m| {
+                const mark = self.next_reg;
+                defer self.freeRegTo(mark);
+                const rhs_reg = try self.allocReg();
+                try self.compileExpr(m.rhs, rhs_reg);
+                _ = try self.emit(.{ .op = .monad_verb, .dst = dst, .a = rhs_reg, .b = @backingInt(m.verb) });
+            },
+            .dyad => |d| {
+                const mark = self.next_reg;
+                defer self.freeRegTo(mark);
+                // K evaluates RHS before LHS!
+                const r_reg = try self.allocReg();
+                const l_reg = try self.allocReg();
+                try self.compileExpr(d.rhs, r_reg);
+                try self.compileExpr(d.lhs, l_reg);
+                try self.emitDyadVerb(d.verb, dst, l_reg, r_reg);
+            },
+            .left_proj => |p| {
+                const mark = self.next_reg;
+                defer self.freeRegTo(mark);
+                const op_reg = try self.allocReg();
+                const lhs_reg = try self.allocReg();
+                try self.compileExpr(p.op, op_reg);
+                try self.compileExpr(p.lhs, lhs_reg);
+                _ = try self.emit(.{ .op = .make_left_proj, .dst = dst, .a = lhs_reg, .b = op_reg });
+            },
+            .compose => |c| {
+                const mark = self.next_reg;
+                defer self.freeRegTo(mark);
+                const g_reg = try self.allocReg();
+                const f_reg = try self.allocReg();
+                try self.compileExpr(c.g, g_reg);
+                try self.compileExpr(c.f, f_reg);
+                _ = try self.emit(.{ .op = .make_compose, .dst = dst, .a = f_reg, .b = g_reg });
+            },
+            .apply => |a| {
+                const args = self.ast.extraSlice(a.args_start, a.args_len);
+
+                // Compile-time fast paths:
+                // 1) `+/ (lhs * rhs)` -> zero-intermediate `fast_dot` (BLAS / SIMD dot!)
+                // 2) `+/ x`, `+\ x`, `&/ x`, `&\ x`, `|/ x`, `|\ x` -> zero-alloc `fast_adverb_1`
+                // 3) `#' =k` and `(+/'|&/'||/') v@=k` -> single-pass O(G)-memory grouped aggregation!
+                if (args.len == 1) {
+                    if (self.matchFastAdverb1(a.callee)) |fast_op| {
+                        const mark = self.next_reg;
+                        defer self.freeRegTo(mark);
+                        if (fast_op == .sum_over) {
+                            const arg_node = self.ast.nodes.items[args[0]];
+                            if (arg_node == .dyad and arg_node.dyad.verb == .star) {
+                                const r_reg = try self.allocReg();
+                                const l_reg = try self.allocReg();
+                                try self.compileExpr(arg_node.dyad.rhs, r_reg);
+                                try self.compileExpr(arg_node.dyad.lhs, l_reg);
+                                _ = try self.emit(.{ .op = .fast_dot, .dst = dst, .a = l_reg, .b = r_reg });
+                                return;
+                            }
+                        }
+                        const arg_reg = try self.allocReg();
+                        try self.compileExpr(args[0], arg_reg);
+                        _ = try self.emit(.{ .op = .fast_adverb_1, .dst = dst, .a = arg_reg, .b = @backingInt(fast_op) });
+                        return;
+                    }
+                    if (self.matchFastGroup(a.callee, args[0])) |fg| {
+                        const mark = self.next_reg;
+                        defer self.freeRegTo(mark);
+                        const k_reg = try self.allocReg();
+                        try self.compileExpr(fg.k_node, k_reg);
+                        if (fg.op == .fast_group_count) {
+                            _ = try self.emit(.{ .op = .fast_group_count, .dst = dst, .a = k_reg, .b = 0 });
+                        } else {
+                            const v_reg = try self.allocReg();
+                            try self.compileExpr(fg.v_node, v_reg);
+                            _ = try self.emit(.{ .op = fg.op, .dst = dst, .a = v_reg, .b = k_reg });
+                        }
+                        return;
+                    }
+                }
+
+                if (args.len > 240) return error.Arity;
+                const mark = self.next_reg;
+                defer self.freeRegTo(mark);
+
+                // Reserve contiguous window: `base = callee`, `base + 1 .. base + argc = args`
+                const base = try self.allocReg();
+                for (0..args.len) |_| _ = try self.allocReg();
+
+                // Evaluate args right-to-left (K order), then callee
+                var k: usize = args.len;
+                while (k > 0) {
+                    k -= 1;
+                    try self.compileExpr(args[k], @intCast(base + 1 + k));
+                }
+                try self.compileExpr(a.callee, base);
+                _ = try self.emit(.{ .op = .call, .dst = dst, .a = base, .b = @intCast(args.len) });
+            },
+            .list => |l| {
+                const items = self.ast.extraSlice(l.items_start, l.items_len);
+                if (items.len > 240) return error.Domain;
+                const mark = self.next_reg;
+                defer self.freeRegTo(mark);
+
+                const base = try self.allocReg();
+                for (1..items.len) |_| _ = try self.allocReg();
+                // K evaluates list elements right-to-left
+                var k: usize = items.len;
+                while (k > 0) {
+                    k -= 1;
+                    try self.compileExpr(items[k], @intCast(base + k));
+                }
+                _ = try self.emit(.{ .op = .make_list, .dst = dst, .a = base, .b = @intCast(items.len) });
+            },
+            .seq => |s| {
+                const items = self.ast.extraSlice(s.items_start, s.items_len);
+                for (items, 0..) |it, i| {
+                    if (i + 1 == items.len) {
+                        try self.compileExpr(it, dst);
+                    } else {
+                        const mark = self.next_reg;
+                        defer self.freeRegTo(mark);
+                        const tmp = try self.allocReg();
+                        try self.compileExpr(it, tmp);
+                    }
+                }
+            },
+            .cond => |c| {
+                // Short-circuiting `$[c0; t0; c1; t1; ...; else]`
+                const branches = self.ast.extraSlice(c.branches_start, c.branches_len);
+                var end_jumps: std.ArrayListUnmanaged(u32) = .empty;
+                defer end_jumps.deinit(self.allocator);
+
+                var i: usize = 0;
+                while (i + 1 < branches.len) : (i += 2) {
+                    const mark = self.next_reg;
+                    const cond_reg = try self.allocReg();
+                    try self.compileExpr(branches[i], cond_reg);
+                    self.freeRegTo(mark);
+
+                    const jfalse_pc = try self.emit(Inst.withI16(.jmp_if_false, cond_reg, 0));
+                    try self.compileExpr(branches[i + 1], dst);
+                    const jend_pc = try self.emit(Inst.withI16(.jmp, 0, 0));
+                    try end_jumps.append(self.allocator, jend_pc);
+                    try self.patchJump(jfalse_pc, @intCast(self.insts.items.len));
+                }
+                if (i < branches.len) {
+                    try self.compileExpr(branches[i], dst);
+                } else {
+                    _ = try self.emit(.{ .op = .load_nil, .dst = dst, .a = 0, .b = 0 });
+                }
+                const end_pc: u32 = @intCast(self.insts.items.len);
+                for (end_jumps.items) |jpc| try self.patchJump(jpc, end_pc);
+            },
+            .assign => |a| {
+                const name = a.name.slice(self.ast.src);
+                const mark = self.next_reg;
+                defer self.freeRegTo(mark);
+
+                // Dotted namespace assignment: `a.b:1 2`, `a.b.c:1` -> `.[`a`b; (); :; 1 2]`
+                if (std.mem.indexOfScalar(u8, name, '.') != null) {
+                    const base = try self.allocReg();
+                    const r_tgt = try self.allocReg();
+                    const r_path = try self.allocReg();
+                    const r_fn = try self.allocReg();
+                    const r_rhs = try self.allocReg();
+                    try self.compileExpr(a.rhs, r_rhs);
+                    const path_syms = try self.buildDottedSymArray(name);
+                    const ci_tgt = try self.addConst(path_syms);
+                    _ = try self.emit(Inst.withU16(.load_const, r_tgt, ci_tgt));
+                    const empty = try array_mod.initDense(self.heap, .val, 0);
+                    const ci_empty = try self.addConst(empty);
+                    _ = try self.emit(Inst.withU16(.load_const, r_path, ci_empty));
+                    const fn_id = if (a.compound_verb) |cv| cv.toBuiltinId() else value_mod.BuiltinId.identity;
+                    _ = try self.emit(.{ .op = .load_builtin, .dst = r_fn, .a = @backingInt(fn_id), .b = 0 });
+                    _ = try self.emit(.{ .op = .load_builtin, .dst = base, .a = @backingInt(value_mod.BuiltinId.eval_string), .b = 0 });
+                    _ = try self.emit(.{ .op = .call, .dst = dst, .a = base, .b = 4 });
+                    return;
+                }
+
+                if (a.compound_verb) |cv| {
+                    // `x op: rhs` -> load old x, eval rhs, compute `old op rhs`, store!
+                    const rhs_reg = try self.allocReg();
+                    const old_reg = try self.allocReg();
+                    try self.compileExpr(a.rhs, rhs_reg);
+                    try self.emitLoadVar(name, a.is_global, old_reg);
+                    try self.emitDyadVerb(cv, dst, old_reg, rhs_reg);
+                } else {
+                    try self.compileExpr(a.rhs, dst);
+                }
+                try self.emitStoreVar(name, a.is_global, dst);
+            },
+            .index_assign => |ia| {
+                const args = self.ast.extraSlice(ia.args_start, ia.args_len);
+                if (args.len == 0 or args.len > 16) return error.Unsupported;
+                const name = ia.name.slice(self.ast.src);
+                const is_dotted = std.mem.indexOfScalar(u8, name, '.') != null;
+
+                // Dotted namespace or multi-axis global index assignment: `a.b[1]*:3`, `a[1;]:0` -> `.[tgt; path; fn; rhs]`
+                if (is_dotted or (args.len >= 2 and (self.is_top_level or self.findLocal(name) == null))) {
+                    const mark = self.next_reg;
+                    defer self.freeRegTo(mark);
+                    const base = try self.allocReg();
+                    const r_tgt = try self.allocReg();
+                    const r_path = try self.allocReg();
+                    const r_fn = try self.allocReg();
+                    const r_rhs = try self.allocReg();
+                    try self.compileExpr(ia.rhs, r_rhs);
+                    if (args.len == 1) {
+                        const tmp = try self.allocReg();
+                        try self.compileExpr(args[0], tmp);
+                        _ = try self.emit(.{ .op = .make_list, .dst = r_path, .a = tmp, .b = 1 });
+                    } else {
+                        const list_base = self.next_reg;
+                        for (args) |arg_node| {
+                            const ar = try self.allocReg();
+                            try self.compileExpr(arg_node, ar);
+                        }
+                        _ = try self.emit(.{ .op = .make_list, .dst = r_path, .a = list_base, .b = @intCast(args.len) });
+                    }
+                    if (is_dotted) {
+                        const path_syms = try self.buildDottedSymArray(name);
+                        const ci_tgt = try self.addConst(path_syms);
+                        _ = try self.emit(Inst.withU16(.load_const, r_tgt, ci_tgt));
+                    } else {
+                        const sym_id = try self.symbols.intern(name);
+                        const ci_tgt = try self.addConst(Value.sym(sym_id));
+                        _ = try self.emit(Inst.withU16(.load_const, r_tgt, ci_tgt));
+                    }
+                    const fn_id = if (ia.compound_verb) |cv| cv.toBuiltinId() else value_mod.BuiltinId.identity;
+                    _ = try self.emit(.{ .op = .load_builtin, .dst = r_fn, .a = @backingInt(fn_id), .b = 0 });
+                    _ = try self.emit(.{ .op = .load_builtin, .dst = base, .a = @backingInt(value_mod.BuiltinId.eval_string), .b = 0 });
+                    _ = try self.emit(.{ .op = .call, .dst = dst, .a = base, .b = 4 });
+                    return;
+                }
+
+                // Local variable index assignment inside lambda: `s[i]:v` or `a[1;]:0`
+                if (!self.is_top_level) {
+                    if (self.findLocal(name)) |local_reg| {
+                        const mark = self.next_reg;
+                        defer self.freeRegTo(mark);
+                        const base = try self.allocReg();
+                        const r_tgt = try self.allocReg();
+                        const r_idx = try self.allocReg();
+                        const r_fn = try self.allocReg();
+                        const r_rhs = try self.allocReg();
+                        try self.compileExpr(ia.rhs, r_rhs);
+                        if (args.len == 1) {
+                            try self.compileExpr(args[0], r_idx);
+                        } else {
+                            const list_base = self.next_reg;
+                            for (args) |arg_node| {
+                                const ar = try self.allocReg();
+                                try self.compileExpr(arg_node, ar);
+                            }
+                            _ = try self.emit(.{ .op = .make_list, .dst = r_idx, .a = list_base, .b = @intCast(args.len) });
+                        }
+                        const fn_id = if (ia.compound_verb) |cv| cv.toBuiltinId() else value_mod.BuiltinId.identity;
+                        _ = try self.emit(.{ .op = .load_builtin, .dst = r_fn, .a = @backingInt(fn_id), .b = 0 });
+                        _ = try self.emit(.{ .op = .move, .dst = r_tgt, .a = local_reg, .b = 0 });
+                        const amend_builtin = if (args.len == 1) value_mod.BuiltinId.apply else value_mod.BuiltinId.eval_string;
+                        _ = try self.emit(.{ .op = .load_builtin, .dst = base, .a = @backingInt(amend_builtin), .b = 0 });
+                        _ = try self.emit(.{ .op = .call, .dst = local_reg, .a = base, .b = 4 });
+                        if (dst != local_reg) {
+                            _ = try self.emit(.{ .op = .move, .dst = dst, .a = local_reg, .b = 0 });
+                        }
+                        return;
+                    }
+                }
+
+                const sym_id = try self.symbols.intern(name);
+                if (sym_id > std.math.maxInt(u16)) return error.Domain;
+
+                const mark = self.next_reg;
+                defer self.freeRegTo(mark);
+                // Pack: `base` = sym_id const, `base+1` = index, `base+2` = rhs
+                const base = try self.allocReg();
+                const idx_reg = try self.allocReg();
+                const rhs_reg = try self.allocReg();
+                const ci = try self.addConst(Value.sym(sym_id));
+                _ = try self.emit(Inst.withU16(.load_const, base, ci));
+                try self.compileExpr(ia.rhs, rhs_reg);
+                try self.compileExpr(args[0], idx_reg);
+                const cv_byte: u8 = if (ia.compound_verb) |cv| @backingInt(cv) + 1 else 0;
+                _ = try self.emit(.{ .op = .index_assign, .dst = dst, .a = base, .b = cv_byte });
+            },
+            .lambda => |lam| {
+                const arity: u8 = if (lam.explicit_params) @intCast(lam.params_len) else lam.implicit_arity;
+                var child_comp = try Compiler.init(self.allocator, self.heap, self.symbols, self.ast, self, false, arity);
+                defer child_comp.deinitTemporary();
+
+                if (lam.explicit_params) {
+                    const param_toks = self.ast.extraSlice(lam.params_start, lam.params_len);
+                    for (param_toks) |tok_idx| {
+                        const pname = self.ast.tokens[tok_idx].slice(self.ast.src);
+                        _ = try child_comp.declareLocal(pname);
+                    }
+                } else {
+                    const implicit_names = [_][]const u8{ "x", "y", "z" };
+                    for (0..arity) |pi| {
+                        _ = try child_comp.declareLocal(implicit_names[pi]);
+                    }
+                }
+
+                const child_code = try child_comp.compileNodeToCode(lam.body);
+                const child_idx: u16 = blk: {
+                    errdefer {
+                        child_code.deinit(self.allocator, self.heap);
+                        self.allocator.destroy(child_code);
+                    }
+                    if (lam.src_end > lam.src_start and lam.src_end <= self.ast.src.len) {
+                        child_code.source = try self.allocator.dupe(u8, self.ast.src[lam.src_start..lam.src_end]);
+                    }
+                    if (self.children.items.len >= std.math.maxInt(u16)) return error.Domain;
+                    const idx_u16: u16 = @intCast(self.children.items.len);
+                    try self.children.append(self.allocator, child_code);
+                    break :blk idx_u16;
+                };
+                // Ownership of `child_code` is now held by `self.children`.
+                _ = try self.emit(Inst.withU16(.make_closure, dst, child_idx));
+            },
+        }
+    }
+
+    fn matchFastAdverb1(self: *const Compiler, callee_idx: NodeIdx) ?FastAdverbOp {
+        const node = self.ast.nodes.items[callee_idx];
+        if (node != .adverb_mod) return null;
+        const base = self.ast.nodes.items[node.adverb_mod.base];
+        if (base != .verb) return null;
+        return switch (node.adverb_mod.adverb) {
+            .over => switch (base.verb.kind) {
+                .plus => .sum_over,
+                .amp => .min_over,
+                .pipe => .max_over,
+                else => null,
+            },
+            .scan => switch (base.verb.kind) {
+                .plus => .sum_scan,
+                .amp => .min_scan,
+                .pipe => .max_scan,
+                else => null,
+            },
+            else => null,
+        };
+    }
+
+    const FastGroupMatch = struct {
+        op: Opcode,
+        v_node: NodeIdx,
+        k_node: NodeIdx,
+    };
+
+    fn matchFastGroup(self: *const Compiler, callee_idx: NodeIdx, arg_idx: NodeIdx) ?FastGroupMatch {
+        const callee = self.ast.nodes.items[callee_idx];
+        if (callee != .adverb_mod or callee.adverb_mod.adverb != .each) return null;
+        const inner = self.ast.nodes.items[callee.adverb_mod.base];
+        const arg = self.ast.nodes.items[arg_idx];
+
+        // `#' =k`
+        if (inner == .verb and inner.verb.kind == .hash) {
+            if (arg == .monad and arg.monad.verb == .eq) {
+                return .{ .op = .fast_group_count, .v_node = ast_mod.invalid_node, .k_node = arg.monad.rhs };
+            }
+            return null;
+        }
+
+        // `(+/'|&/'||/') v@=k` or `v[=k]`
+        if (inner != .adverb_mod or inner.adverb_mod.adverb != .over) return null;
+        const base = self.ast.nodes.items[inner.adverb_mod.base];
+        if (base != .verb) return null;
+        const op: Opcode = switch (base.verb.kind) {
+            .plus => .fast_group_sum,
+            .amp => .fast_group_min,
+            .pipe => .fast_group_max,
+            else => return null,
+        };
+
+        if (arg == .dyad and arg.dyad.verb == .at) {
+            const rhs = self.ast.nodes.items[arg.dyad.rhs];
+            if (rhs == .monad and rhs.monad.verb == .eq) {
+                return .{ .op = op, .v_node = arg.dyad.lhs, .k_node = rhs.monad.rhs };
+            }
+        } else if (arg == .apply) {
+            const sub_args = self.ast.extraSlice(arg.apply.args_start, arg.apply.args_len);
+            if (sub_args.len == 1) {
+                const idx_node = self.ast.nodes.items[sub_args[0]];
+                if (idx_node == .monad and idx_node.monad.verb == .eq) {
+                    return .{ .op = op, .v_node = arg.apply.callee, .k_node = idx_node.monad.rhs };
+                }
+            }
+        }
+        return null;
+    }
+
+    fn emitLoadVar(self: *Compiler, name: []const u8, force_global: bool, dst: u8) KError!void {
+        if (!force_global and !self.is_top_level) {
+            if (self.findLocal(name)) |r| {
+                if (r != dst) _ = try self.emit(.{ .op = .move, .dst = dst, .a = r, .b = 0 });
+                return;
+            }
+            if (try self.resolveUpvalue(name)) |up_idx| {
+                _ = try self.emit(.{ .op = .load_upval, .dst = dst, .a = up_idx, .b = 0 });
+                return;
+            }
+        }
+        const sym_id = try self.symbols.intern(name);
+        if (sym_id > std.math.maxInt(u16)) return error.Domain;
+        _ = try self.emit(Inst.withU16(.load_global, dst, @intCast(sym_id)));
+    }
+
+    fn emitStoreVar(self: *Compiler, name: []const u8, force_global: bool, src_reg: u8) KError!void {
+        if (!force_global and !self.is_top_level) {
+            if (self.findLocalSlotMut(name)) |slot| {
+                slot.initialized = true;
+                if (slot.reg != src_reg) _ = try self.emit(.{ .op = .move, .dst = slot.reg, .a = src_reg, .b = 0 });
+                return;
+            }
+        }
+        const sym_id = try self.symbols.intern(name);
+        if (sym_id > std.math.maxInt(u16)) return error.Domain;
+        _ = try self.emit(Inst.withU16(.store_global, src_reg, @intCast(sym_id)));
+    }
+
+    fn emitDyadVerb(self: *Compiler, verb: VerbKind, dst: u8, l_reg: u8, r_reg: u8) KError!void {
+        const op: Opcode = switch (verb) {
+            .plus => .add,
+            .minus => .sub,
+            .star => .mul,
+            .percent => .div,
+            .amp => .min,
+            .pipe => .max,
+            .lt => .less,
+            .gt => .more,
+            .eq => .equal,
+            .comma => .concat,
+            .hash => .take,
+            .underscore => .drop,
+            .dollar => .cast,
+            .question => .find,
+            .at => .at,
+            .dot => .dot,
+            .tilde => .match,
+            .bang => .bang,
+            .caret => .caret,
+            .colon => {
+                // Dyadic `:` returns right operand
+                _ = try self.emit(.{ .op = .move, .dst = dst, .a = r_reg, .b = 0 });
+                return;
+            },
+        };
+        _ = try self.emit(.{ .op = op, .dst = dst, .a = l_reg, .b = r_reg });
+    }
+
+    fn buildNumVecConst(self: *Compiler, tok_start: u32, tok_count: u32, is_float: bool) KError!Value {
+        if (is_float) {
+            const arr = try array_mod.initDense(self.heap, .f64, tok_count);
+            errdefer self.heap.release(arr);
+            const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
+            const dst = dense.payloadMut(.f64);
+            for (0..tok_count) |i| {
+                dst[i] = try ast_mod.parseFloatToken(self.ast.tokens[tok_start + i].slice(self.ast.src));
+            }
+            return arr;
+        }
+
+        var vals = try self.allocator.alloc(i64, tok_count);
+        defer self.allocator.free(vals);
+        var min_v: i64 = std.math.maxInt(i64);
+        var max_v: i64 = std.math.minInt(i64);
+        for (0..tok_count) |i| {
+            const v = try ast_mod.parseIntToken(self.ast.tokens[tok_start + i].slice(self.ast.src));
+            vals[i] = v;
+            min_v = @min(min_v, v);
+            max_v = @max(max_v, v);
+        }
+
+        const dt: DType = if (min_v >= std.math.minInt(i8) and max_v <= std.math.maxInt(i8))
+            .i8
+        else if (min_v >= std.math.minInt(i16) and max_v <= std.math.maxInt(i16))
+            .i16
+        else if (min_v >= std.math.minInt(i32) and max_v <= std.math.maxInt(i32))
+            .i32
+        else
+            .i64;
+
+        return switch (dt) {
+            inline .i8, .i16, .i32, .i64 => |comptime_dt| blk: {
+                const arr = try array_mod.initDense(self.heap, comptime_dt, tok_count);
+                errdefer self.heap.release(arr);
+                const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
+                const dst = dense.payloadMut(comptime_dt);
+                for (vals, dst) |v, *d| d.* = @intCast(v);
+                break :blk arr;
+            },
+            else => unreachable,
+        };
+    }
+};
+
+/// Single backward liveness pass computing `move_a`/`move_b` ownership transfer hints.
+/// Conservatively keeps all local variable registers (`reg < num_locals`) and
+/// any live registers across control-flow barriers retained.
+fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, num_locals: u8) KError![]u8 {
+    const flags = try allocator.alloc(u8, insts.len);
+    errdefer allocator.free(flags);
+    @memset(flags, 0);
+
+    // Mark jump target PCs so backward liveness stays sound at control-flow joins.
+    const is_target = try allocator.alloc(bool, insts.len);
+    defer allocator.free(is_target);
+    @memset(is_target, false);
+    for (insts, 0..) |inst, pc| {
+        if (inst.op == .jmp or inst.op == .jmp_if_false) {
+            const target: i64 = @as(i64, @intCast(pc)) + 1 + inst.imm16();
+            if (target >= 0 and target < insts.len) {
+                is_target[@intCast(target)] = true;
+            }
+        }
+    }
+
+    var live: [256]bool = @splat(false);
+    var pc: usize = insts.len;
+    while (pc > 0) {
+        pc -= 1;
+        const inst = insts[pc];
+
+        // Control-flow barrier: conservatively assume all regs may be live on another path.
+        if (inst.op == .jmp or inst.op == .jmp_if_false) {
+            @memset(&live, true);
+            continue;
+        }
+
+        // Write kills `dst` (unless `dst` is also read by this instruction, handled below).
+        if (writesDst(inst.op)) {
+            live[inst.dst] = false;
+        }
+
+        var f: u8 = 0;
+        switch (inst.op) {
+            .move, .make_adverb, .monad_verb, .fast_adverb_1, .fast_group_count => {
+                if (inst.a >= num_locals and !live[inst.a]) f |= MoveFlags.move_a;
+                live[inst.a] = true;
+            },
+            .add, .sub, .mul, .div, .min, .max, .less, .more, .equal, .concat, .take, .drop, .cast, .find, .at, .dot, .match, .bang, .caret, .make_left_proj, .make_compose, .fast_dot, .fast_group_sum, .fast_group_min, .fast_group_max => {
+                if (inst.a != inst.b) {
+                    if (inst.a >= num_locals and !live[inst.a]) f |= MoveFlags.move_a;
+                    if (inst.b >= num_locals and !live[inst.b]) f |= MoveFlags.move_b;
+                }
+                live[inst.a] = true;
+                live[inst.b] = true;
+            },
+            .store_global, .ret => {
+                if (inst.dst >= num_locals and !live[inst.dst]) f |= MoveFlags.move_a;
+                live[inst.dst] = true;
+            },
+            .call => {
+                const count: usize = @as(usize, inst.b) + 1;
+                for (0..count) |k| live[inst.a + k] = true;
+            },
+            .make_list => {
+                for (0..inst.b) |k| live[inst.a + k] = true;
+            },
+            .index_assign => {
+                live[inst.a] = true;
+                live[inst.a + 1] = true;
+                live[inst.a + 2] = true;
+            },
+            else => {},
+        }
+        flags[pc] = f;
+
+        if (is_target[pc]) {
+            @memset(&live, true);
+        }
+    }
+    return flags;
+}
+
+fn writesDst(op: Opcode) bool {
+    return switch (op) {
+        .nop, .store_global, .jmp, .jmp_if_false, .ret => false,
+        else => true,
+    };
+}
+
+test "compiler emits fixed-width 32-bit register bytecode, fast_adverb_1, and liveness move bits" {
+    const alloc = std.testing.allocator;
+    var heap = Heap.init(alloc, 0);
+    defer heap.deinit();
+    var syms = try SymbolTable.init(alloc);
+    defer syms.deinit();
+
+    // `+/1 2 3*4 5 6` fuses at compile time into `load_const`, `load_const`, `fast_dot` (with move_a & move_b), `ret`
+    const code = try compileSource(alloc, &heap, &syms, "+/1 2 3*4 5 6");
+    defer {
+        code.deinit(alloc, &heap);
+        alloc.destroy(code);
+    }
+    try std.testing.expectEqual(@as(usize, 4), code.code.len);
+    try std.testing.expectEqual(Opcode.fast_dot, code.code[2].op);
+    try std.testing.expectEqual(MoveFlags.move_a | MoveFlags.move_b, code.move_flags[2]);
+    try std.testing.expectEqual(Opcode.ret, code.code[3].op);
+}

@@ -4,23 +4,23 @@
 
 # kiwi
 
-`kiwi` is a tiny k-like array language implementation that can lower to `mlx` and `webgpu`.
+`kiwi` is a tiny k dialect using simd, metal, cuda, wasm.
+
+All-Zig runtime with zero external build dependencies: native SIMD (NEON/AVX2), Accelerate/Metal on macOS, dynamic OpenBLAS and CUDA/cuBLAS on Linux, and Wasm (SIMD128 + baseline).
 
 ## Get Kiwi
 
-Download CLI binaries for macOS and Linux from
+Download CLI, C bridge, and Wasm archives for macOS, Linux, and Wasm from
 [GitHub Releases](https://github.com/kiwi-array-lang/kiwi/releases).
 
-For Python and notebook use, install the `kiwi-array` package family. The main
-package is the loader, IPython extension, and `kiwi` launcher; native payloads
-live in backend wheels such as `kiwi-array-host`, `kiwi-array-metal`, and
-`kiwi-array-cuda12`.
+For Python, IPython, Colab, and Kaggle:
 
 ```sh
 pip install kiwi-array
-pip install "kiwi-array[metal,jupyter]"
-pip install "kiwi-array[cuda12]"
+pip install "kiwi-array[jupyter]"
 ```
+
+Each `kiwi-array` wheel bundles the native `kiwi` CLI and `libkiwi_bridge` shared library (~600–850 KB).
 
 Apple apps for iOS, iPadOS, macOS, and watchOS are available on the
 [App Store](https://apps.apple.com/app/kiwi-programming/id6761279677).
@@ -33,61 +33,49 @@ With the CLI installed:
 
 ```sh
 kiwi
+kiwi -e "+/!100"
 kiwi path/to/file.k
 ```
 
-Running `kiwi` without a file starts the local REPL.
+Running `kiwi` without arguments starts the local REPL.
 
-## Jupyter
+## Jupyter & VS Code
 
-The Jupyter kernel package is owned by the workspace `extensions/jupyter-kiwi`
-integration and is included in public snapshots under `extensions/jupyter-kiwi/`.
-It uses the shared `libkiwi_bridge` session API and can display Vega-Lite output
-emitted as JSON through Kiwi's `` `j@`` encoder.
-
-In a fresh source checkout, bootstrap MLX first with
-`KIWI_MLX_BACKEND=cpu scripts/bootstrap_deps.sh` unless `.deps/mlx` and
-`.deps/mlx-c` already exist.
-
-```sh
-cd extensions/jupyter-kiwi
-uv sync --managed-python --python 3.14.2 --group dev
-uv run --managed-python python -m kiwi_array_jupyter_kernel.install --user
-```
+- `extensions/jupyter-kiwi`: Jupyter kernel package (`kiwi-array-jupyter`), backed by `kiwi-array` and `libkiwi_bridge`, with inline Vega-Lite display for `` `j@ `` JSON output.
+- `extensions/vscode-kiwi`: VS Code syntax and language extension (`kiwi-k`).
 
 ## Build From Source
 
 ### Requirements
 
-- Zig matching the snapshot in `tools/zig-version`, on `PATH` or with `ZIG_BIN` set explicitly
-- CMake for MLX dependency builds
-- a supported host toolchain for Zig and MLX
+- Zig matching `tools/zig-version` (`0.17.1`)
 
-### Standalone Host CLI
+No CMake, MLX, or third-party C/C++ libraries are required.
 
-Build the standalone host CLI:
+### Build & Test
 
 ```sh
-scripts/bootstrap_duckdb.sh
-zig build -Dpublic-cli=true -Druntime-backend=host -Dstrip-instrumentation=true -Doptimize=ReleaseFast
+zig build -Doptimize=ReleaseFast       # installs bin/kiwi, lib/libkiwi_v2.a, lib/libkiwi_bridge.*, include/kiwi.h
+zig build cli -Doptimize=ReleaseFast   # CLI / REPL binary only
+zig build bridge -Doptimize=ReleaseFast
+zig build wasm                         # wasm32-freestanding modules (simd128 + baseline)
+zig build test                         # unit, OOM, differential, and fuzz tests
+zig build check                        # test + cli + bridge + wasm
 ```
 
-### MLX Backend
-
-Bootstrap MLX and build with the native MLX backend:
+Cross-compilation uses Zig directly, for example:
 
 ```sh
-KIWI_MLX_BACKEND=cpu scripts/bootstrap_deps.sh
-zig build -Druntime-backend=mlx
+zig build cli bridge -Dtarget=x86_64-linux-gnu.2.28 -Dcpu=x86_64_v3 -Doptimize=ReleaseFast
+zig build cli bridge -Dtarget=aarch64-linux-gnu.2.28 -Doptimize=ReleaseFast
 ```
 
-`scripts/bootstrap_deps.sh` now also bootstraps a repo-local DuckDB into
-`.deps/duckdb`. Host-matching builds prefer that install automatically so
-DuckDB-backed CSV, Parquet, and HTTP(S) scans work without runtime extension
-installation.
+### Python Wheels
 
-## Dependencies
+```sh
+uv run python python/build_wheels.py
+```
 
-Pinned dependency revisions live in `deps.lock.toml`.
+## License
 
-See `THIRD_PARTY_NOTICES.md` for dependency notices.
+MIT — see [LICENSE](LICENSE).
