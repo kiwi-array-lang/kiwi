@@ -11,6 +11,7 @@ pub const gpu_cuda = @import("gpu_cuda.zig");
 pub const gpu_tpu = @import("gpu_tpu.zig");
 pub const gpu = @import("gpu.zig");
 pub const kernels = @import("kernels.zig");
+pub const fusion = @import("fusion.zig");
 pub const lexer = @import("lexer.zig");
 pub const ast = @import("ast.zig");
 pub const compile = @import("compile.zig");

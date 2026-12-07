@@ -249,7 +249,7 @@ fn writeArray(
                 try writeInt(allocator, out, elem.asInt());
             }
         },
-        .f32, .f64 => {
+        .f16, .bf16, .f32, .f64 => {
             if (len == 0) {
                 try out.appendSlice(allocator, "0#0.0");
                 return;
@@ -384,7 +384,7 @@ fn writeFlatElem(
 ) KError!void {
     switch (dt) {
         .i8, .i16, .i32, .i64 => try writeInt(allocator, out, elem.asInt()),
-        .f32, .f64 => try writeFloat(allocator, out, elem.asFloat(), false),
+        .f16, .bf16, .f32, .f64 => try writeFloat(allocator, out, elem.asFloat(), false),
         .bit => try out.append(allocator, if (elem.asBool()) '1' else '0'),
         .u8 => try writeEscapedByte(allocator, out, elem.asChar()),
         .sym => try writeSym(allocator, out, symbols.nameOf(elem.asSym())),

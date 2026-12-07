@@ -231,22 +231,8 @@ fn monadFirst(heap: *Heap, rhs: Value) KError!Value {
     }
     if (isArray(rhs)) {
         const hdr = rhs.asObj();
-        if (array_mod.arrayLen(hdr) == 0) return table_mod.nullForDType(heap, hdr.dtype);
-        if (hdr.rank >= 2) {
-            // First row of N-D array
-            var scratch: [1]usize = undefined;
-            const dims = array_mod.arrayDims(hdr, &scratch);
-            const row_len = dims[1];
-            const out = try array_mod.initDense(heap, hdr.dtype, row_len);
-            errdefer heap.release(out);
-            for (0..row_len) |c| {
-                const elem = try array_mod.getElement(heap, hdr, c);
-                defer heap.release(elem);
-                try writeElem(heap, @fieldParentPtr("header", out.asObj()), c, elem);
-            }
-            return out;
-        }
-        return array_mod.getElement(heap, hdr, 0);
+        if (array_mod.axis0Len(hdr) == 0) return table_mod.nullForDType(heap, hdr.dtype);
+        return array_mod.getAxis0Item(heap, hdr, 0);
     }
     return heap.retain(rhs);
 }
@@ -1861,7 +1847,7 @@ fn monadType(vm: *Vm, rhs: Value) KError!Value {
                 .bit => "I",
                 .u8 => "C",
                 .i8, .i16, .i32, .i64 => "I",
-                .f32, .f64 => "F",
+                .f16, .bf16, .f32, .f64 => "F",
                 .sym => "S",
                 .val => "A",
             },
@@ -1982,7 +1968,7 @@ fn scalarKeepsF32(v: Value) ?f32 {
 }
 
 fn tryCudaBinaryArrays(vm: *Vm, comptime op: kernels.BinaryOp, lh: *const ObjHeader, rh: *const ObjHeader, reuse: ?*DenseHeader) KError!?Value {
-    if (comptime !gpu_mod.is_cuda) return null;
+    if (comptime !gpu_mod.is_gpu_host) return null;
     if (lh.kind != .dense_array or rh.kind != .dense_array or lh.dtype != .f32 or rh.dtype != .f32) return null;
     const ld: *const DenseHeader = @fieldParentPtr("header", lh);
     const rd: *const DenseHeader = @fieldParentPtr("header", rh);
@@ -1992,7 +1978,12 @@ fn tryCudaBinaryArrays(vm: *Vm, comptime op: kernels.BinaryOp, lh: *const ObjHea
     const ldims = ld.dimsSlice(&ls_buf);
     const rdims = rd.dimsSlice(&rs_buf);
     if (!std.mem.eql(usize, ldims, rdims)) return null;
-    if (!lh.flags.gpu_cached and !rh.flags.gpu_cached and !(vm.gpu_mode == .metal and ld.len >= 65_536) and ld.len < gpu_mod.default_unary_min_len) return null;
+    const any_cached = lh.flags.gpu_cached or rh.flags.gpu_cached;
+    const eager_ok = if (comptime gpu_mod.is_metal)
+        (vm.gpu_mode == .metal and ld.len >= 65_536)
+    else
+        ((vm.gpu_mode == .metal and ld.len >= 65_536) or ld.len >= gpu_mod.default_unary_min_len);
+    if (!any_cached and !eager_ok) return null;
 
     const g = vm.ensureGpu() orelse return null;
     const out_dims: ?[]const usize = if (lh.rank >= 2) ldims else null;
@@ -2013,12 +2004,16 @@ fn tryCudaBinaryArrays(vm: *Vm, comptime op: kernels.BinaryOp, lh: *const ObjHea
 }
 
 fn tryCudaBinaryScalar(vm: *Vm, comptime op: kernels.BinaryOp, ah: *const ObjHeader, scalar: Value, swap: bool, reuse: ?*DenseHeader) KError!?Value {
-    if (comptime !gpu_mod.is_cuda) return null;
+    if (comptime !gpu_mod.is_gpu_host) return null;
     if (ah.kind != .dense_array or ah.dtype != .f32) return null;
     const s = scalarKeepsF32(scalar) orelse return null;
     const ad: *const DenseHeader = @fieldParentPtr("header", ah);
     if (ad.len == 0) return null;
-    if (!ah.flags.gpu_cached and !(vm.gpu_mode == .metal and ad.len >= 65_536) and ad.len < gpu_mod.default_unary_min_len) return null;
+    const eager_ok = if (comptime gpu_mod.is_metal)
+        (vm.gpu_mode == .metal and ad.len >= 65_536)
+    else
+        ((vm.gpu_mode == .metal and ad.len >= 65_536) or ad.len >= gpu_mod.default_unary_min_len);
+    if (!ah.flags.gpu_cached and !eager_ok) return null;
 
     const g = vm.ensureGpu() orelse return null;
     var s_buf: [1]usize = undefined;
@@ -2034,6 +2029,49 @@ fn tryCudaBinaryScalar(vm: *Vm, comptime op: kernels.BinaryOp, ah: *const ObjHea
     errdefer vm.heap.releaseHeader(&out.header);
 
     if (g.binaryScalarF32Resident(@intFromEnum(op), ad, s, swap, out, ad.len)) {
+        return Value.obj(&out.header);
+    }
+    vm.heap.releaseHeader(&out.header);
+    return null;
+}
+
+fn tryGpuBroadcast2DCol(
+    vm: *Vm,
+    comptime op: kernels.BinaryOp,
+    mat_hdr: *const ObjHeader,
+    vec_hdr: *const ObjHeader,
+    swap: bool,
+    reuse: ?*DenseHeader,
+) KError!?Value {
+    if (comptime !gpu_mod.is_gpu_host) return null;
+    if (mat_hdr.kind != .dense_array or vec_hdr.kind != .dense_array or mat_hdr.dtype != .f32 or vec_hdr.dtype != .f32) return null;
+    if (mat_hdr.rank != 2 or vec_hdr.rank != 1) return null;
+    const md: *const DenseHeader = @fieldParentPtr("header", mat_hdr);
+    const vd: *const DenseHeader = @fieldParentPtr("header", vec_hdr);
+    var m_buf: [1]usize = undefined;
+    const mdims = md.dimsSlice(&m_buf);
+    const rows = mdims[0];
+    const cols = mdims[1];
+    if (vd.len != rows or md.len == 0) return null;
+    const any_cached = mat_hdr.flags.gpu_cached or vec_hdr.flags.gpu_cached;
+    const eager_ok = if (comptime gpu_mod.is_metal)
+        (vm.gpu_mode == .metal and md.len >= 65_536)
+    else
+        ((vm.gpu_mode == .metal and md.len >= 65_536) or md.len >= gpu_mod.default_unary_min_len);
+    if (!any_cached and !eager_ok) return null;
+
+    const g = vm.ensureGpu() orelse return null;
+    const out_dims = [_]usize{ rows, cols };
+    const out: *DenseHeader = if (reuse) |r| blk: {
+        if (r.header.dtype == .f32 and r.header.rank == 2 and r.len == md.len) {
+            vm.heap.retainHeader(&r.header);
+            break :blk r;
+        }
+        break :blk try vm.heap.allocDense(.f32, md.len, &out_dims);
+    } else try vm.heap.allocDense(.f32, md.len, &out_dims);
+    errdefer vm.heap.releaseHeader(&out.header);
+
+    if (g.broadcast2DF32Resident(@intFromEnum(op), md, vd, out, rows, cols, false, swap)) {
         return Value.obj(&out.header);
     }
     vm.heap.releaseHeader(&out.header);
@@ -2065,6 +2103,23 @@ fn dyadArithmetic(vm: *Vm, comptime op: kernels.BinaryOp, lhs: Value, rhs: Value
             }
         }
         if (lh.dtype.isNumeric() and rh.dtype.isNumeric()) {
+            // Leading-axis (column) broadcast matching K list-of-rows conformability:
+            // `(M, N) op (M,)` (e.g. `z - |/ 'z`, `e % +/ 'e`) and `(M,) op (M, N)`.
+            if (lh.rank == 2 and rh.rank == 1) {
+                var l_buf: [1]usize = undefined;
+                if (array_mod.arrayDims(lh, &l_buf)[0] == array_mod.arrayLen(rh)) {
+                    const reuse = pickReusableDense(lhs, reuse_lhs);
+                    if (try tryGpuBroadcast2DCol(vm, op, lh, rh, false, reuse)) |gpu_val| return gpu_val;
+                    return kernels.broadcast2DReuse(heap, vm.pool, op, lh, rh, false, false, reuse);
+                }
+            } else if (lh.rank == 1 and rh.rank == 2) {
+                var r_buf: [1]usize = undefined;
+                if (array_mod.arrayDims(rh, &r_buf)[0] == array_mod.arrayLen(lh)) {
+                    const reuse = pickReusableDense(rhs, reuse_rhs);
+                    if (try tryGpuBroadcast2DCol(vm, op, rh, lh, true, reuse)) |gpu_val| return gpu_val;
+                    return kernels.broadcast2DReuse(heap, vm.pool, op, rh, lh, false, true, reuse);
+                }
+            }
             const reuse = pickReusableDense(lhs, reuse_lhs) orelse pickReusableDense(rhs, reuse_rhs);
             if (try tryCudaBinaryArrays(vm, op, lh, rh, reuse)) |gpu_val| return gpu_val;
             return kernels.binaryArraysReuse(heap, vm.pool, op, lh, rh, reuse);
@@ -2308,7 +2363,7 @@ fn dtypeFamily(dt: DType) u8 {
         .bit => 0,
         .u8 => 1,
         .i8, .i16, .i32, .i64 => 2,
-        .f32, .f64 => 3,
+        .f16, .bf16, .f32, .f64 => 3,
         .sym => 4,
         .val => 5,
     };
@@ -2572,6 +2627,18 @@ fn prependTypedFast(heap: *Heap, scalar: Value, rh: *const ObjHeader, rlen: usiz
             const sv = scalar.asInt();
             @memcpy(raw[0..8], std.mem.asBytes(&sv));
             elem_size = 8;
+        },
+        .f16 => {
+            if (!scalar.isFloat() and !scalar.isInt()) return null;
+            const sv: f16 = @floatCast(try scalarToF64(scalar));
+            @memcpy(raw[0..2], std.mem.asBytes(&sv));
+            elem_size = 2;
+        },
+        .bf16 => {
+            if (!scalar.isFloat() and !scalar.isInt()) return null;
+            const sv: u16 = heap_mod.f32ToBf16(@floatCast(try scalarToF64(scalar)));
+            @memcpy(raw[0..2], std.mem.asBytes(&sv));
+            elem_size = 2;
         },
         .f32 => {
             if (!scalar.isFloat() and !scalar.isInt()) return null;
@@ -3148,6 +3215,14 @@ fn dyadCast(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
                     for (src, dst) |v, *d| d.* = if (v == value_mod.int_null) value_mod.floatNull() else @floatFromInt(v);
                     return out;
                 },
+                .f16 => if (array_mod.contiguousSlice(.f16, rh)) |src| {
+                    for (src, dst) |v, *d| d.* = @floatCast(v);
+                    return out;
+                },
+                .bf16 => if (array_mod.contiguousSlice(.bf16, rh)) |src| {
+                    for (src, dst) |v, *d| d.* = @floatCast(heap_mod.bf16ToF32(v));
+                    return out;
+                },
                 .f32 => if (array_mod.contiguousSlice(.f32, rh)) |src| {
                     for (src, dst) |v, *d| d.* = @floatCast(v);
                     return out;
@@ -3167,6 +3242,50 @@ fn dyadCast(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
                     try scalarToF64(e);
             }
             return out;
+        }
+    }
+    if (std.mem.eql(u8, target, "f16") or std.mem.eql(u8, target, "bf16") or std.mem.eql(u8, target, "f32") or std.mem.eql(u8, target, "e")) {
+        if (isNumericScalar(rhs)) {
+            const v: f32 = @floatCast(try scalarToF64(rhs));
+            if (std.mem.eql(u8, target, "f16")) return Value.float32(@as(f32, @floatCast(@as(f16, @floatCast(v)))));
+            if (std.mem.eql(u8, target, "bf16")) return Value.float32(heap_mod.bf16ToF32(heap_mod.f32ToBf16(v)));
+            return Value.float32(v);
+        }
+        if (isArray(rhs)) {
+            const rh = rhs.asObj();
+            if (rh.dtype == .val) return mapCastList(vm, lhs, rh);
+            if (!rh.dtype.isNumeric()) return error.Type;
+            const len = array_mod.arrayLen(rh);
+            var d_buf: [1]usize = undefined;
+            const dims = array_mod.arrayDims(rh, &d_buf);
+            const out_dims: ?[]const usize = if (dims.len >= 2) dims else null;
+            const out_dt: DType = if (std.mem.eql(u8, target, "f16"))
+                .f16
+            else if (std.mem.eql(u8, target, "bf16"))
+                .bf16
+            else
+                .f32;
+            const out = try heap.allocDense(out_dt, len, out_dims);
+            errdefer heap.releaseHeader(&out.header);
+            var chunk: [256]f32 = undefined;
+            var i: usize = 0;
+            while (i < len) : (i += 256) {
+                const cnt = @min(@as(usize, 256), len - i);
+                kernels.loadChunk(f32, rh, i, chunk[0..cnt]);
+                switch (out_dt) {
+                    .f32 => @memcpy(out.payloadMut(.f32)[i .. i + cnt], chunk[0..cnt]),
+                    .f16 => {
+                        const dst = out.payloadMut(.f16)[i .. i + cnt];
+                        for (chunk[0..cnt], dst) |v, *d| d.* = @floatCast(v);
+                    },
+                    .bf16 => {
+                        const dst = out.payloadMut(.bf16)[i .. i + cnt];
+                        for (chunk[0..cnt], dst) |v, *d| d.* = heap_mod.f32ToBf16(v);
+                    },
+                    else => unreachable,
+                }
+            }
+            return Value.obj(&out.header);
         }
     }
     if (std.mem.eql(u8, target, "c")) {
@@ -3468,13 +3587,13 @@ fn evalIndexOpts(vm: *Vm, target: Value, args: []const Value, wrap_neg: bool) KE
         if (args[0].isNil() or isArray(args[0])) {
             if (!isArray(first)) return evalIndexOpts(vm, first, args[1..], wrap_neg);
             const fh = first.asObj();
-            const len = array_mod.arrayLen(fh);
+            const len = array_mod.axis0Len(fh);
             const out = try array_mod.initDense(heap, .val, len);
             errdefer heap.release(out);
             const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
             @memset(slots, Value.nil());
             for (0..len) |i| {
-                const row = try array_mod.getElement(heap, fh, i);
+                const row = try array_mod.getAxis0Item(heap, fh, i);
                 defer heap.release(row);
                 slots[i] = try evalIndexOpts(vm, row, args[1..], wrap_neg);
             }
@@ -3496,10 +3615,10 @@ fn evalIndexOpts(vm: *Vm, target: Value, args: []const Value, wrap_neg: bool) KE
     const hdr = target.asObj();
     if (idx.isInt()) {
         var i = idx.asInt();
-        const len = array_mod.arrayLen(hdr);
+        const len = array_mod.axis0Len(hdr);
         if (wrap_neg and i < 0 and i != value_mod.int_null) i += @intCast(len);
         if (i < 0 or @as(usize, @intCast(i)) >= len) return table_mod.nullForDType(heap, hdr.dtype);
-        return array_mod.getElement(heap, hdr, @intCast(i));
+        return array_mod.getAxis0Item(heap, hdr, @intCast(i));
     }
     if (idx.isBool()) {
         return evalIndexOpts(vm, target, &.{Value.inlineInt(@intFromBool(idx.asBool()))}, wrap_neg);
@@ -3522,13 +3641,20 @@ pub fn indexArrayByArray(heap: *Heap, src: *const ObjHeader, idx: *const ObjHead
 }
 
 fn indexArrayByArrayOpts(heap: *Heap, src: *const ObjHeader, idx: *const ObjHeader, wrap_neg: bool) KError!Value {
-    const slen = array_mod.arrayLen(src);
+    const slen = array_mod.axis0Len(src);
     const ilen = array_mod.arrayLen(idx);
 
     // Fast zero-boxing typed gather for contiguous flat `src` + contiguous signed-int `idx`
     if (src.rank == 1 and idx.rank == 1 and idx.dtype.isSignedInt() and src.dtype != .val and src.dtype != .bit) {
         if (try typedGatherFast(heap, src, idx, slen, ilen, wrap_neg)) |fast_out| {
             return fast_out;
+        }
+    }
+
+    // Fast contiguous 2D row gather: `mat[idx_vec]` -> rank-2 `(ilen, cols)` dense matrix
+    if (src.rank == 2 and idx.rank == 1 and idx.dtype.isSignedInt() and src.kind == .dense_array and src.dtype != .val and src.dtype != .bit) {
+        if (try gatherRows2DFast(heap, @fieldParentPtr("header", src), idx, ilen, wrap_neg)) |mat_out| {
+            return mat_out;
         }
     }
 
@@ -3547,11 +3673,54 @@ fn indexArrayByArrayOpts(heap: *Heap, src: *const ObjHeader, idx: *const ObjHead
             if (ii < 0 or @as(usize, @intCast(ii)) >= slen) {
                 slots[k] = try table_mod.nullForDType(heap, src.dtype);
             } else {
-                slots[k] = try array_mod.getElement(heap, src, @intCast(ii));
+                slots[k] = try array_mod.getAxis0Item(heap, src, @intCast(ii));
             }
         }
     }
     return table_mod.tightenList(heap, out);
+}
+
+fn gatherRows2DFast(
+    heap: *Heap,
+    src_dense: *const DenseHeader,
+    idx: *const ObjHeader,
+    ilen: usize,
+    wrap_neg: bool,
+) KError!?Value {
+    var s_buf: [1]usize = undefined;
+    const dims = src_dense.dimsSlice(&s_buf);
+    const rows = dims[0];
+    const cols = dims[1];
+    if (rows == 0 or cols == 0) return null;
+    const total = std.math.mul(usize, ilen, cols) catch return error.OutOfMemory;
+    const out_dims = [_]usize{ ilen, cols };
+    const out = try heap.allocDense(src_dense.header.dtype, total, &out_dims);
+    errdefer heap.releaseHeader(&out.header);
+
+    // Ensure host-coherent if `src_dense` is GPU-dirty before raw row byte copies
+    if (comptime heap_mod.is_gpu_host) {
+        if (src_dense.header.flags.gpu_dirty) {
+            if (heap_mod.gpu_sync_fn) |f| f(src_dense);
+        }
+    }
+    const row_bytes = cols * src_dense.header.dtype.elemBytes();
+    const src_bytes = src_dense.rawBytesConst() + heap_mod.dense_payload_offset;
+    const dst_bytes = out.rawBytes() + heap_mod.dense_payload_offset;
+    const rows_i64: i64 = @intCast(rows);
+
+    for (0..ilen) |k| {
+        const iv = try array_mod.getElement(heap, idx, k);
+        defer heap.release(iv);
+        var ii = try scalarToI64(iv);
+        if (wrap_neg and ii < 0 and ii != value_mod.int_null) ii += rows_i64;
+        if (ii < 0 or @as(usize, @intCast(ii)) >= rows) {
+            heap.releaseHeader(&out.header);
+            return null;
+        }
+        const r: usize = @intCast(ii);
+        @memcpy(dst_bytes[k * row_bytes .. (k + 1) * row_bytes], src_bytes[r * row_bytes .. (r + 1) * row_bytes]);
+    }
+    return Value.obj(&out.header);
 }
 
 /// Bitwise-width gather loop (4 byte-width instantiations instead of 32 dtype pairs -> ~40 KB smaller Wasm).
@@ -3615,7 +3784,11 @@ fn typedGatherFast(
             };
             break :blk switch (src.dtype) {
                 .u8, .i8 => gatherByWidth(u8, idt.ElemType(), src_bytes[0..slen], i_slice, dst_bytes[0..ilen], wrap_neg, if (src.dtype == .u8) @as(?u8, ' ') else null),
-                .i16 => gatherByWidth(u16, idt.ElemType(), @as([*]const u16, @ptrCast(@alignCast(src_bytes)))[0..slen], i_slice, @as([*]u16, @ptrCast(@alignCast(dst_bytes)))[0..ilen], wrap_neg, null),
+                .i16, .f16, .bf16 => gatherByWidth(u16, idt.ElemType(), @as([*]const u16, @ptrCast(@alignCast(src_bytes)))[0..slen], i_slice, @as([*]u16, @ptrCast(@alignCast(dst_bytes)))[0..ilen], wrap_neg, switch (src.dtype) {
+                    .f16 => @as(?u16, @bitCast(std.math.nan(f16))),
+                    .bf16 => @as(?u16, 0x7fc0),
+                    else => null,
+                }),
                 .i32, .f32, .sym => gatherByWidth(u32, idt.ElemType(), @as([*]const u32, @ptrCast(@alignCast(src_bytes)))[0..slen], i_slice, @as([*]u32, @ptrCast(@alignCast(dst_bytes)))[0..ilen], wrap_neg, switch (src.dtype) {
                     .f32 => @as(?u32, @bitCast(std.math.nan(f32))),
                     .sym => @as(?u32, 0),
@@ -4290,6 +4463,8 @@ fn writeElem(heap: *Heap, dense: *DenseHeader, idx: usize, elem: Value) KError!v
         .i16 => dense.payloadMut(.i16)[idx] = @intCast(elem.asInt()),
         .i32 => dense.payloadMut(.i32)[idx] = @intCast(elem.asInt()),
         .i64 => dense.payloadMut(.i64)[idx] = elem.asInt(),
+        .f16 => dense.payloadMut(.f16)[idx] = @floatCast(elem.asFloat()),
+        .bf16 => dense.payloadMut(.bf16)[idx] = heap_mod.f32ToBf16(@floatCast(elem.asFloat())),
         .f32 => dense.payloadMut(.f32)[idx] = @floatCast(elem.asFloat()),
         .f64 => dense.payloadMut(.f64)[idx] = elem.asFloat(),
         .sym => dense.payloadMut(.sym)[idx] = elem.asSym(),

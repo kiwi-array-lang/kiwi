@@ -112,6 +112,14 @@ pub const Session = struct {
         try self.registerNative("cos", nativeCos, null, 1);
         try self.registerNative("tanh", nativeTanh, null, 1);
         try self.registerNative("sqrt", nativeSqrt, null, 1);
+        self.vm.default_math_fns = .{
+            @ptrCast(&nativeExp),
+            @ptrCast(&nativeLog),
+            @ptrCast(&nativeSin),
+            @ptrCast(&nativeCos),
+            @ptrCast(&nativeTanh),
+            @ptrCast(&nativeSqrt),
+        };
         try self.registerNative("matmul", nativeMatmul, null, 2);
         try self.registerNative("date", nativeCivilDate, null, 3);
         try self.registerNative("fromcsv", nativeFromCsv, null, 1);
@@ -194,9 +202,9 @@ fn unaryFloatNative(comptime f: fn (f64) f64, comptime gpu_op: gpu_mod.UnaryOp, 
         } else try vm.heap.allocDense(.f32, len, out_dims);
         errdefer vm.heap.releaseHeader(&out.header);
 
-        // CUDA VRAM-resident fast path: dispatch BEFORE calling `payloadConst`/`payloadMut`
-        // so chained GPU ops (`tanh exp x`) never trigger a host readback!
-        if (comptime gpu_mod.is_cuda) {
+        // Resident async fast path (CUDA/TPU/Metal): dispatch BEFORE calling `payloadConst`/`payloadMut`
+        // so chained GPU ops (`tanh exp x`) stay in one stream / command buffer without host sync!
+        if (comptime gpu_mod.is_gpu_host) {
             if (hdr.kind == .dense_array and (hdr.flags.gpu_cached or (len >= 65_536 and (vm.gpu_mode == .metal or len >= gpu_mod.default_unary_min_len)))) {
                 if (vm.ensureGpu()) |g| {
                     if (hdr.flags.gpu_cached or len >= g.unary_min_len) {
@@ -540,6 +548,185 @@ test "SIMD floor and integer mod/divFloor match exact K semantics across edge ca
             defer acct.allocator().free(got);
             try std.testing.expectEqualStrings(c.expected, got);
         }
+    }
+    try acct.expectZeroLeaks();
+}
+
+test "rank-2 dense matrices support idiomatic K row indexing, reductions, argmax, and row/col broadcast" {
+    const AccountingAllocator = @import("accounting_allocator.zig").AccountingAllocator;
+    var acct = AccountingAllocator.init(std.testing.allocator);
+    {
+        const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0, .gpu_mode = .off });
+        defer s.destroy();
+
+        // Inject a 2x3 f32 dense matrix: [[1, 5, 2], [4, 4, 3]]
+        const dims = [_]usize{ 2, 3 };
+        const m_dense = try s.heap.allocDense(.f32, 6, &dims);
+        @memcpy(m_dense.payloadMut(.f32), &[_]f32{ 1.0, 5.0, 2.0, 4.0, 4.0, 3.0 });
+        try s.vm.setGlobal(try s.symbols.intern("M"), Value.obj(&m_dense.header));
+        s.heap.releaseHeader(&m_dense.header);
+
+        const b_dense = try s.heap.allocDense(.f32, 3, null);
+        @memcpy(b_dense.payloadMut(.f32), &[_]f32{ 10.0, 20.0, 30.0 });
+        try s.vm.setGlobal(try s.symbols.intern("B"), Value.obj(&b_dense.header));
+        s.heap.releaseHeader(&b_dense.header);
+
+        const r_dense = try s.heap.allocDense(.f32, 2, null);
+        @memcpy(r_dense.payloadMut(.f32), &[_]f32{ 100.0, 200.0 });
+        try s.vm.setGlobal(try s.symbols.intern("R"), Value.obj(&r_dense.header));
+        s.heap.releaseHeader(&r_dense.header);
+
+        const cases = [_]struct { expr: []const u8, expected: []const u8 }{
+            .{ .expr = "#M", .expected = "2" },
+            .{ .expr = "M[0]", .expected = "1.0 5.0 2.0" },
+            .{ .expr = "M[1]", .expected = "4.0 4.0 3.0" },
+            .{ .expr = "M[-1]", .expected = "4.0 4.0 3.0" },
+            .{ .expr = "M[1;2]", .expected = "3.0" },
+            .{ .expr = "*M", .expected = "1.0 5.0 2.0" },
+            .{ .expr = "+/ 'M", .expected = "8.0 11.0" },
+            .{ .expr = "|/ 'M", .expected = "5.0 4.0" },
+            .{ .expr = "&/ 'M", .expected = "1.0 3.0" },
+            .{ .expr = "+/ '+M", .expected = "5.0 9.0 5.0" },
+            .{ .expr = "(*>)'M", .expected = "1 0" }, // row 1 tie (4,4) picks first index 0
+            .{ .expr = "{*>x}'M", .expected = "1 0" },
+            .{ .expr = "(*<)'M", .expected = "0 2" },
+            .{ .expr = "{*<x}'M", .expected = "0 2" },
+            .{ .expr = "(M +\\: B)[0]", .expected = "11.0 25.0 32.0" },
+            .{ .expr = "(M +\\: B)[1]", .expected = "14.0 24.0 33.0" },
+            .{ .expr = "(B -/: M)[0]", .expected = "9.0 15.0 28.0" },
+            .{ .expr = "(M + R)[0]", .expected = "101.0 105.0 102.0" },
+            .{ .expr = "(M + R)[1]", .expected = "204.0 204.0 203.0" },
+            .{ .expr = "(M - |/ 'M)[0]", .expected = "-4.0 0.0 -3.0" },
+            .{ .expr = "M[1 0][0]", .expected = "4.0 4.0 3.0" },
+            // Softmax row sums must equal 1.0
+            .{ .expr = "e:exp M - |/ 'M; p:e % +/ 'e; +/ 'p", .expected = "1.0 1.0" },
+        };
+
+        for (cases) |c| {
+            const got = try s.evalRender(acct.allocator(), c.expr);
+            defer acct.allocator().free(got);
+            try std.testing.expectEqualStrings(c.expected, got);
+        }
+    }
+    try acct.expectZeroLeaks();
+}
+
+test "f16 and bf16 storage dtypes, casts, arithmetic promotion, and 2D matmul leak zero bytes" {
+    const AccountingAllocator = @import("accounting_allocator.zig").AccountingAllocator;
+    var acct = AccountingAllocator.init(std.testing.allocator);
+    {
+        const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0, .gpu_mode = .off });
+        defer s.destroy();
+
+        const dims = [_]usize{ 2, 3 };
+        const a = try s.heap.allocDense(.f32, 6, &dims);
+        @memcpy(a.payloadMut(.f32), &[_]f32{ 1.0, 2.0, 3.0, 4.0, 5.0, 6.0 });
+        try s.vm.setGlobal(try s.symbols.intern("A"), Value.obj(&a.header));
+        s.heap.releaseHeader(&a.header);
+
+        const b_dims = [_]usize{ 3, 2 };
+        const b = try s.heap.allocDense(.f32, 6, &b_dims);
+        @memcpy(b.payloadMut(.f32), &[_]f32{ 1.0, 0.5, 2.0, 1.0, 3.0, 1.5 });
+        try s.vm.setGlobal(try s.symbols.intern("B"), Value.obj(&b.header));
+        s.heap.releaseHeader(&b.header);
+
+        const cases = [_]struct { expr: []const u8, expected: []const u8 }{
+            .{ .expr = "af:`f16$A; bf:`f16$B; +/af", .expected = "21.0" },
+            .{ .expr = "cf:matmul[af;bf]; cf[0]", .expected = "14.0 7.0" },
+            .{ .expr = "cf[1]", .expected = "32.0 16.0" },
+            .{ .expr = "+/ 'cf", .expected = "21.0 48.0" },
+            .{ .expr = "(*>)'cf", .expected = "0 0" },
+            .{ .expr = "ab:`bf16$A; bb:`bf16$B; cb:matmul[ab;bb]; cb[0]", .expected = "14.0 7.0" },
+            .{ .expr = "cb[1]", .expected = "32.0 16.0" },
+            .{ .expr = "(ab+1.0)[0]", .expected = "2.0 3.0 4.0" },
+            .{ .expr = "(`f32$af)[1]", .expected = "4.0 5.0 6.0" },
+        };
+        for (cases) |c| {
+            const got = try s.evalRender(acct.allocator(), c.expr);
+            defer acct.allocator().free(got);
+            try std.testing.expectEqualStrings(c.expected, got);
+        }
+        // Verify scalar float ops on f16/bf16 stay in f32 (not f64)
+        const v_half_sc = try s.eval("0.5 * af");
+        defer s.heap.release(v_half_sc);
+        try std.testing.expectEqual(heap_mod.DType.f32, v_half_sc.asObj().dtype);
+        const v_bf_sc = try s.eval("0.5 * ab");
+        defer s.heap.release(v_bf_sc);
+        try std.testing.expectEqual(heap_mod.DType.f32, v_bf_sc.asObj().dtype);
+    }
+    try acct.expectZeroLeaks();
+}
+
+test "bounded 1-level AST fusion preserves exact K semantics, shadowing guards, dtypes, and zero leaks" {
+    const AccountingAllocator = @import("accounting_allocator.zig").AccountingAllocator;
+    var acct = AccountingAllocator.init(std.testing.allocator);
+    {
+        const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0, .gpu_mode = .off });
+        defer s.destroy();
+
+        // 1. Verify compiler emits `.fast_fused` for multi-op chains and keeps bare `+/x*y` on `.fast_dot`.
+        const c_fused = try compile_mod.compileSource(acct.allocator(), &s.heap, &s.symbols, "+/tanh exp (0.5*x)+y");
+        defer {
+            c_fused.deinit(acct.allocator(), &s.heap);
+            acct.allocator().destroy(c_fused);
+        }
+        try std.testing.expectEqual(@as(usize, 1), c_fused.fused_plans.len);
+        try std.testing.expectEqual(@as(u8, 2), c_fused.fused_plans[0].num_inputs);
+        try std.testing.expectEqual(@as(u8, 7), c_fused.fused_plans[0].node_count);
+
+        const c_dot = try compile_mod.compileSource(acct.allocator(), &s.heap, &s.symbols, "+/x*y");
+        defer {
+            c_dot.deinit(acct.allocator(), &s.heap);
+            acct.allocator().destroy(c_dot);
+        }
+        try std.testing.expectEqual(@as(usize, 0), c_dot.fused_plans.len);
+
+        // 2. Inject f32, f64, f16, bf16, and 2D arrays and test fused execution + exact fallback.
+        const x_f32 = try s.heap.allocDense(.f32, 4, null);
+        @memcpy(x_f32.payloadMut(.f32), &[_]f32{ 0.5, 1.0, -0.5, 2.0 });
+        try s.vm.setGlobal(try s.symbols.intern("xf"), Value.obj(&x_f32.header));
+        s.heap.releaseHeader(&x_f32.header);
+
+        const y_f32 = try s.heap.allocDense(.f32, 4, null);
+        @memcpy(y_f32.payloadMut(.f32), &[_]f32{ 1.0, -0.5, 0.25, 0.5 });
+        try s.vm.setGlobal(try s.symbols.intern("yf"), Value.obj(&y_f32.header));
+        s.heap.releaseHeader(&y_f32.header);
+
+        // Check fused `f32` stays `.f32` on array output
+        const v_arr = try s.eval("(0.5*xf)+yf");
+        defer s.heap.release(v_arr);
+        try std.testing.expectEqual(heap_mod.DType.f32, v_arr.asObj().dtype);
+
+        // Check fused scalar variable + deduplicated inputs
+        const v_bin = try s.eval("+/((0.5*xf)+yf)*(xf-yf)");
+        defer s.heap.release(v_bin);
+        // Manual oracle:
+        // i=0: (0.25+1.0)*(0.5-1.0) = 1.25*(-0.5) = -0.625
+        // i=1: (0.5-0.5)*(1.0+0.5) = 0.0
+        // i=2: (-0.25+0.25)*(-0.5-0.25) = 0.0
+        // i=3: (1.0+0.5)*(2.0-0.5) = 1.5*1.5 = 2.25 => sum = 1.625
+        try std.testing.expectApproxEqAbs(@as(f64, 1.625), v_bin.asFloat(), 1e-5);
+
+        // Check integer fallback preserves exact integer arithmetic (NOT converted to float!)
+        const got_int = try s.evalRender(acct.allocator(), "+/(2*1 2 3)+4 5 6");
+        defer acct.allocator().free(got_int);
+        try std.testing.expectEqualStrings("27", got_int);
+
+        // Check 2D column-broadcast fusion `exp M - |/ 'M`
+        const dims = [_]usize{ 2, 3 };
+        const m_dense = try s.heap.allocDense(.f32, 6, &dims);
+        @memcpy(m_dense.payloadMut(.f32), &[_]f32{ 1.0, 2.0, 3.0, 4.0, 4.0, 2.0 });
+        try s.vm.setGlobal(try s.symbols.intern("FM"), Value.obj(&m_dense.header));
+        s.heap.releaseHeader(&m_dense.header);
+        const got_sm = try s.evalRender(acct.allocator(), "e:exp FM - |/ 'FM; p:e % +/ 'e; +/ 'p");
+        defer acct.allocator().free(got_sm);
+        try std.testing.expectEqualStrings("1.0 1.0", got_sm);
+
+        // Check global math shadowing guard: redefining `exp` MUST bypass built-in fused exp!
+        const got_shadow = try s.evalRender(acct.allocator(), "exp:{x+10.0}; +/exp xf");
+        defer acct.allocator().free(got_shadow);
+        // sum(xf) = 3.0, + 4*10.0 = 43.0
+        try std.testing.expectEqualStrings("43.0", got_shadow);
     }
     try acct.expectZeroLeaks();
 }

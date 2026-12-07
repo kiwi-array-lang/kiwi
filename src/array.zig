@@ -67,6 +67,26 @@ pub inline fn arrayDims(hdr: *const ObjHeader, scratch: *[1]usize) []const usize
     };
 }
 
+/// Length along axis 0 (element count for 1D arrays, row count `dims[0]` for rank >= 2 arrays).
+pub inline fn axis0Len(hdr: *const ObjHeader) usize {
+    if (hdr.rank == 1) return arrayLen(hdr);
+    var scratch: [1]usize = undefined;
+    return arrayDims(hdr, &scratch)[0];
+}
+
+/// O(1) axis-0 item access: returns scalar element for rank-1 arrays, or a zero-copy
+/// flat `StridedView` of row/slice `idx` (rank - 1) for rank >= 2 arrays.
+pub fn getAxis0Item(heap: *Heap, hdr: *const ObjHeader, idx: usize) KError!Value {
+    if (hdr.rank == 1) return getElement(heap, hdr, idx);
+    const p = extractStridedParams(@constCast(hdr));
+    if (idx >= p.shape[0]) return error.Index;
+    const new_off_i128 = @as(i128, @intCast(p.elem_offset)) + @as(i128, @intCast(idx)) * @as(i128, p.strides[0]);
+    const new_off = std.math.cast(usize, new_off_i128) orelse return error.Domain;
+    const sub_len = if (p.shape[0] == 0) 0 else p.len / p.shape[0];
+    const view = try heap.allocStrided(p.base, new_off, sub_len, p.shape[1..p.rank], p.strides[1..p.rank]);
+    return Value.obj(&view.header);
+}
+
 pub fn rowMajorStrides(dims: []const usize, out: *[max_rank]isize) void {
     out.* = @splat(0);
     if (dims.len == 0) return;
@@ -178,6 +198,8 @@ pub fn getDenseElement(heap: *Heap, dense: *const DenseHeader, idx: usize) KErro
         .i16 => Value.inlineInt(@as(i64, dense.payloadConst(.i16)[idx])),
         .i32 => Value.inlineInt(@as(i64, dense.payloadConst(.i32)[idx])),
         .i64 => heap.intValue(dense.payloadConst(.i64)[idx]),
+        .f16 => Value.float32(@floatCast(dense.payloadConst(.f16)[idx])),
+        .bf16 => Value.float32(heap_mod.bf16ToF32(dense.payloadConst(.bf16)[idx])),
         .f32 => Value.float32(dense.payloadConst(.f32)[idx]),
         .f64 => Value.float(dense.payloadConst(.f64)[idx]),
         .sym => Value.sym(dense.payloadConst(.sym)[idx]),
@@ -244,6 +266,24 @@ fn writeDenseElement(heap: *Heap, dense: *DenseHeader, idx: usize, elem: Value, 
         .i64 => {
             if (elem.tag() != .int) return error.Type;
             dense.payloadCapacityMut(.i64)[idx] = elem.asInt();
+        },
+        .f16 => {
+            const v: f32 = switch (elem.tag()) {
+                .float32 => elem.asFloat32(),
+                .float => @floatCast(elem.asFloat()),
+                .int => @floatFromInt(elem.asInt()),
+                else => return error.Type,
+            };
+            dense.payloadCapacityMut(.f16)[idx] = @floatCast(v);
+        },
+        .bf16 => {
+            const v: f32 = switch (elem.tag()) {
+                .float32 => elem.asFloat32(),
+                .float => @floatCast(elem.asFloat()),
+                .int => @floatFromInt(elem.asInt()),
+                else => return error.Type,
+            };
+            dense.payloadCapacityMut(.bf16)[idx] = heap_mod.f32ToBf16(v);
         },
         .f32 => {
             const v: f32 = switch (elem.tag()) {

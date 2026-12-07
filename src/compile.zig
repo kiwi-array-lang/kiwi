@@ -4,6 +4,7 @@ const ast_mod = @import("ast.zig");
 const value_mod = @import("value.zig");
 const heap_mod = @import("heap.zig");
 const array_mod = @import("array.zig");
+const fusion_mod = @import("fusion.zig");
 
 const Value = value_mod.Value;
 const KError = value_mod.KError;
@@ -13,6 +14,9 @@ const Heap = heap_mod.Heap;
 const DType = heap_mod.DType;
 const Ast = ast_mod.Ast;
 const NodeIdx = ast_mod.NodeIdx;
+const FusedPlan = fusion_mod.FusedPlan;
+const FusedOp = fusion_mod.FusedOp;
+const FusedReduce = fusion_mod.FusedReduce;
 
 pub const SymbolTable = struct {
     allocator: std.mem.Allocator,
@@ -75,6 +79,7 @@ pub const Opcode = enum(u8) {
     fast_group_sum,
     fast_group_min,
     fast_group_max,
+    fast_fused,
     jmp,
     jmp_if_false,
     call,
@@ -161,6 +166,7 @@ pub const Code = struct {
     consts: []Value,
     upvalues: []UpvalueSpec,
     children: []*Code,
+    fused_plans: []FusedPlan = &.{},
     source: []u8 = &.{},
     arity: u8,
     num_regs: u8,
@@ -171,6 +177,7 @@ pub const Code = struct {
             allocator.destroy(child);
         }
         allocator.free(self.children);
+        allocator.free(self.fused_plans);
         for (self.consts) |v| {
             heap.release(v);
         }
@@ -223,6 +230,7 @@ const Compiler = struct {
     consts: std.ArrayListUnmanaged(Value) = .empty,
     upvalues: std.ArrayListUnmanaged(UpvalueSpec) = .empty,
     children: std.ArrayListUnmanaged(*Code) = .empty,
+    fused_plans: std.ArrayListUnmanaged(FusedPlan) = .empty,
     locals: std.ArrayListUnmanaged(LocalSlot) = .empty,
 
     next_reg: u8 = 0,
@@ -256,6 +264,7 @@ const Compiler = struct {
             self.allocator.destroy(child);
         }
         self.children.deinit(self.allocator);
+        self.fused_plans.deinit(self.allocator);
         for (self.consts.items) |v| {
             self.heap.release(v);
         }
@@ -299,12 +308,14 @@ const Compiler = struct {
         return null;
     }
 
+
     fn findLocalSlotMut(self: *Compiler, name: []const u8) ?*LocalSlot {
         for (self.locals.items) |*slot| {
             if (std.mem.eql(u8, slot.name, name)) return slot;
         }
         return null;
     }
+
 
     fn resolveUpvalue(self: *Compiler, name: []const u8) KError!?u8 {
         const par = self.parent orelse return null;
@@ -317,6 +328,7 @@ const Compiler = struct {
         }
         return null;
     }
+
 
     fn addUpvalue(self: *Compiler, spec: UpvalueSpec) KError!u8 {
         for (self.upvalues.items, 0..) |existing, i| {
@@ -414,7 +426,7 @@ const Compiler = struct {
         try self.compileExpr(root, dst);
         _ = try self.emit(.{ .op = .ret, .dst = dst, .a = 0, .b = 0 });
 
-        const move_flags = try computeMoveFlags(self.allocator, self.insts.items, @intCast(self.locals.items.len));
+        const move_flags = try computeMoveFlags(self.allocator, self.insts.items, self.fused_plans.items, @intCast(self.locals.items.len));
 
         const out = self.allocator.create(Code) catch |err| {
             self.allocator.free(move_flags);
@@ -426,6 +438,7 @@ const Compiler = struct {
             .consts = &.{},
             .upvalues = &.{},
             .children = &.{},
+            .fused_plans = &.{},
             .arity = self.arity,
             .num_regs = self.max_reg,
         };
@@ -438,6 +451,7 @@ const Compiler = struct {
         out.consts = try self.consts.toOwnedSlice(self.allocator);
         out.upvalues = try self.upvalues.toOwnedSlice(self.allocator);
         out.children = try self.children.toOwnedSlice(self.allocator);
+        out.fused_plans = try self.fused_plans.toOwnedSlice(self.allocator);
         return out;
     }
 
@@ -598,6 +612,9 @@ const Compiler = struct {
                 _ = try self.emit(.{ .op = .make_adverb, .dst = dst, .a = base_reg, .b = @backingInt(m.adverb) });
             },
             .monad => |m| {
+                if (m.verb == .minus or m.verb == .percent) {
+                    if (try self.tryCompileFused(idx, dst)) return;
+                }
                 const mark = self.next_reg;
                 defer self.freeRegTo(mark);
                 const rhs_reg = try self.allocReg();
@@ -605,6 +622,9 @@ const Compiler = struct {
                 _ = try self.emit(.{ .op = .monad_verb, .dst = dst, .a = rhs_reg, .b = @backingInt(m.verb) });
             },
             .dyad => |d| {
+                if (verbToFusedOp(d.verb) != null) {
+                    if (try self.tryCompileFused(idx, dst)) return;
+                }
                 const mark = self.next_reg;
                 defer self.freeRegTo(mark);
                 // K evaluates RHS before LHS!
@@ -636,10 +656,12 @@ const Compiler = struct {
                 const args = self.ast.extraSlice(a.args_start, a.args_len);
 
                 // Compile-time fast paths:
+                // 0) Bounded 1-level AST fusion (`+/tanh exp (0.5*x)+y`, `exp z - |/ 'z`, etc.)
                 // 1) `+/ (lhs * rhs)` -> zero-intermediate `fast_dot` (BLAS / SIMD dot!)
                 // 2) `+/ x`, `+\ x`, `&/ x`, `&\ x`, `|/ x`, `|\ x` -> zero-alloc `fast_adverb_1`
                 // 3) `#' =k` and `(+/'|&/'||/') v@=k` -> single-pass O(G)-memory grouped aggregation!
                 if (args.len == 1) {
+                    if (try self.tryCompileFused(idx, dst)) return;
                     if (self.matchFastAdverb1(a.callee)) |fast_op| {
                         const mark = self.next_reg;
                         defer self.freeRegTo(mark);
@@ -988,6 +1010,259 @@ const Compiler = struct {
         return null;
     }
 
+    fn isLexicalVar(self: *const Compiler, name: []const u8) bool {
+        var cur: ?*const Compiler = self;
+        while (cur) |c| {
+            if (c.is_top_level) return false;
+            if (c.findLocal(name) != null) return true;
+            cur = c.parent;
+        }
+        return false;
+    }
+
+    fn tryCompileFused(self: *Compiler, root_idx: NodeIdx, dst: u8) KError!bool {
+        if (self.fused_plans.items.len >= 255) return false;
+
+        var reduce: FusedReduce = .none;
+        var expr_idx: NodeIdx = root_idx;
+        const root_node = self.ast.nodes.items[root_idx];
+
+        if (root_node == .apply) {
+            const args = self.ast.extraSlice(root_node.apply.args_start, root_node.apply.args_len);
+            if (args.len != 1) return false;
+            if (self.matchFastAdverb1(root_node.apply.callee)) |fop| {
+                reduce = switch (fop) {
+                    .sum_over => .sum,
+                    .min_over => .min,
+                    .max_over => .max,
+                    else => return false,
+                };
+                expr_idx = args[0];
+            } else {
+                // Only fuse `.apply` roots that are direct global math calls (`exp`, `tanh`, etc.)
+                const callee_node = self.ast.nodes.items[root_node.apply.callee];
+                if (callee_node != .ident) return false;
+                const cname = callee_node.ident.slice(self.ast.src);
+                if (matchMathBuiltinName(cname) == null or self.isLexicalVar(cname)) return false;
+            }
+        }
+
+        var builder = FusedBuilder{ .comp = self };
+        builder.plan.reduce = reduce;
+
+        const root_ni = builder.lowerNode(expr_idx) orelse return false;
+        _ = root_ni;
+
+        // Require at least 2 total ops (elementwise ops + optional reduction) and >= 1 runtime input.
+        const total_ops: u8 = builder.op_count + @as(u8, @intFromBool(reduce != .none));
+        if (total_ops < 2 or builder.op_count == 0 or builder.plan.num_inputs == 0) return false;
+
+        // Keep bare `+/ (leaf * leaf)` on `fast_dot` (Apple Accelerate BLAS sdot/ddot & exact SIMD i32 dot).
+        if (reduce == .sum and builder.op_count == 1 and builder.plan.nodes[builder.plan.node_count - 1].op == .mul) {
+            return false;
+        }
+
+        // Intern symbol IDs for any global math names referenced so VM can guard against shadowing in O(1).
+        const math_names = [_][]const u8{ "exp", "log", "sin", "cos", "tanh", "sqrt" };
+        for (math_names, 0..) |mname, mi| {
+            if ((builder.plan.math_mask & fusion_mod.mathBit(@intCast(mi))) != 0) {
+                builder.plan.math_syms[mi] = try self.symbols.intern(mname);
+            }
+        }
+        builder.plan.computeHash();
+
+        const plan_idx: u8 = @intCast(self.fused_plans.items.len);
+        try self.fused_plans.append(self.allocator, builder.plan);
+
+        const mark = self.next_reg;
+        defer self.freeRegTo(mark);
+
+        const num_in: usize = builder.plan.num_inputs;
+        const base = try self.allocReg();
+        for (1..num_in) |_| _ = try self.allocReg();
+
+        // Inputs were collected in exact K right-to-left evaluation order.
+        for (0..num_in) |ii| {
+            try self.compileExpr(builder.input_nodes[ii], @intCast(base + ii));
+        }
+        _ = try self.emit(.{ .op = .fast_fused, .dst = dst, .a = base, .b = plan_idx });
+        return true;
+    }
+
+    const FusedBuilder = struct {
+        comp: *const Compiler,
+        plan: FusedPlan = .{},
+        input_nodes: [fusion_mod.max_inputs]NodeIdx = undefined,
+        input_ident_names: [fusion_mod.max_inputs]?[]const u8 = @splat(null),
+        saw_non_ident_leaf: bool = false,
+        op_count: u8 = 0,
+
+        fn pushNode(self: *FusedBuilder, node: fusion_mod.FusedNode) ?u8 {
+            if (self.plan.node_count >= fusion_mod.max_nodes) return null;
+            const ni = self.plan.node_count;
+            self.plan.nodes[ni] = node;
+            self.plan.node_count += 1;
+            return ni;
+        }
+
+        fn pushConst(self: *FusedBuilder, v: f64, is_int: bool, is_f32: bool) ?u8 {
+            if (self.plan.num_consts >= fusion_mod.max_nodes) return null;
+            const ci = self.plan.num_consts;
+            self.plan.consts[ci] = v;
+            if (is_int) self.plan.const_is_int |= (@as(u16, 1) << @intCast(ci));
+            if (is_f32) self.plan.const_is_f32 |= (@as(u16, 1) << @intCast(ci));
+            self.plan.num_consts += 1;
+            return self.pushNode(.{ .op = .const_f64, .a = ci, .b = 0 });
+        }
+
+        fn addLeaf(self: *FusedBuilder, idx: NodeIdx) ?u8 {
+            if (nodeHasSideEffect(self.comp.ast, idx)) return null;
+            const node = self.comp.ast.nodes.items[idx];
+            if (node == .ident) {
+                const name = node.ident.slice(self.comp.ast.src);
+                const is_plain = std.mem.indexOfScalar(u8, name, '.') == null;
+                if (is_plain and !self.saw_non_ident_leaf) {
+                    for (0..self.plan.num_inputs) |ii| {
+                        if (self.input_ident_names[ii]) |existing| {
+                            if (std.mem.eql(u8, existing, name)) {
+                                return self.pushNode(.{ .op = .input, .a = @intCast(ii), .b = 0 });
+                            }
+                        }
+                    }
+                }
+                if (self.plan.num_inputs >= fusion_mod.max_inputs) return null;
+                const ii = self.plan.num_inputs;
+                self.input_nodes[ii] = idx;
+                self.input_ident_names[ii] = if (is_plain) name else null;
+                if (!is_plain) self.saw_non_ident_leaf = true;
+                self.plan.num_inputs += 1;
+                return self.pushNode(.{ .op = .input, .a = ii, .b = 0 });
+            }
+            self.saw_non_ident_leaf = true;
+            if (self.plan.num_inputs >= fusion_mod.max_inputs) return null;
+            const ii = self.plan.num_inputs;
+            self.input_nodes[ii] = idx;
+            self.input_ident_names[ii] = null;
+            self.plan.num_inputs += 1;
+            return self.pushNode(.{ .op = .input, .a = ii, .b = 0 });
+        }
+
+        fn lowerNode(self: *FusedBuilder, idx: NodeIdx) ?u8 {
+            const node = self.comp.ast.nodes.items[idx];
+            switch (node) {
+                .float_lit => |f| return self.pushConst(f, false, false),
+                .float32_lit => |f| return self.pushConst(@floatCast(f), false, true),
+                .int_lit => |v| {
+                    if (v != value_mod.int_null and v >= std.math.minInt(i32) and v <= std.math.maxInt(i32)) {
+                        return self.pushConst(@floatFromInt(v), true, false);
+                    }
+                    return self.addLeaf(idx);
+                },
+                .dyad => |d| {
+                    if (verbToFusedOp(d.verb)) |fop| {
+                        // K evaluates RHS before LHS!
+                        const r_ni = self.lowerNode(d.rhs) orelse return null;
+                        const l_ni = self.lowerNode(d.lhs) orelse return null;
+                        self.op_count += 1;
+                        return self.pushNode(.{ .op = fop, .a = l_ni, .b = r_ni });
+                    }
+                    return self.addLeaf(idx);
+                },
+                .monad => |m| {
+                    if (m.verb == .minus or m.verb == .percent) {
+                        const r_ni = self.lowerNode(m.rhs) orelse return null;
+                        self.op_count += 1;
+                        if (m.verb == .percent) self.plan.has_transcendental = true;
+                        return self.pushNode(.{
+                            .op = if (m.verb == .minus) .neg else .sqrt,
+                            .a = r_ni,
+                            .b = 0,
+                        });
+                    }
+                    return self.addLeaf(idx);
+                },
+                .apply => |a| {
+                    const args = self.comp.ast.extraSlice(a.args_start, a.args_len);
+                    if (args.len == 1) {
+                        const callee = self.comp.ast.nodes.items[a.callee];
+                        if (callee == .ident) {
+                            const cname = callee.ident.slice(self.comp.ast.src);
+                            if (matchMathBuiltinName(cname)) |mi| {
+                                if (!self.comp.isLexicalVar(cname)) {
+                                    const arg_ni = self.lowerNode(args[0]) orelse return null;
+                                    self.op_count += 1;
+                                    self.plan.math_mask |= fusion_mod.mathBit(mi);
+                                    self.plan.has_transcendental = true;
+                                    const fop: FusedOp = switch (mi) {
+                                        0 => .exp,
+                                        1 => .log,
+                                        2 => .sin,
+                                        3 => .cos,
+                                        4 => .tanh,
+                                        5 => .sqrt,
+                                        else => unreachable,
+                                    };
+                                    return self.pushNode(.{ .op = fop, .a = arg_ni, .b = if (mi == 5) 1 else 0 });
+                                }
+                            }
+                        }
+                    }
+                    return self.addLeaf(idx);
+                },
+                .assign, .index_assign, .cond, .seq, .lambda => return null,
+                else => return self.addLeaf(idx),
+            }
+        }
+    };
+
+    fn verbToFusedOp(verb: VerbKind) ?FusedOp {
+        return switch (verb) {
+            .plus => .add,
+            .minus => .sub,
+            .star => .mul,
+            .percent => .div,
+            .amp => .min,
+            .pipe => .max,
+            else => null,
+        };
+    }
+
+    fn matchMathBuiltinName(name: []const u8) ?u3 {
+        if (std.mem.eql(u8, name, "exp")) return 0;
+        if (std.mem.eql(u8, name, "log")) return 1;
+        if (std.mem.eql(u8, name, "sin")) return 2;
+        if (std.mem.eql(u8, name, "cos")) return 3;
+        if (std.mem.eql(u8, name, "tanh")) return 4;
+        if (std.mem.eql(u8, name, "sqrt")) return 5;
+        return null;
+    }
+
+    fn nodeHasSideEffect(ast: *const Ast, idx: NodeIdx) bool {
+        if (idx == ast_mod.invalid_node) return false;
+        return switch (ast.nodes.items[idx]) {
+            .assign, .index_assign, .cond, .seq => true,
+            .monad => |m| nodeHasSideEffect(ast, m.rhs),
+            .dyad => |d| nodeHasSideEffect(ast, d.lhs) or nodeHasSideEffect(ast, d.rhs),
+            .apply => |a| blk: {
+                if (nodeHasSideEffect(ast, a.callee)) break :blk true;
+                for (ast.extraSlice(a.args_start, a.args_len)) |arg| {
+                    if (nodeHasSideEffect(ast, arg)) break :blk true;
+                }
+                break :blk false;
+            },
+            .list => |l| blk: {
+                for (ast.extraSlice(l.items_start, l.items_len)) |it| {
+                    if (nodeHasSideEffect(ast, it)) break :blk true;
+                }
+                break :blk false;
+            },
+            .adverb_mod => |m| nodeHasSideEffect(ast, m.base),
+            .left_proj => |p| nodeHasSideEffect(ast, p.lhs) or nodeHasSideEffect(ast, p.op),
+            .compose => |c| nodeHasSideEffect(ast, c.f) or nodeHasSideEffect(ast, c.g),
+            else => false,
+        };
+    }
+
     fn emitLoadVar(self: *Compiler, name: []const u8, force_global: bool, dst: u8) KError!void {
         if (!force_global and !self.is_top_level) {
             if (self.findLocal(name)) |r| {
@@ -1096,7 +1371,7 @@ const Compiler = struct {
 /// Single backward liveness pass computing `move_a`/`move_b` ownership transfer hints.
 /// Conservatively keeps all local variable registers (`reg < num_locals`) and
 /// any live registers across control-flow barriers retained.
-fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, num_locals: u8) KError![]u8 {
+fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_plans: []const FusedPlan, num_locals: u8) KError![]u8 {
     const flags = try allocator.alloc(u8, insts.len);
     errdefer allocator.free(flags);
     @memset(flags, 0);
@@ -1151,6 +1426,10 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, num_local
             },
             .call => {
                 const count: usize = @as(usize, inst.b) + 1;
+                for (0..count) |k| live[inst.a + k] = true;
+            },
+            .fast_fused => {
+                const count: usize = fused_plans[inst.b].num_inputs;
                 for (0..count) |k| live[inst.a + k] = true;
             },
             .make_list => {

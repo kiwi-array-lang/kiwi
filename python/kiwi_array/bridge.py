@@ -33,6 +33,8 @@ DTYPE_CODES = {
     "float64": 5,
     "int8": 6,
     "int16": 7,
+    "float16": 8,
+    "bfloat16": 9,
 }
 
 CODE_TO_CTYPE = {
@@ -313,10 +315,25 @@ class KiwiSession:
         rc = self._lib.kiwi_get_array(self._handle, name_b, len(name_b), ctypes.byref(view))
         if rc != 0:
             raise KiwiBridgeError(f"get_global_array({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+        shape = tuple(int(view.dims[i]) for i in range(view.ndim))
+        if view.dtype == 8:
+            if view.len == 0:
+                return np.empty(shape, dtype=np.float16)
+            buf = (ctypes.c_uint16 * view.len).from_address(view.data)
+            return np.ctypeslib.as_array(buf).view(np.float16).reshape(shape).copy()
+        if view.dtype == 9:
+            try:
+                import ml_dtypes
+                bf_dt = ml_dtypes.bfloat16
+            except Exception:
+                bf_dt = np.uint16
+            if view.len == 0:
+                return np.empty(shape, dtype=bf_dt)
+            buf = (ctypes.c_uint16 * view.len).from_address(view.data)
+            return np.ctypeslib.as_array(buf).view(bf_dt).reshape(shape).copy()
         ctype = CODE_TO_CTYPE.get(view.dtype)
         if ctype is None:
             raise KiwiBridgeError(f"Unsupported array view dtype code {view.dtype}")
-        shape = tuple(int(view.dims[i]) for i in range(view.ndim))
         if view.len == 0:
             return np.empty(shape, dtype=np.dtype(ctype))
         buf = (ctype * view.len).from_address(view.data)

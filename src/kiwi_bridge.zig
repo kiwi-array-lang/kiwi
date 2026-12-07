@@ -259,6 +259,8 @@ pub export fn kiwi_set_array(
         5 => .f64,
         6 => .i8,
         7 => .i16,
+        8 => .f16,
+        9 => .bf16,
         else => return 2,
     };
 
@@ -281,6 +283,8 @@ pub export fn kiwi_set_array(
             .i16 => @memcpy(arr.payloadMut(.i16), @as([*]const i16, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
             .i32 => @memcpy(arr.payloadMut(.i32), @as([*]const i32, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
             .i64 => @memcpy(arr.payloadMut(.i64), @as([*]const i64, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
+            .f16 => @memcpy(arr.payloadMut(.f16), @as([*]const f16, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
+            .bf16 => @memcpy(arr.payloadMut(.bf16), @as([*]const u16, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
             .f32 => @memcpy(arr.payloadMut(.f32), @as([*]const f32, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
             .f64 => @memcpy(arr.payloadMut(.f64), @as([*]const f64, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
             else => unreachable,
@@ -321,6 +325,8 @@ pub export fn kiwi_get_array(
         .f64 => 5,
         .i8 => 6,
         .i16 => 7,
+        .f16 => 8,
+        .bf16 => 9,
         else => return 2,
     };
 
@@ -334,6 +340,8 @@ pub export fn kiwi_get_array(
         .i16 => @ptrCast(dense.payloadConst(.i16).ptr),
         .i32 => @ptrCast(dense.payloadConst(.i32).ptr),
         .i64 => @ptrCast(dense.payloadConst(.i64).ptr),
+        .f16 => @ptrCast(dense.payloadConst(.f16).ptr),
+        .bf16 => @ptrCast(dense.payloadConst(.bf16).ptr),
         .f32 => @ptrCast(dense.payloadConst(.f32).ptr),
         .f64 => @ptrCast(dense.payloadConst(.f64).ptr),
         else => return 2,

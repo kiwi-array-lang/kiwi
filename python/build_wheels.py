@@ -193,9 +193,10 @@ def main() -> int:
     )
     parser.add_argument("--skip-jupyter", action="store_true", help="Skip building kiwi-array-jupyter.")
     parser.add_argument("--dist-dir", type=Path, default=DIST_DIR, help="Output directory for built artifacts.")
+    parser.add_argument("--version", type=str, default=None, help="Override wheel version (e.g. 0.5.7rc1).")
     args = parser.parse_args()
 
-    version = read_version()
+    version = args.version or read_version()
     known = {spec["name"] for spec in TARGETS}
     unknown = [t for t in args.targets if t not in known]
     if unknown:

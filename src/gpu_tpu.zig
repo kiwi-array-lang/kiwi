@@ -14,6 +14,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const heap_mod = @import("heap.zig");
 const gpu_metal = @import("gpu_metal.zig");
+const fusion_mod = @import("fusion.zig");
 
 pub const UnaryOp = gpu_metal.UnaryOp;
 pub const ReduceOp = gpu_metal.ReduceOp;
@@ -50,7 +51,9 @@ const PJRT_DeviceDescription = opaque {};
 const PJRT_LoadedExecutable = opaque {};
 const PJRT_Buffer = opaque {};
 
+const PJRT_Buffer_Type_F16: c_int = 10;
 const PJRT_Buffer_Type_F32: c_int = 11;
+const PJRT_Buffer_Type_BF16: c_int = 13;
 const PJRT_HostBufferSemantics_kImmutableOnlyDuringCall: c_int = 0;
 
 fn structSize(comptime T: type, comptime last_field: []const u8) usize {
@@ -350,6 +353,9 @@ pub const ExecKind = enum(u8) {
     binary_scalar = 2,
     reduce = 3,
     matmul = 4,
+    reduce_rows = 5,
+    argmax_rows = 6,
+    broadcast2d = 7,
 };
 
 pub const ExecKey = struct {
@@ -359,6 +365,14 @@ pub const ExecKey = struct {
     d0: usize, // unary/bin/red: dim0 (or n for 1D); matmul: m
     d1: usize, // unary/bin/red: dim1 (0 => 1D); matmul: n
     d2: usize, // matmul: k; else 0
+};
+
+pub const FusedTpuKey = struct {
+    hash: u64,
+    scalar_mask: u8,
+    bcast_axis0_mask: u8,
+    d0: usize,
+    d1: usize,
 };
 
 const BufWriter = struct {
@@ -395,14 +409,20 @@ const BufWriter = struct {
     }
 };
 
-fn writeShapeType(w: *BufWriter, d0: usize, d1: usize) !void {
+fn writeShapeTypeElem(w: *BufWriter, d0: usize, d1: usize, elem_str: []const u8) !void {
     try w.writeAll("tensor<");
     try w.writeUsize(d0);
     if (d1 != 0) {
         try w.writeByte('x');
         try w.writeUsize(d1);
     }
-    try w.writeAll("xf32>");
+    try w.writeByte('x');
+    try w.writeAll(elem_str);
+    try w.writeByte('>');
+}
+
+fn writeShapeType(w: *BufWriter, d0: usize, d1: usize) !void {
+    try writeShapeTypeElem(w, d0, d1, "f32");
 }
 
 /// Format a self-contained StableHLO MLIR module for `key` into `buf`.
@@ -502,24 +522,116 @@ pub fn emitStableHlo(buf: []u8, key: ExecKey) ![]u8 {
             const a_c = if (trans_a) m else k;
             const b_r = if (trans_b) n else k;
             const b_c = if (trans_b) k else n;
+            const elem_str: []const u8 = switch (key.op) {
+                1 => "f16",
+                2 => "bf16",
+                else => "f32",
+            };
             try w.writeAll("module @kiwi {\n  func.func public @main(%a: ");
-            try writeShapeType(w, a_r, a_c);
+            try writeShapeTypeElem(w, a_r, a_c, elem_str);
             try w.writeAll(", %b: ");
-            try writeShapeType(w, b_r, b_c);
+            try writeShapeTypeElem(w, b_r, b_c, elem_str);
             try w.writeAll(") -> ");
-            try writeShapeType(w, m, n);
+            try writeShapeTypeElem(w, m, n, elem_str);
             try w.writeAll(" {\n    %0 = stablehlo.dot_general %a, %b, contracting_dims = [");
             try w.writeByte(if (trans_a) '0' else '1');
             try w.writeAll("] x [");
             try w.writeByte(if (trans_b) '1' else '0');
-            try w.writeAll("], precision = [HIGH, HIGH] : (");
-            try writeShapeType(w, a_r, a_c);
+            if (key.op == 0) {
+                try w.writeAll("], precision = [HIGH, HIGH] : (");
+            } else {
+                try w.writeAll("] : (");
+            }
+            try writeShapeTypeElem(w, a_r, a_c, elem_str);
             try w.writeAll(", ");
-            try writeShapeType(w, b_r, b_c);
+            try writeShapeTypeElem(w, b_r, b_c, elem_str);
             try w.writeAll(") -> ");
-            try writeShapeType(w, m, n);
+            try writeShapeTypeElem(w, m, n, elem_str);
             try w.writeAll("\n    return %0 : ");
-            try writeShapeType(w, m, n);
+            try writeShapeTypeElem(w, m, n, elem_str);
+            try w.writeAll("\n  }\n}\n");
+        },
+        .reduce_rows => {
+            const rop: ReduceOp = @enumFromInt(key.op);
+            const init_lit = switch (rop) {
+                .sum => "0.000000e+00",
+                .min => "0x7F800000",
+                .max => "0xFF800000",
+            };
+            const comb = switch (rop) {
+                .sum => "stablehlo.add",
+                .min => "stablehlo.minimum",
+                .max => "stablehlo.maximum",
+            };
+            try w.writeAll("module @kiwi {\n  func.func public @main(%a: ");
+            try writeShapeType(w, key.d0, key.d1);
+            try w.writeAll(") -> ");
+            try writeShapeType(w, key.d0, 0);
+            try w.writeAll(" {\n    %cst = stablehlo.constant dense<");
+            try w.writeAll(init_lit);
+            try w.writeAll("> : tensor<f32>\n    %0 = \"stablehlo.reduce\"(%a, %cst) ({\n    ^bb0(%x: tensor<f32>, %y: tensor<f32>):\n      %r = ");
+            try w.writeAll(comb);
+            try w.writeAll(" %x, %y : tensor<f32>\n      \"stablehlo.return\"(%r) : (tensor<f32>) -> ()\n    }) {dimensions = array<i64: 1>} : (");
+            try writeShapeType(w, key.d0, key.d1);
+            try w.writeAll(", tensor<f32>) -> ");
+            try writeShapeType(w, key.d0, 0);
+            try w.writeAll("\n    return %0 : ");
+            try writeShapeType(w, key.d0, 0);
+            try w.writeAll("\n  }\n}\n");
+        },
+        .argmax_rows => {
+            const desc = (key.flags & 1) != 0;
+            const init_lit = if (desc) "0xFF800000" else "0x7F800000";
+            const cmp_dir = if (desc) "GT" else "LT";
+            try w.writeAll("module @kiwi {\n  func.func public @main(%a: ");
+            try writeShapeType(w, key.d0, key.d1);
+            try w.writeAll(") -> tensor<");
+            try w.writeUsize(key.d0);
+            try w.writeAll("xi32> {\n    %idx = stablehlo.iota dim = 1 : tensor<");
+            try w.writeUsize(key.d0);
+            try w.writeByte('x');
+            try w.writeUsize(key.d1);
+            try w.writeAll("xi32>\n    %iv = stablehlo.constant dense<");
+            try w.writeAll(init_lit);
+            try w.writeAll("> : tensor<f32>\n    %ii = stablehlo.constant dense<0> : tensor<i32>\n    %0:2 = \"stablehlo.reduce\"(%a, %idx, %iv, %ii) ({\n    ^bb0(%av: tensor<f32>, %ai: tensor<i32>, %bv: tensor<f32>, %bi: tensor<i32>):\n      %gt = stablehlo.compare ");
+            try w.writeAll(cmp_dir);
+            try w.writeAll(", %av, %bv, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>\n      %eq = stablehlo.compare EQ, %av, %bv, FLOAT : (tensor<f32>, tensor<f32>) -> tensor<i1>\n      %lti = stablehlo.compare LT, %ai, %bi, SIGNED : (tensor<i32>, tensor<i32>) -> tensor<i1>\n      %tie = stablehlo.and %eq, %lti : tensor<i1>\n      %pick = stablehlo.or %gt, %tie : tensor<i1>\n      %rv = stablehlo.select %pick, %av, %bv : tensor<i1>, tensor<f32>\n      %ri = stablehlo.select %pick, %ai, %bi : tensor<i1>, tensor<i32>\n      \"stablehlo.return\"(%rv, %ri) : (tensor<f32>, tensor<i32>) -> ()\n    }) {dimensions = array<i64: 1>} : (");
+            try writeShapeType(w, key.d0, key.d1);
+            try w.writeAll(", tensor<");
+            try w.writeUsize(key.d0);
+            try w.writeByte('x');
+            try w.writeUsize(key.d1);
+            try w.writeAll("xi32>, tensor<f32>, tensor<i32>) -> (");
+            try writeShapeType(w, key.d0, 0);
+            try w.writeAll(", tensor<");
+            try w.writeUsize(key.d0);
+            try w.writeAll("xi32>)\n    return %0#1 : tensor<");
+            try w.writeUsize(key.d0);
+            try w.writeAll("xi32>\n  }\n}\n");
+        },
+        .broadcast2d => {
+            const op_name = binaryOpName(key.op) orelse return error.InvalidOp;
+            const by_row = (key.flags & 1) != 0;
+            const swap = (key.flags & 2) != 0;
+            const v_len = if (by_row) key.d1 else key.d0;
+            try w.writeAll("module @kiwi {\n  func.func public @main(%a: ");
+            try writeShapeType(w, key.d0, key.d1);
+            try w.writeAll(", %v: ");
+            try writeShapeType(w, v_len, 0);
+            try w.writeAll(") -> ");
+            try writeShapeType(w, key.d0, key.d1);
+            try w.writeAll(" {\n    %vb = stablehlo.broadcast_in_dim %v, dims = [");
+            try w.writeByte(if (by_row) '1' else '0');
+            try w.writeAll("] : (");
+            try writeShapeType(w, v_len, 0);
+            try w.writeAll(") -> ");
+            try writeShapeType(w, key.d0, key.d1);
+            try w.writeAll("\n    %0 = ");
+            try w.writeAll(op_name);
+            try w.writeAll(if (swap) " %vb, %a : " else " %a, %vb : ");
+            try writeShapeType(w, key.d0, key.d1);
+            try w.writeAll("\n    return %0 : ");
+            try writeShapeType(w, key.d0, key.d1);
             try w.writeAll("\n  }\n}\n");
         },
     }
@@ -537,6 +649,162 @@ fn binaryOpName(op: u8) ?[]const u8 {
         5 => "stablehlo.maximum",
         else => null,
     };
+}
+
+/// Emits ONE self-contained StableHLO MLIR module for a fused `FusedPlan` DAG (+ optional reduction),
+/// letting OpenXLA fuse every elementwise op + reduction into a single VMEM-resident TPU program!
+pub fn emitFusedStableHlo(
+    buf: []u8,
+    plan: *const fusion_mod.FusedPlan,
+    scalar_mask: u8,
+    bcast_axis0_mask: u8,
+    d0: usize,
+    d1: usize,
+) ![]u8 {
+    var w_val = BufWriter{ .buf = buf };
+    const w = &w_val;
+
+    try w.writeAll("module @kiwi {\n  func.func public @main(");
+    var first_arg = true;
+    for (0..plan.num_inputs) |ii| {
+        if (!first_arg) try w.writeAll(", ");
+        first_arg = false;
+        try w.writeAll("%in");
+        try w.writeUsize(ii);
+        try w.writeAll(": ");
+        if ((scalar_mask & (@as(u8, 1) << @intCast(ii))) != 0) {
+            try w.writeAll("tensor<f32>");
+        } else if ((bcast_axis0_mask & (@as(u8, 1) << @intCast(ii))) != 0) {
+            try writeShapeType(w, d0, 0);
+        } else {
+            try writeShapeType(w, d0, d1);
+        }
+    }
+    for (0..plan.num_consts) |ci| {
+        if (!first_arg) try w.writeAll(", ");
+        first_arg = false;
+        try w.writeAll("%c");
+        try w.writeUsize(ci);
+        try w.writeAll(": tensor<f32>");
+    }
+    try w.writeAll(") -> ");
+    if (plan.reduce == .none) {
+        try writeShapeType(w, d0, d1);
+    } else {
+        try w.writeAll("tensor<f32>");
+    }
+    try w.writeAll(" {\n");
+
+    for (0..plan.node_count) |ni| {
+        const node = plan.nodes[ni];
+        try w.writeAll("    %v");
+        try w.writeUsize(ni);
+        try w.writeAll(" = ");
+        switch (node.op) {
+            .const_f64 => {
+                try w.writeAll("stablehlo.broadcast_in_dim %c");
+                try w.writeUsize(node.a);
+                try w.writeAll(", dims = [] : (tensor<f32>) -> ");
+                try writeShapeType(w, d0, d1);
+            },
+            .input => {
+                const ii = node.a;
+                if ((scalar_mask & (@as(u8, 1) << @intCast(ii))) != 0) {
+                    try w.writeAll("stablehlo.broadcast_in_dim %in");
+                    try w.writeUsize(ii);
+                    try w.writeAll(", dims = [] : (tensor<f32>) -> ");
+                    try writeShapeType(w, d0, d1);
+                } else if ((bcast_axis0_mask & (@as(u8, 1) << @intCast(ii))) != 0) {
+                    try w.writeAll("stablehlo.broadcast_in_dim %in");
+                    try w.writeUsize(ii);
+                    try w.writeAll(", dims = [0] : (");
+                    try writeShapeType(w, d0, 0);
+                    try w.writeAll(") -> ");
+                    try writeShapeType(w, d0, d1);
+                } else {
+                    // Identity copy via add with nothing? No, emit direct reference using stablehlo.copy or alias!
+                    // StableHLO has no bare alias op, so use zero-cost `stablehlo.reshape` (no-op in XLA!).
+                    try w.writeAll("stablehlo.reshape %in");
+                    try w.writeUsize(ii);
+                    try w.writeAll(" : (");
+                    try writeShapeType(w, d0, d1);
+                    try w.writeAll(") -> ");
+                    try writeShapeType(w, d0, d1);
+                }
+            },
+            .add, .sub, .mul, .div, .min, .max => {
+                const op_name: []const u8 = switch (node.op) {
+                    .add => "stablehlo.add",
+                    .sub => "stablehlo.subtract",
+                    .mul => "stablehlo.multiply",
+                    .div => "stablehlo.divide",
+                    .min => "stablehlo.minimum",
+                    .max => "stablehlo.maximum",
+                    else => unreachable,
+                };
+                try w.writeAll(op_name);
+                try w.writeAll(" %v");
+                try w.writeUsize(node.a);
+                try w.writeAll(", %v");
+                try w.writeUsize(node.b);
+                try w.writeAll(" : ");
+                try writeShapeType(w, d0, d1);
+            },
+            .neg, .exp, .log, .sin, .cos, .tanh, .sqrt => {
+                const op_name: []const u8 = switch (node.op) {
+                    .neg => "stablehlo.negate",
+                    .exp => "stablehlo.exponential",
+                    .log => "stablehlo.log",
+                    .sin => "stablehlo.sine",
+                    .cos => "stablehlo.cosine",
+                    .tanh => "stablehlo.tanh",
+                    .sqrt => "stablehlo.sqrt",
+                    else => unreachable,
+                };
+                try w.writeAll(op_name);
+                try w.writeAll(" %v");
+                try w.writeUsize(node.a);
+                try w.writeAll(" : ");
+                try writeShapeType(w, d0, d1);
+            },
+        }
+        try w.writeByte('\n');
+    }
+
+    const root_ni = plan.node_count - 1;
+    if (plan.reduce == .none) {
+        try w.writeAll("    return %v");
+        try w.writeUsize(root_ni);
+        try w.writeAll(" : ");
+        try writeShapeType(w, d0, d1);
+        try w.writeAll("\n  }\n}\n");
+        return w.getWritten();
+    }
+
+    const init_lit = switch (plan.reduce) {
+        .sum => "0.000000e+00",
+        .min => "0x7F800000",
+        .max => "0xFF800000",
+        .none => unreachable,
+    };
+    const comb = switch (plan.reduce) {
+        .sum => "stablehlo.add",
+        .min => "stablehlo.minimum",
+        .max => "stablehlo.maximum",
+        .none => unreachable,
+    };
+    try w.writeAll("    %cst = stablehlo.constant dense<");
+    try w.writeAll(init_lit);
+    try w.writeAll("> : tensor<f32>\n    %res = \"stablehlo.reduce\"(%v");
+    try w.writeUsize(root_ni);
+    try w.writeAll(", %cst) ({\n    ^bb0(%x: tensor<f32>, %y: tensor<f32>):\n      %r = ");
+    try w.writeAll(comb);
+    try w.writeAll(" %x, %y : tensor<f32>\n      \"stablehlo.return\"(%r) : (tensor<f32>) -> ()\n    }) {dimensions = array<i64: ");
+    try w.writeAll(if (d1 == 0) "0" else "0, 1");
+    try w.writeAll(">} : (");
+    try writeShapeType(w, d0, d1);
+    try w.writeAll(", tensor<f32>) -> tensor<f32>\n    return %res : tensor<f32>\n  }\n}\n");
+    return w.getWritten();
 }
 
 // =============================================================================
@@ -623,6 +891,7 @@ pub const TpuContext = struct {
     device: *PJRT_Device = undefined,
     num_devices: usize = 1,
     exec_cache: std.AutoHashMapUnmanaged(ExecKey, *PJRT_LoadedExecutable) = .{},
+    fused_exec_cache: std.AutoHashMapUnmanaged(FusedTpuKey, *PJRT_LoadedExecutable) = .{},
     name_buf: [128]u8 = undefined,
     name_len: usize = 0,
     matmul_min_ops: usize = default_matmul_min_ops,
@@ -715,8 +984,8 @@ pub const TpuContext = struct {
             .num_devices = dev_args.num_addressable_devices,
         };
         ctx.populateDeviceName();
-        heap_mod.cuda_sync_fn = &tpuSyncHook;
-        heap_mod.cuda_drop_fn = &tpuDropHook;
+        heap_mod.gpu_sync_fn = &tpuSyncHook;
+        heap_mod.gpu_drop_fn = &tpuDropHook;
         return ctx;
     }
 
@@ -809,6 +1078,13 @@ pub const TpuContext = struct {
         }
         self.exec_cache.deinit(self.allocator);
 
+        var fexec_it = self.fused_exec_cache.valueIterator();
+        while (fexec_it.next()) |exec_ptr| {
+            var args = PJRT_LoadedExecutable_Destroy_Args{ .executable = exec_ptr.* };
+            if (self.api.PJRT_LoadedExecutable_Destroy.?(&args)) |err| destroyError(self.api, err);
+        }
+        self.fused_exec_cache.deinit(self.allocator);
+
         var cargs = PJRT_Client_Destroy_Args{ .client = self.client };
         if (self.api.PJRT_Client_Destroy.?(&cargs)) |err| destroyError(self.api, err);
 
@@ -876,11 +1152,11 @@ pub const TpuContext = struct {
         return self.awaitAndDestroyEvent(args.event);
     }
 
-    fn uploadBuffer(self: *TpuContext, data: *const anyopaque, dims: []const i64) ?*PJRT_Buffer {
+    fn uploadBufferTyped(self: *TpuContext, buf_type: c_int, data: *const anyopaque, dims: []const i64) ?*PJRT_Buffer {
         var args = PJRT_Client_BufferFromHostBuffer_Args{
             .client = self.client,
             .data = data,
-            .type = PJRT_Buffer_Type_F32,
+            .type = buf_type,
             .dims = if (dims.len > 0) dims.ptr else null,
             .num_dims = dims.len,
             .host_buffer_semantics = PJRT_HostBufferSemantics_kImmutableOnlyDuringCall,
@@ -897,14 +1173,18 @@ pub const TpuContext = struct {
         return args.buffer;
     }
 
-    fn ensureResident(self: *TpuContext, dense: *const DenseHeader, d0: usize, d1: usize) ?*PJRT_Buffer {
-        const bytes = dense.len * @sizeOf(f32);
+    fn uploadBuffer(self: *TpuContext, data: *const anyopaque, dims: []const i64) ?*PJRT_Buffer {
+        return self.uploadBufferTyped(PJRT_Buffer_Type_F32, data, dims);
+    }
+
+    fn ensureResidentTyped(self: *TpuContext, buf_type: c_int, elem_bytes: usize, dense: *const DenseHeader, d0: usize, d1: usize) ?*PJRT_Buffer {
+        const bytes = dense.len * elem_bytes;
         if (dense.header.flags.gpu_cached) {
             lockResidency();
             const existing = g_residency.get(dense);
             unlockResidency();
             if (existing) |e| {
-                if (e.owner == self and e.d0 == d0 and e.d1 == d1) return e.buf;
+                if (e.owner == self and e.d0 == d0 and e.d1 == d1 and e.bytes == bytes) return e.buf;
                 // Shape view mismatch (e.g. 1D vs 2D): sync host and re-upload cleanly.
                 if (dense.header.flags.gpu_dirty) tpuSyncHook(dense);
             }
@@ -912,7 +1192,7 @@ pub const TpuContext = struct {
         var dims_buf: [2]i64 = .{ @intCast(d0), @intCast(d1) };
         const dims: []const i64 = if (d1 == 0) dims_buf[0..1] else dims_buf[0..2];
         const src_ptr: [*]const u8 = dense.rawBytesConst() + heap_mod.dense_payload_offset;
-        const buf = self.uploadBuffer(src_ptr, dims) orelse return null;
+        const buf = self.uploadBufferTyped(buf_type, src_ptr, dims) orelse return null;
 
         lockResidency();
         const prev = g_residency.fetchPut(std.heap.c_allocator, dense, .{
@@ -930,6 +1210,10 @@ pub const TpuContext = struct {
         if (prev) |p| p.value.owner.destroyBuffer(p.value.buf);
         @constCast(&dense.header.flags).gpu_cached = true;
         return buf;
+    }
+
+    fn ensureResident(self: *TpuContext, dense: *const DenseHeader, d0: usize, d1: usize) ?*PJRT_Buffer {
+        return self.ensureResidentTyped(PJRT_Buffer_Type_F32, @sizeOf(f32), dense, d0, d1);
     }
 
     fn attachResidentOutput(self: *TpuContext, out: *DenseHeader, buf: *PJRT_Buffer, bytes: usize, d0: usize, d1: usize) bool {
@@ -1068,17 +1352,184 @@ pub const TpuContext = struct {
         trans_a: bool,
         trans_b: bool,
     ) bool {
-        if (comptime !is_tpu_host or T != f32) return false;
+        if (comptime !is_tpu_host or (T != f32 and T != f16 and T != u16)) return false;
+        const op_code: u8 = if (comptime T == f16) 1 else if (comptime T == u16) 2 else 0;
+        const buf_type: c_int = if (comptime T == f16) PJRT_Buffer_Type_F16 else if (comptime T == u16) PJRT_Buffer_Type_BF16 else PJRT_Buffer_Type_F32;
         const a_r = if (trans_a) k else m;
         const a_c = if (trans_a) m else k;
         const b_r = if (trans_b) n else k;
         const b_c = if (trans_b) k else n;
         const flags: u8 = @as(u8, @intFromBool(trans_a)) | (@as(u8, @intFromBool(trans_b)) << 1);
-        const exec = self.getOrCompile(.{ .kind = .matmul, .op = 0, .flags = flags, .d0 = m, .d1 = n, .d2 = k }) orelse return false;
-        const a_buf = self.ensureResident(a_dense, a_r, a_c) orelse return false;
-        const b_buf = self.ensureResident(b_dense, b_r, b_c) orelse return false;
+        const exec = self.getOrCompile(.{ .kind = .matmul, .op = op_code, .flags = flags, .d0 = m, .d1 = n, .d2 = k }) orelse return false;
+        const a_buf = self.ensureResidentTyped(buf_type, @sizeOf(T), a_dense, a_r, a_c) orelse return false;
+        const b_buf = self.ensureResidentTyped(buf_type, @sizeOf(T), b_dense, b_r, b_c) orelse return false;
         const out_buf = self.executeOne(exec, &.{ a_buf, b_buf }) orelse return false;
-        return self.attachResidentOutput(out_dense, out_buf, m * n * @sizeOf(f32), m, n);
+        return self.attachResidentOutput(out_dense, out_buf, m * n * @sizeOf(T), m, n);
+    }
+
+    pub fn reduceRowsF32Resident(
+        self: *TpuContext,
+        rop: ReduceOp,
+        a_dense: *const DenseHeader,
+        out_dense: *DenseHeader,
+        rows: usize,
+        cols: usize,
+    ) bool {
+        if (comptime !is_tpu_host) return false;
+        if (rows == 0 or cols == 0) return false;
+        const exec = self.getOrCompile(.{ .kind = .reduce_rows, .op = @intFromEnum(rop), .flags = 0, .d0 = rows, .d1 = cols, .d2 = 0 }) orelse return false;
+        const a_buf = self.ensureResident(a_dense, rows, cols) orelse return false;
+        const out_buf = self.executeOne(exec, &.{a_buf}) orelse return false;
+        return self.attachResidentOutput(out_dense, out_buf, rows * @sizeOf(f32), rows, 0);
+    }
+
+    pub fn argmaxRowsF32Resident(
+        self: *TpuContext,
+        descending: bool,
+        a_dense: *const DenseHeader,
+        out_dense: *DenseHeader,
+        rows: usize,
+        cols: usize,
+    ) bool {
+        if (comptime !is_tpu_host) return false;
+        if (rows == 0 or cols == 0) return false;
+        const exec = self.getOrCompile(.{ .kind = .argmax_rows, .op = 0, .flags = @intFromBool(descending), .d0 = rows, .d1 = cols, .d2 = 0 }) orelse return false;
+        const a_buf = self.ensureResident(a_dense, rows, cols) orelse return false;
+        const out_buf = self.executeOne(exec, &.{a_buf}) orelse return false;
+        return self.attachResidentOutput(out_dense, out_buf, rows * @sizeOf(i32), rows, 0);
+    }
+
+    pub fn broadcast2DF32Resident(
+        self: *TpuContext,
+        op: u8,
+        a_dense: *const DenseHeader,
+        v_dense: *const DenseHeader,
+        out_dense: *DenseHeader,
+        rows: usize,
+        cols: usize,
+        by_row: bool,
+        swap: bool,
+    ) bool {
+        if (comptime !is_tpu_host) return false;
+        if (rows == 0 or cols == 0) return false;
+        const flags: u8 = @as(u8, @intFromBool(by_row)) | (@as(u8, @intFromBool(swap)) << 1);
+        const v_len = if (by_row) cols else rows;
+        const exec = self.getOrCompile(.{ .kind = .broadcast2d, .op = op, .flags = flags, .d0 = rows, .d1 = cols, .d2 = 0 }) orelse return false;
+        const a_buf = self.ensureResident(a_dense, rows, cols) orelse return false;
+        const v_buf = self.ensureResident(v_dense, v_len, 0) orelse return false;
+        const out_buf = self.executeOne(exec, &.{ a_buf, v_buf }) orelse return false;
+        return self.attachResidentOutput(out_dense, out_buf, rows * cols * @sizeOf(f32), rows, cols);
+    }
+
+    fn getOrCompileFused(
+        self: *TpuContext,
+        plan: *const fusion_mod.FusedPlan,
+        scalar_mask: u8,
+        bcast_axis0_mask: u8,
+        d0: usize,
+        d1: usize,
+    ) ?*PJRT_LoadedExecutable {
+        const key = FusedTpuKey{
+            .hash = plan.hash,
+            .scalar_mask = scalar_mask,
+            .bcast_axis0_mask = bcast_axis0_mask,
+            .d0 = d0,
+            .d1 = d1,
+        };
+        if (self.fused_exec_cache.get(key)) |cached| return cached;
+
+        var mlir_buf: [4096]u8 = undefined;
+        const mlir = emitFusedStableHlo(&mlir_buf, plan, scalar_mask, bcast_axis0_mask, d0, d1) catch return null;
+        const fmt = "mlir";
+        const program = PJRT_Program{
+            .code = mlir.ptr,
+            .code_size = mlir.len,
+            .format = fmt.ptr,
+            .format_size = fmt.len,
+        };
+        var args = PJRT_Client_Compile_Args{
+            .client = self.client,
+            .program = &program,
+            .compile_options = &minimal_compile_options,
+            .compile_options_size = minimal_compile_options.len,
+        };
+        if (self.api.PJRT_Client_Compile.?(&args)) |err| {
+            destroyError(self.api, err);
+            return null;
+        }
+        const exec = args.executable orelse return null;
+        self.fused_exec_cache.put(self.allocator, key, exec) catch {
+            var dargs = PJRT_LoadedExecutable_Destroy_Args{ .executable = exec };
+            if (self.api.PJRT_LoadedExecutable_Destroy.?(&dargs)) |err| destroyError(self.api, err);
+            return null;
+        };
+        return exec;
+    }
+
+    pub fn evalFusedF32Resident(
+        self: *TpuContext,
+        plan: *const fusion_mod.FusedPlan,
+        denses: []const ?*const DenseHeader,
+        scalars: []const f64,
+        scalar_mask: u8,
+        bcast_axis0_mask: u8,
+        out_dense: ?*DenseHeader,
+        n: usize,
+        rows: usize,
+        cols: usize,
+    ) fusion_mod.FusedGpuResult {
+        if (comptime !is_tpu_host) return .none;
+        if (n == 0) return .none;
+        const d0 = if (cols > 0 and rows * cols == n) rows else n;
+        const d1 = if (cols > 0 and rows * cols == n) cols else 0;
+        const exec = self.getOrCompileFused(plan, scalar_mask, bcast_axis0_mask, d0, d1) orelse return .none;
+
+        var arg_bufs: [fusion_mod.max_inputs + fusion_mod.max_nodes]?*PJRT_Buffer = @splat(null);
+        var temp_bufs: [fusion_mod.max_inputs + fusion_mod.max_nodes]?*PJRT_Buffer = @splat(null);
+        var temp_len: usize = 0;
+        defer for (temp_bufs[0..temp_len]) |tb| {
+            if (tb) |b| self.destroyBuffer(b);
+        };
+
+        var argc: usize = 0;
+        for (0..plan.num_inputs) |ii| {
+            if ((scalar_mask & (@as(u8, 1) << @intCast(ii))) != 0) {
+                var sv: f32 = @floatCast(scalars[ii]);
+                const sb = self.uploadBuffer(&sv, &.{}) orelse return .none;
+                temp_bufs[temp_len] = sb;
+                temp_len += 1;
+                arg_bufs[argc] = sb;
+            } else if ((bcast_axis0_mask & (@as(u8, 1) << @intCast(ii))) != 0) {
+                const d = denses[ii] orelse return .none;
+                arg_bufs[argc] = self.ensureResident(d, d0, 0) orelse return .none;
+            } else {
+                const d = denses[ii] orelse return .none;
+                arg_bufs[argc] = self.ensureResident(d, d0, d1) orelse return .none;
+            }
+            argc += 1;
+        }
+        for (0..plan.num_consts) |ci| {
+            var cv: f32 = @floatCast(plan.consts[ci]);
+            const cb = self.uploadBuffer(&cv, &.{}) orelse return .none;
+            temp_bufs[temp_len] = cb;
+            temp_len += 1;
+            arg_bufs[argc] = cb;
+            argc += 1;
+        }
+
+        const out_buf = self.executeOne(exec, arg_bufs[0..argc]) orelse return .none;
+        if (plan.reduce == .none) {
+            const od = out_dense orelse {
+                self.destroyBuffer(out_buf);
+                return .none;
+            };
+            if (!self.attachResidentOutput(od, out_buf, n * @sizeOf(f32), d0, d1)) return .none;
+            return .array;
+        }
+        defer self.destroyBuffer(out_buf);
+        var res: f32 = 0.0;
+        if (!self.copyToHost(out_buf, @ptrCast(&res), @sizeOf(f32), false)) return .none;
+        return .{ .scalar = res };
     }
 };
 
@@ -1137,4 +1588,68 @@ test "PJRT ABI layout and StableHLO emitter" {
 
     const rd = try emitStableHlo(&buf, .{ .kind = .reduce, .op = @intFromEnum(ReduceOp.sum), .flags = 0, .d0 = 4096, .d1 = 10, .d2 = 0 });
     try std.testing.expect(std.mem.indexOf(u8, rd, "dimensions = array<i64: 0, 1>") != null);
+
+    // Verify 2D row reduction, row argmax, and 2D row/col broadcast MLIR output.
+    var big_buf: [2048]u8 = undefined;
+    const rr = try emitStableHlo(&big_buf, .{ .kind = .reduce_rows, .op = @intFromEnum(ReduceOp.max), .flags = 0, .d0 = 4096, .d1 = 10, .d2 = 0 });
+    try std.testing.expect(std.mem.indexOf(u8, rr, "dimensions = array<i64: 1>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rr, ") -> tensor<4096xf32>") != null);
+
+    const ar = try emitStableHlo(&big_buf, .{ .kind = .argmax_rows, .op = 0, .flags = 1, .d0 = 2000, .d1 = 10000, .d2 = 0 });
+    try std.testing.expect(std.mem.indexOf(u8, ar, "stablehlo.iota dim = 1 : tensor<2000x10000xi32>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ar, "return %0#1 : tensor<2000xi32>") != null);
+
+    const br = try emitStableHlo(&big_buf, .{ .kind = .broadcast2d, .op = 0, .flags = 1, .d0 = 4096, .d1 = 1024, .d2 = 0 });
+    try std.testing.expect(std.mem.indexOf(u8, br, "stablehlo.broadcast_in_dim %v, dims = [1]") != null);
+    const bc = try emitStableHlo(&big_buf, .{ .kind = .broadcast2d, .op = 1, .flags = 0, .d0 = 4096, .d1 = 10, .d2 = 0 });
+    try std.testing.expect(std.mem.indexOf(u8, bc, "stablehlo.broadcast_in_dim %v, dims = [0]") != null);
+
+    // Verify native f16 / bf16 single-pass MXU matmul MLIR output.
+    const mm_f16 = try emitStableHlo(&big_buf, .{ .kind = .matmul, .op = 1, .flags = 0, .d0 = 2048, .d1 = 2048, .d2 = 2048 });
+    try std.testing.expect(std.mem.indexOf(u8, mm_f16, "tensor<2048x2048xf16>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mm_f16, "precision = [HIGH, HIGH]") == null);
+
+    const mm_bf16 = try emitStableHlo(&big_buf, .{ .kind = .matmul, .op = 2, .flags = 0, .d0 = 4096, .d1 = 1024, .d2 = 1024 });
+    try std.testing.expect(std.mem.indexOf(u8, mm_bf16, "tensor<4096x1024xbf16>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mm_bf16, "precision = [HIGH, HIGH]") == null);
+
+    // Verify fused StableHLO DAG emission for `+/tanh exp (0.5*x)+y` and 2D `exp z - |/ 'z`.
+    var fplan = fusion_mod.FusedPlan{
+        .node_count = 7,
+        .num_inputs = 2,
+        .num_consts = 1,
+        .reduce = .sum,
+    };
+    fplan.nodes[0] = .{ .op = .input, .a = 0, .b = 0 }; // y
+    fplan.nodes[1] = .{ .op = .input, .a = 1, .b = 0 }; // x
+    fplan.nodes[2] = .{ .op = .const_f64, .a = 0, .b = 0 }; // 0.5
+    fplan.nodes[3] = .{ .op = .mul, .a = 2, .b = 1 };
+    fplan.nodes[4] = .{ .op = .add, .a = 3, .b = 0 };
+    fplan.nodes[5] = .{ .op = .exp, .a = 4, .b = 0 };
+    fplan.nodes[6] = .{ .op = .tanh, .a = 5, .b = 0 };
+    fplan.consts[0] = 0.5;
+    fplan.computeHash();
+
+    var fused_buf: [4096]u8 = undefined;
+    const fused_mlir = try emitFusedStableHlo(&fused_buf, &fplan, 0, 0, 10_000_000, 0);
+    try std.testing.expect(std.mem.indexOf(u8, fused_mlir, "stablehlo.multiply") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fused_mlir, "stablehlo.exponential") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fused_mlir, "stablehlo.tanh") != null);
+    try std.testing.expect(std.mem.indexOf(u8, fused_mlir, "\"stablehlo.reduce\"") != null);
+
+    // 2D leading-axis broadcast: `exp z - m` where in0 is (rows,) and in1 is (rows, cols)
+    var bplan = fusion_mod.FusedPlan{
+        .node_count = 4,
+        .num_inputs = 2,
+        .num_consts = 0,
+        .reduce = .none,
+    };
+    bplan.nodes[0] = .{ .op = .input, .a = 0, .b = 0 };
+    bplan.nodes[1] = .{ .op = .input, .a = 1, .b = 0 };
+    bplan.nodes[2] = .{ .op = .sub, .a = 1, .b = 0 };
+    bplan.nodes[3] = .{ .op = .exp, .a = 2, .b = 0 };
+    const bcast_mlir = try emitFusedStableHlo(&fused_buf, &bplan, 0, 1, 2000, 10000);
+    try std.testing.expect(std.mem.indexOf(u8, bcast_mlir, "stablehlo.broadcast_in_dim %in0, dims = [0]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bcast_mlir, "stablehlo.subtract %v1, %v0 : tensor<2000x10000xf32>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, bcast_mlir, "stablehlo.exponential %v2 : tensor<2000x10000xf32>") != null);
 }

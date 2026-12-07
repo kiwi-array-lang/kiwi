@@ -15,6 +15,7 @@ const page_alignment: std.mem.Alignment = std.mem.Alignment.fromByteUnits(page_a
 fn freeDenseBuffer(backing: std.mem.Allocator, slice: []align(dense_align_bytes) u8) void {
     if (comptime is_apple_page_align) {
         if (slice.len >= page_align_threshold) {
+            if (gpu_unmap_fn) |f| f(slice.ptr);
             const aligned: []align(page_align_bytes) u8 = @alignCast(slice);
             backing.free(aligned);
             return;
@@ -40,6 +41,8 @@ pub const DType = enum(u8) {
     i16,
     i32,
     i64,
+    f16,
+    bf16,
     f32,
     f64,
     sym,
@@ -53,6 +56,8 @@ pub const DType = enum(u8) {
             .i16 => i16,
             .i32 => i32,
             .i64 => i64,
+            .f16 => f16,
+            .bf16 => u16, // IEEE-754 bfloat16 (upper 16 bits of f32)
             .f32 => f32,
             .f64 => f64,
             .sym => u32,
@@ -68,6 +73,8 @@ pub const DType = enum(u8) {
             .i16 => @sizeOf(i16),
             .i32 => @sizeOf(i32),
             .i64 => @sizeOf(i64),
+            .f16 => @sizeOf(f16),
+            .bf16 => @sizeOf(u16),
             .f32 => @sizeOf(f32),
             .f64 => @sizeOf(f64),
             .sym => @sizeOf(u32),
@@ -100,16 +107,31 @@ pub const DType = enum(u8) {
     }
 
     pub inline fn isFloat(self: DType) bool {
-        return self == .f32 or self == .f64;
+        return self == .f16 or self == .bf16 or self == .f32 or self == .f64;
+    }
+
+    pub inline fn isHalfFloat(self: DType) bool {
+        return self == .f16 or self == .bf16;
     }
 
     pub inline fn isNumeric(self: DType) bool {
         return switch (self) {
-            .bit, .i8, .i16, .i32, .i64, .f32, .f64 => true,
+            .bit, .i8, .i16, .i32, .i64, .f16, .bf16, .f32, .f64 => true,
             else => false,
         };
     }
 };
+
+pub inline fn bf16ToF32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+pub inline fn f32ToBf16(x: f32) u16 {
+    const u: u32 = @bitCast(x);
+    if ((u & 0x7FFF_FFFF) > 0x7F80_0000) return @intCast((u >> 16) | 0x0040); // preserve quiet NaN
+    const rounded = u +% 0x7FFF +% ((u >> 16) & 1); // IEEE round-to-nearest-even
+    return @intCast(rounded >> 16);
+}
 
 pub const HeapKind = enum(u8) {
     boxed_int,
@@ -122,11 +144,18 @@ pub const HeapKind = enum(u8) {
 };
 
 pub const is_cuda_host: bool = builtin.os.tag == .linux and builtin.cpu.arch != .wasm32;
+pub const is_metal_host: bool = switch (builtin.os.tag) {
+    .macos, .ios, .tvos, .visionos => builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64,
+    else => false,
+};
+pub const is_gpu_host: bool = is_cuda_host or is_metal_host;
 
 pub const GpuSyncFn = *const fn (*const DenseHeader) void;
 pub const GpuDropFn = *const fn (*const DenseHeader) void;
-pub var cuda_sync_fn: ?GpuSyncFn = null;
-pub var cuda_drop_fn: ?GpuDropFn = null;
+pub const GpuUnmapFn = *const fn ([*]u8) void;
+pub var gpu_sync_fn: ?GpuSyncFn = null;
+pub var gpu_drop_fn: ?GpuDropFn = null;
+pub var gpu_unmap_fn: ?GpuUnmapFn = null;
 
 pub const ArrayFlags = packed struct(u8) {
     asc: bool = false,
@@ -203,12 +232,12 @@ pub const DenseHeader = struct {
 
     pub inline fn payloadMut(self: *DenseHeader, comptime dt: DType) []dt.ElemType() {
         std.debug.assert(self.header.dtype == dt);
-        if (comptime is_cuda_host) {
+        if (comptime is_gpu_host) {
             if (self.header.flags.gpu_cached) {
                 if (self.header.flags.gpu_dirty) {
-                    if (cuda_sync_fn) |f| f(self);
+                    if (gpu_sync_fn) |f| f(self);
                 }
-                if (cuda_drop_fn) |f| f(self);
+                if (gpu_drop_fn) |f| f(self);
             }
         }
         const T = dt.ElemType();
@@ -219,9 +248,9 @@ pub const DenseHeader = struct {
 
     pub inline fn payloadConst(self: *const DenseHeader, comptime dt: DType) []const dt.ElemType() {
         std.debug.assert(self.header.dtype == dt);
-        if (comptime is_cuda_host) {
+        if (comptime is_gpu_host) {
             if (self.header.flags.gpu_dirty) {
-                if (cuda_sync_fn) |f| f(self);
+                if (gpu_sync_fn) |f| f(self);
             }
         }
         const T = dt.ElemType();
@@ -232,12 +261,12 @@ pub const DenseHeader = struct {
 
     pub inline fn payloadCapacityMut(self: *DenseHeader, comptime dt: DType) []dt.ElemType() {
         std.debug.assert(self.header.dtype == dt);
-        if (comptime is_cuda_host) {
+        if (comptime is_gpu_host) {
             if (self.header.flags.gpu_cached) {
                 if (self.header.flags.gpu_dirty) {
-                    if (cuda_sync_fn) |f| f(self);
+                    if (gpu_sync_fn) |f| f(self);
                 }
-                if (cuda_drop_fn) |f| f(self);
+                if (gpu_drop_fn) |f| f(self);
             }
         }
         const T = dt.ElemType();
@@ -735,9 +764,9 @@ pub const Heap = struct {
             },
             .dense_array => {
                 const dense: *DenseHeader = @fieldParentPtr("header", hdr);
-                if (comptime is_cuda_host) {
+                if (comptime is_gpu_host) {
                     if (dense.header.flags.gpu_cached) {
-                        if (cuda_drop_fn) |f| f(dense);
+                        if (gpu_drop_fn) |f| f(dense);
                     }
                 }
                 if (hdr.dtype == .val) {

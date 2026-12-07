@@ -521,7 +521,7 @@ pub fn nullForDType(heap: *Heap, dt: heap_mod.DType) KError!Value {
         .bit => Value.fromBool(false),
         .u8 => Value.char(' '),
         .i8, .i16, .i32, .i64 => heap.intValue(value_mod.int_null),
-        .f32, .f64 => Value.float(value_mod.floatNull()),
+        .f16, .bf16, .f32, .f64 => Value.float(value_mod.floatNull()),
         .sym => Value.sym(0),
         .val => array_mod.initDense(heap, .val, 0),
     };

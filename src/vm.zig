@@ -9,6 +9,7 @@ const table_mod = @import("table.zig");
 const verbs_mod = @import("verbs.zig");
 const adverbs_mod = @import("adverbs.zig");
 const kernels = @import("kernels.zig");
+const fusion_mod = @import("fusion.zig");
 const blas_mod = @import("blas.zig");
 const gpu_mod = @import("gpu.zig");
 const morsel_mod = @import("morsel.zig");
@@ -55,6 +56,7 @@ pub const Vm = struct {
     gpu: ?*gpu_mod.GpuContext = null,
     gpu_mode: gpu_mod.GpuMode = .off,
     gpu_tried_init: bool = false,
+    default_math_fns: [6]?*const anyopaque = @splat(null),
     globals: std.ArrayListUnmanaged(Value) = .empty,
     /// Keeps compiled chunks that define child closures alive across REPL turns.
     retained_codes: std.ArrayListUnmanaged(*Code) = .empty,
@@ -367,6 +369,16 @@ pub const Vm = struct {
             .fast_group_max => {
                 const inst = insts[pc];
                 const res = try self.evalFastGroupAgg(.max, frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_fused => {
+                const inst = insts[pc];
+                const plan = &code.fused_plans[inst.b];
+                const inputs = frame[inst.a .. inst.a + plan.num_inputs];
+                const res = try self.evalFastFused(plan, inputs);
                 self.writeReg(frame, inst.dst, res);
                 pc += 1;
                 try self.tick();
@@ -905,12 +917,12 @@ pub const Vm = struct {
                     }
                 }
                 if (lh.dtype == .f32 and rh.dtype == .f32) {
-                    const use_cuda_dot = (comptime gpu_mod.is_cuda) and
+                    const use_gpu_dot = (comptime gpu_mod.is_gpu_host) and
                         (lh.flags.gpu_cached or rh.flags.gpu_cached or
                             (self.gpu_mode == .metal and len >= 65_536) or
-                            len >= gpu_mod.default_unary_min_len) and
+                            ((comptime gpu_mod.is_cuda) and len >= gpu_mod.default_unary_min_len)) and
                         self.ensureGpu() != null;
-                    if (!use_cuda_dot) {
+                    if (!use_gpu_dot) {
                         if (array_mod.contiguousSlice(.f32, lh)) |la| {
                             if (array_mod.contiguousSlice(.f32, rh)) |rb| {
                                 return Value.float(@floatCast(blas_mod.dot(f32, la, rb)));
@@ -967,25 +979,14 @@ pub const Vm = struct {
         if (hdr.kind != .dense_array or hdr.dtype != .f32) return null;
         const ad: *const heap_mod.DenseHeader = @fieldParentPtr("header", hdr);
         if (ad.len == 0) return null;
-        if (comptime gpu_mod.is_cuda) {
-            if (hdr.flags.gpu_cached or (self.gpu_mode == .metal and ad.len >= 65_536) or ad.len >= gpu_mod.default_unary_min_len) {
-                if (self.ensureGpu()) |g| {
-                    if (g.reduceF32Resident(rop, ad, ad.len)) |res| {
-                        return Value.float32(res);
-                    }
-                }
-            }
-        } else if (comptime gpu_mod.is_metal) {
-            if (self.gpu_mode == .metal and ad.len >= 65_536) {
-                if (self.ensureGpu()) |g| {
-                    const a_nc: gpu_mod.NoCopySpan = .{
-                        .base = @constCast(ad.rawBytesConst()),
-                        .total_bytes = heap_mod.DenseHeader.allocTotalBytes(ad.cap_bytes),
-                        .offset = heap_mod.dense_payload_offset,
-                    };
-                    if (g.reduceF32NoCopy(rop, ad.payloadConst(.f32), a_nc)) |res| {
-                        return Value.float32(res);
-                    }
+        const eager_ok = if (comptime gpu_mod.is_metal)
+            (self.gpu_mode == .metal and ad.len >= 65_536)
+        else
+            ((self.gpu_mode == .metal and ad.len >= 65_536) or ad.len >= gpu_mod.default_unary_min_len);
+        if (hdr.flags.gpu_cached or eager_ok) {
+            if (self.ensureGpu()) |g| {
+                if (g.reduceF32Resident(rop, ad, ad.len)) |res| {
+                    return Value.float32(res);
                 }
             }
         }
@@ -1053,6 +1054,144 @@ pub const Vm = struct {
         const dval = Value.closurePtr(&derived.header);
         defer self.heap.release(dval);
         return adverbs_mod.evalAdverb(self, dval, .each, &.{indexed});
+    }
+
+    fn isDefaultMathGlobal(self: *const Vm, sym_id: u32, math_idx: usize) bool {
+        const expected = self.default_math_fns[math_idx] orelse return false;
+        const g = self.getGlobal(sym_id) orelse return false;
+        if ((g.raw & Value.tag_mask) != Value.closure_tag) return false;
+        const clos: *ClosureObj = @fieldParentPtr("header", g.asHeapHeader());
+        return clos.payload == .native and clos.payload.native.fn_ptr == expected;
+    }
+
+    fn evalFastFused(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []const Value) KError!Value {
+        if (plan.math_mask != 0) {
+            for (0..6) |mi| {
+                if ((plan.math_mask & fusion_mod.mathBit(@intCast(mi))) != 0) {
+                    if (!self.isDefaultMathGlobal(plan.math_syms[mi], mi)) {
+                        return self.evalFusedFallback(plan, inputs);
+                    }
+                }
+            }
+        }
+        const info = fusion_mod.analyzeInputs(plan, inputs) orelse {
+            return self.evalFusedFallback(plan, inputs);
+        };
+
+        // Fused GPU / TPU single-kernel resident async path (zero intermediate buffers!)
+        if (comptime gpu_mod.is_gpu_host) {
+            if (info.all_dense_f32 and info.len > 0) {
+                const eager_ok = if (comptime gpu_mod.is_metal)
+                    (self.gpu_mode == .metal and info.len >= 65_536) or
+                        (self.gpu_mode == .auto and ((plan.has_transcendental and info.len >= 1_048_576) or info.len >= 4_194_304))
+                else
+                    (self.gpu_mode == .metal and info.len >= 65_536) or (info.len >= gpu_mod.default_unary_min_len);
+                if (info.any_gpu_cached or eager_ok) {
+                    if (self.ensureGpu()) |g| {
+                        var out_dense: ?*heap_mod.DenseHeader = null;
+                        if (plan.reduce == .none) {
+                            const out_dims: ?[]const usize = if (info.is_2d) &[_]usize{ info.rows, info.cols } else null;
+                            out_dense = try self.heap.allocDense(.f32, info.len, out_dims);
+                        }
+                        errdefer if (out_dense) |od| self.heap.releaseHeader(&od.header);
+
+                        switch (g.evalFusedF32Resident(
+                            plan,
+                            info.denses[0..plan.num_inputs],
+                            info.scalars[0..plan.num_inputs],
+                            info.scalar_mask,
+                            info.bcast_axis0_mask,
+                            out_dense,
+                            info.len,
+                            info.rows,
+                            info.cols,
+                        )) {
+                            .array => return Value.obj(&out_dense.?.header),
+                            .scalar => |sv| return Value.float32(sv),
+                            .none => {
+                                if (out_dense) |od| self.heap.releaseHeader(&od.header);
+                            },
+                        }
+                    }
+                }
+            }
+        }
+
+        return fusion_mod.execCpuFused(self.heap, self.pool, plan, &info);
+    }
+
+    fn evalFusedFallbackNode(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []const Value, ni: u8) KError!Value {
+        const node = plan.nodes[ni];
+        switch (node.op) {
+            .input => return self.heap.retain(inputs[node.a]),
+            .const_f64 => {
+                const ci: u4 = @intCast(node.a);
+                const c = plan.consts[node.a];
+                if ((plan.const_is_int & (@as(u16, 1) << ci)) != 0) {
+                    return Value.inlineInt(@intFromFloat(c));
+                }
+                if ((plan.const_is_f32 & (@as(u16, 1) << ci)) != 0) {
+                    return Value.float32(@floatCast(c));
+                }
+                return Value.float(c);
+            },
+            .add, .sub, .mul, .div, .min, .max => {
+                // Preserve exact K right-to-left evaluation order!
+                const rhs = try self.evalFusedFallbackNode(plan, inputs, node.b);
+                defer self.heap.release(rhs);
+                const lhs = try self.evalFusedFallbackNode(plan, inputs, node.a);
+                defer self.heap.release(lhs);
+                const verb: VerbKind = switch (node.op) {
+                    .add => .plus,
+                    .sub => .minus,
+                    .mul => .star,
+                    .div => .percent,
+                    .min => .amp,
+                    .max => .pipe,
+                    else => unreachable,
+                };
+                return self.evalDyad(verb, lhs, rhs);
+            },
+            .neg => {
+                const rhs = try self.evalFusedFallbackNode(plan, inputs, node.a);
+                defer self.heap.release(rhs);
+                return self.evalMonad(.minus, rhs);
+            },
+            .sqrt => {
+                const rhs = try self.evalFusedFallbackNode(plan, inputs, node.a);
+                defer self.heap.release(rhs);
+                if (node.b == 0) return self.evalMonad(.percent, rhs);
+                const fn_val = self.getGlobal(plan.math_syms[5]) orelse return error.Name;
+                return self.callValue(fn_val, &.{rhs});
+            },
+            .exp, .log, .sin, .cos, .tanh => {
+                const rhs = try self.evalFusedFallbackNode(plan, inputs, node.a);
+                defer self.heap.release(rhs);
+                const mi: usize = switch (node.op) {
+                    .exp => 0,
+                    .log => 1,
+                    .sin => 2,
+                    .cos => 3,
+                    .tanh => 4,
+                    else => unreachable,
+                };
+                const fn_val = self.getGlobal(plan.math_syms[mi]) orelse return error.Name;
+                return self.callValue(fn_val, &.{rhs});
+            },
+        }
+    }
+
+    fn evalFusedFallback(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []const Value) KError!Value {
+        const root_val = try self.evalFusedFallbackNode(plan, inputs, plan.node_count - 1);
+        if (plan.reduce == .none) return root_val;
+        defer self.heap.release(root_val);
+        const fop: FastAdverbOp = switch (plan.reduce) {
+            .sum => .sum_over,
+            .min => .min_over,
+            .max => .max_over,
+            .none => unreachable,
+        };
+        return self.evalFastAdverb1(fop, root_val);
     }
 
     inline fn evalMonad(self: *Vm, verb: VerbKind, rhs: Value) KError!Value {
