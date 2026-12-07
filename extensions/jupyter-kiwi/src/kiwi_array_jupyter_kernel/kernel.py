@@ -8,27 +8,39 @@ from typing import Any
 from ipykernel.kernelbase import Kernel
 
 from . import __version__
-from .binding import DEVICE_ENV_VAR, LIB_ENV_VAR, KiwiSession
+from .binding import DEVICE_ENV_VAR, LIB_ENV_VAR, Session
 from .execution import CellExecutionError, CellOutput, execute_cell, simple_is_complete
 
 SYMBOL_DOCS = {
+    "date": "date[y;m;d] returns civil days since 2000-01-01 (K2000 epoch).",
     "exp": "exp[x] applies the elementwise exponential.",
-    "fromcsv": "fromcsv[s] parses a CSV string into a typed Kiwi table.",
+    "fromcsv": "fromcsv[s] parses an RFC-4180 CSV string into a typed Kiwi table.",
+    "fromipc": "fromipc[bytes] decodes an Arrow IPC file (Feather v2) or stream into a Kiwi table.",
+    "fromjson": "fromjson[s] parses a JSON string into Kiwi dicts, arrays, and scalars.",
+    "fromparquet": "fromparquet[bytes] or fromparquet[cols;bytes] decodes an Apache Parquet buffer into a Kiwi table.",
     "log": "log[x] applies the elementwise natural logarithm.",
-    "matmul": "matmul[a;b] multiplies two 2D float matrices (Accelerate/OpenBLAS/Metal/CUDA).",
+    "matmul": "matmul[a;b] performs 2D or batched 3D/4D float GEMM (CPU/Metal/CUDA/ROCm/TPU).",
+    "read": "read[path] reads a file (or \"-\" for stdin) into a byte/string vector.",
+    "readparquet": "readparquet[path] or readparquet[path;cols] reads a Parquet file directly via pread (column projection skips unread columns).",
+    "reshape": "reshape[dims;x] returns a zero-copy N-D tensor view with shape `dims`.",
     "sin": "sin[x] applies the elementwise sine.",
+    "cos": "cos[x] applies the elementwise cosine.",
     "sqrt": "sqrt[x] applies the elementwise square root.",
     "tanh": "tanh[x] applies the elementwise hyperbolic tangent.",
+    "tocsv": "tocsv[tbl] serializes a Kiwi table into an RFC-4180 CSV string.",
+    "toipc": "toipc[tbl] serializes a Kiwi table into an Arrow IPC stream byte vector.",
+    "tojson": "tojson[x] serializes a Kiwi value (table, dict, array, scalar) into JSON.",
+    "write": "write[path;bytes] writes a byte/string vector to disk and returns bytes written.",
 }
-COMPLETION_WORDS = tuple(SYMBOL_DOCS)
+COMPLETION_WORDS = tuple(sorted(SYMBOL_DOCS))
 
 
 class KiwiKernel(Kernel):
     implementation = "kiwi-array-jupyter"
     implementation_version = __version__
     language = "kiwi"
-    language_version = "0.2"
-    banner = "Kiwi 0.2 kernel"
+    language_version = __version__
+    banner = f"Kiwi {__version__} kernel"
     language_info = {
         "name": "kiwi",
         "mimetype": "text/x-kiwi",
@@ -40,7 +52,7 @@ class KiwiKernel(Kernel):
         super().__init__(**kwargs)
         device = os.environ.get(DEVICE_ENV_VAR, "auto")
         library_path = os.environ.get(LIB_ENV_VAR)
-        self._session = KiwiSession(device=device, library_path=library_path)
+        self._session = Session(device=device, library_path=library_path)
 
     def do_execute(
         self,
@@ -172,6 +184,9 @@ def _symbol_at_cursor(code: str, cursor_pos: int) -> str | None:
 def _display_data_for_output(output: CellOutput) -> dict[str, Any]:
     data: dict[str, Any] = {"text/plain": output.text}
     if output.display_mime is None or output.display_data is None:
+        return data
+    if output.display_mime == "text/html":
+        data["text/html"] = output.display_data
         return data
     try:
         data[output.display_mime] = json.loads(output.display_data)

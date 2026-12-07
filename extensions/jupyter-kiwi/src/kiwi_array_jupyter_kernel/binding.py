@@ -34,9 +34,9 @@ def experiment_root() -> Path:
 try:
     from kiwi_array.bridge import (
         STATUS_NAMES,
-        KiwiBridgeError,
-        KiwiEvalResult,
-        KiwiSession as _BaseKiwiSession,
+        BridgeError,
+        EvalResult,
+        Session as _BaseSession,
         find_library_path as _pkg_find_library_path,
         platform_library_name,
     )
@@ -46,9 +46,9 @@ except ImportError:
         sys.path.insert(0, str(_V2_PY))
     from kiwi_array.bridge import (  # noqa: E402
         STATUS_NAMES,
-        KiwiBridgeError,
-        KiwiEvalResult,
-        KiwiSession as _BaseKiwiSession,
+        BridgeError,
+        EvalResult,
+        Session as _BaseSession,
         find_library_path as _pkg_find_library_path,
         platform_library_name,
     )
@@ -99,18 +99,18 @@ def find_library_path(path: Optional[str | Path] = None) -> Path:
         raise FileNotFoundError(f"Kiwi bridge library not found at {p}")
     try:
         return _pkg_find_library_path()
-    except KiwiBridgeError:
+    except BridgeError:
         pass
     candidate = v2_library_path()
     if candidate.is_file():
         return candidate
     raise FileNotFoundError(
-        f"Kiwi v2 bridge library not found. Install `kiwi-array>=0.5.0` or build it with "
+        f"Kiwi v2 bridge library not found. Install `kiwi-array>=0.5.8` or build it with "
         f"`make build-v2-bridge` from {v2_root()}."
     )
 
 
-class KiwiSession(_BaseKiwiSession):
+class Session(_BaseSession):
     def __init__(
         self,
         device: str = "auto",
@@ -125,9 +125,9 @@ __all__ = [
     "LIB_ENV_VAR",
     "STATUS_NAMES",
     "V2_LIB_ENV_VAR",
-    "KiwiBridgeError",
-    "KiwiEvalResult",
-    "KiwiSession",
+    "BridgeError",
+    "EvalResult",
+    "Session",
     "build_bridge",
     "experiment_root",
     "find_library_path",

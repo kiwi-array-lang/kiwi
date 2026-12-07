@@ -21,6 +21,9 @@ pub const table = @import("table.zig");
 pub const verbs = @import("verbs.zig");
 pub const adverbs = @import("adverbs.zig");
 pub const session = @import("session.zig");
+pub const arrow = @import("arrow.zig");
+pub const ipc = @import("ipc.zig");
+pub const parquet = @import("parquet.zig");
 pub const repl_eval = @import("repl_eval.zig");
 
 pub const AccountingAllocator = accounting_allocator.AccountingAllocator;

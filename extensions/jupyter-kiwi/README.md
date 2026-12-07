@@ -15,13 +15,14 @@ pip install kiwi-array-jupyter
 kiwi-array-jupyter-install --user
 ```
 
-Installing `kiwi-array-jupyter` automatically pulls in `kiwi-array>=0.5.0`, which bundles the self-contained native `libkiwi_bridge` library and `kiwi` CLI (~600 KB). No separate backend packages are required.
+Installing `kiwi-array-jupyter` automatically pulls in `kiwi-array>=0.6.0`, which bundles the self-contained native `libkiwi_bridge` library and `kiwi` CLI (~1.0 MB). No separate backend packages are required.
 
 ## Features
 
 - Stateful execution across cells with balanced multiline statement grouping.
 - Assignments suppress output; echoed results render in the notebook.
-- Vega-Lite JSON specs (`` `j@... ``) emit `application/vnd.vegalite.v5+json` display bundles.
+- Rich `text/html` table previews and Vega-Lite JSON specs (`` `j@... ``) emitting `application/vnd.vegalite.v5+json` display bundles.
+- Built-in Parquet (`readparquet`/`fromparquet`), Arrow IPC (`fromipc`/`toipc`), CSV, JSON, and file I/O.
 - Built-in completion, `inspect`, and delimiter-aware `is_complete`.
 - Set `KIWI_JUPYTER_DEVICE=cpu|gpu|auto` or `KIWI_BRIDGE_LIB=/path/to/libkiwi_bridge.*` to override runtime settings.
 

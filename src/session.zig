@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const lexer = @import("lexer.zig");
 const value_mod = @import("value.zig");
 const heap_mod = @import("heap.zig");
@@ -9,8 +10,11 @@ const morsel_mod = @import("morsel.zig");
 const gpu_mod = @import("gpu.zig");
 const compile_mod = @import("compile.zig");
 const vm_mod = @import("vm.zig");
+const verbs_mod = @import("verbs.zig");
 const table_mod = @import("table.zig");
 const render_mod = @import("render.zig");
+const ipc_mod = @import("ipc.zig");
+const parquet_mod = @import("parquet.zig");
 const accounting = @import("accounting_allocator.zig");
 
 const Value = value_mod.Value;
@@ -124,7 +128,17 @@ pub const Session = struct {
         try self.registerNative("reshape", nativeReshape, null, 2);
         try self.registerNative("date", nativeCivilDate, null, 3);
         try self.registerNative("fromcsv", nativeFromCsv, null, 1);
+        try self.registerNative("tocsv", nativeToCsv, null, 1);
         try self.registerNative("fromjson", nativeFromJson, null, 1);
+        try self.registerNative("tojson", nativeToJson, null, 1);
+        try self.registerNative("fromipc", nativeFromIpc, @ptrCast(self), 1);
+        try self.registerNative("toipc", nativeToIpc, @ptrCast(self), 1);
+        try self.registerNative("fromparquet", nativeFromParquet, @ptrCast(self), 1);
+        if (comptime builtin.os.tag != .freestanding) {
+            try self.registerNative("read", nativeRead, null, 1);
+            try self.registerNative("write", nativeWrite, null, 2);
+            try self.registerNative("readparquet", nativeReadParquet, @ptrCast(self), 1);
+        }
     }
 };
 
@@ -381,68 +395,583 @@ fn nativeCivilDate(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     return vm.heap.intValue(days_k2000);
 }
 
-/// Pure-Zig zero-dep CSV parser: `fromcsv "a,b\n1,2\n3,4"` -> `TableObj` with auto-typed columns!
+/// Native file/stdin reader: `read "path"` (or `read "-"` for stdin) -> `u8` byte/string vector.
+fn nativeRead(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
+    if (args.len != 1) return error.Arity;
+    var single_char: [1]u8 = undefined;
+    var dense_path: ?*DenseHeader = null;
+    defer if (dense_path) |d| vm.heap.releaseHeader(&d.header);
+    const path: []const u8 = if (args[0].isChar()) blk: {
+        single_char[0] = args[0].asChar();
+        break :blk &single_char;
+    } else if (table_mod.isArray(args[0]) and args[0].asObj().dtype == .u8) blk: {
+        const d = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
+        dense_path = d;
+        break :blk d.payloadConst(.u8);
+    } else return error.Type;
+    if (path.len == 0) return error.Domain;
+
+    if (std.mem.eql(u8, path, "-")) {
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(vm.allocator);
+        const chunk = try vm.allocator.alloc(u8, 262144);
+        defer vm.allocator.free(chunk);
+        while (true) {
+            const n = std.c.read(std.c.STDIN_FILENO, chunk.ptr, chunk.len);
+            if (n < 0) return error.Internal;
+            if (n == 0) break;
+            try buf.appendSlice(vm.allocator, chunk[0..@intCast(n)]);
+        }
+        return array_mod.fromSlice(vm.heap, .u8, buf.items);
+    } else {
+        const path_z = try vm.allocator.alloc(u8, path.len + 1);
+        defer vm.allocator.free(path_z);
+        @memcpy(path_z[0..path.len], path);
+        path_z[path.len] = 0;
+        const f = std.c.fopen(@ptrCast(path_z.ptr), "rb") orelse return error.Domain;
+        defer _ = std.c.fclose(f);
+
+        // Fast path for seekable regular files: allocate exact target DenseHeader(.u8) once and fread directly!
+        const stdio_seek = struct {
+            extern "c" fn fseek(stream: *std.c.FILE, offset: c_long, whence: c_int) c_int;
+            extern "c" fn ftell(stream: *std.c.FILE) c_long;
+        };
+        if (stdio_seek.fseek(f, 0, std.c.SEEK.END) == 0) {
+            const end_pos = stdio_seek.ftell(f);
+            if (end_pos >= 0 and stdio_seek.fseek(f, 0, std.c.SEEK.SET) == 0) {
+                const sz: usize = @intCast(end_pos);
+                const out = try array_mod.initDense(vm.heap, .u8, sz);
+                errdefer vm.heap.release(out);
+                const dense: *DenseHeader = @fieldParentPtr("header", out.asObj());
+                const dst = dense.payloadMut(.u8);
+                var got: usize = 0;
+                while (got < sz) {
+                    const n = std.c.fread(dst.ptr + got, 1, sz - got, f);
+                    if (n == 0) break;
+                    got += n;
+                }
+                dense.len = got;
+                return out;
+            }
+            _ = stdio_seek.fseek(f, 0, std.c.SEEK.SET);
+        }
+
+        var buf: std.ArrayListUnmanaged(u8) = .empty;
+        defer buf.deinit(vm.allocator);
+        const chunk = try vm.allocator.alloc(u8, 262144);
+        defer vm.allocator.free(chunk);
+        while (true) {
+            const n = std.c.fread(chunk.ptr, 1, chunk.len, f);
+            if (n == 0) break;
+            try buf.appendSlice(vm.allocator, chunk[0..n]);
+        }
+        return array_mod.fromSlice(vm.heap, .u8, buf.items);
+    }
+}
+
+/// Native file/stdout writer: `write["path"; bytes]` (or `write["-"; bytes]` for stdout) -> byte count.
+fn nativeWrite(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
+    if (args.len != 2) return error.Arity;
+    var single_path: [1]u8 = undefined;
+    var dense_path: ?*DenseHeader = null;
+    defer if (dense_path) |d| vm.heap.releaseHeader(&d.header);
+    const path: []const u8 = if (args[0].isChar()) blk: {
+        single_path[0] = args[0].asChar();
+        break :blk &single_path;
+    } else if (table_mod.isArray(args[0]) and args[0].asObj().dtype == .u8) blk: {
+        const d = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
+        dense_path = d;
+        break :blk d.payloadConst(.u8);
+    } else return error.Type;
+    if (path.len == 0) return error.Domain;
+
+    var single_data: [1]u8 = undefined;
+    var dense_data: ?*DenseHeader = null;
+    defer if (dense_data) |d| vm.heap.releaseHeader(&d.header);
+    const data: []const u8 = if (args[1].isChar()) blk: {
+        single_data[0] = args[1].asChar();
+        break :blk &single_data;
+    } else if (table_mod.isArray(args[1]) and args[1].asObj().dtype == .u8) blk: {
+        const d = try array_mod.ensureDense(vm.heap, @constCast(args[1].asObj()));
+        dense_data = d;
+        break :blk d.payloadConst(.u8);
+    } else return error.Type;
+
+    if (std.mem.eql(u8, path, "-")) {
+        var off: usize = 0;
+        while (off < data.len) {
+            const n = std.c.write(std.c.STDOUT_FILENO, data.ptr + off, data.len - off);
+            if (n <= 0) return error.Internal;
+            off += @intCast(n);
+        }
+    } else {
+        const path_z = try vm.allocator.alloc(u8, path.len + 1);
+        defer vm.allocator.free(path_z);
+        @memcpy(path_z[0..path.len], path);
+        path_z[path.len] = 0;
+        const f = std.c.fopen(@ptrCast(path_z.ptr), "wb") orelse return error.Domain;
+        defer _ = std.c.fclose(f);
+        if (data.len > 0) {
+            const written = std.c.fwrite(data.ptr, 1, data.len, f);
+            if (written != data.len) return error.Internal;
+        }
+    }
+    return vm.heap.intValue(@intCast(data.len));
+}
+
+const CsvCellSpan = struct {
+    start: usize,
+    end: usize,
+    quoted: bool,
+};
+
+fn nextCsvRow(
+    alloc: std.mem.Allocator,
+    text: []const u8,
+    pos: *usize,
+    out_cells: *std.ArrayListUnmanaged(CsvCellSpan),
+) KError!bool {
+    out_cells.clearRetainingCapacity();
+    while (pos.* < text.len and (text[pos.*] == '\r' or text[pos.*] == '\n')) : (pos.* += 1) {}
+    if (pos.* >= text.len) return false;
+
+    while (true) {
+        if (pos.* < text.len and text[pos.*] == '"') {
+            pos.* += 1;
+            const start = pos.*;
+            while (pos.* < text.len) {
+                if (text[pos.*] == '"') {
+                    if (pos.* + 1 < text.len and text[pos.* + 1] == '"') {
+                        pos.* += 2;
+                        continue;
+                    }
+                    break;
+                }
+                pos.* += 1;
+            }
+            const end = pos.*;
+            if (pos.* < text.len and text[pos.*] == '"') pos.* += 1;
+            try out_cells.append(alloc, .{ .start = start, .end = end, .quoted = true });
+            while (pos.* < text.len and (text[pos.*] == ' ' or text[pos.*] == '\t')) : (pos.* += 1) {}
+            if (pos.* < text.len and text[pos.*] == ',') {
+                pos.* += 1;
+                continue;
+            }
+        } else {
+            const start = pos.*;
+            while (pos.* < text.len and text[pos.*] != ',' and text[pos.*] != '\n' and text[pos.*] != '\r') : (pos.* += 1) {}
+            const end = pos.*;
+            try out_cells.append(alloc, .{ .start = start, .end = end, .quoted = false });
+            if (pos.* < text.len and text[pos.*] == ',') {
+                pos.* += 1;
+                continue;
+            }
+        }
+        if (pos.* < text.len and text[pos.*] == '\r') pos.* += 1;
+        if (pos.* < text.len and text[pos.*] == '\n') pos.* += 1;
+        return true;
+    }
+}
+
+fn unescapeCsvField(alloc: std.mem.Allocator, raw: []const u8, quoted: bool, scratch: *std.ArrayListUnmanaged(u8)) KError![]const u8 {
+    if (!quoted) return std.mem.trim(u8, raw, " \t");
+    if (std.mem.indexOf(u8, raw, "\"\"") == null) return raw;
+    scratch.clearRetainingCapacity();
+    var i: usize = 0;
+    while (i < raw.len) {
+        if (raw[i] == '"' and i + 1 < raw.len and raw[i + 1] == '"') {
+            try scratch.append(alloc, '"');
+            i += 2;
+        } else {
+            try scratch.append(alloc, raw[i]);
+            i += 1;
+        }
+    }
+    return scratch.items;
+}
+
+const CsvColKind = enum(u8) { empty, int, float, str };
+
+/// Pure-Zig zero-dep RFC-4180 CSV parser: `fromcsv "a,b\n1,2\n3,4"` -> `TableObj` with directly typed columns.
 fn nativeFromCsv(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     if (args.len != 1 or !table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
     const heap = vm.heap;
+    const alloc = vm.allocator;
     const dense = try array_mod.ensureDense(heap, @constCast(args[0].asObj()));
     defer heap.releaseHeader(&dense.header);
-    const text = std.mem.trim(u8, dense.payloadConst(.u8), "\r\n");
+    const text = std.mem.trimEnd(u8, dense.payloadConst(.u8), "\r\n");
     if (text.len == 0) return error.Domain;
 
-    var line_it = std.mem.splitScalar(u8, text, '\n');
-    const header_line = std.mem.trimEnd(u8, line_it.next() orelse return error.Domain, "\r");
-    var col_names: std.ArrayListUnmanaged(u32) = .empty;
-    defer col_names.deinit(vm.allocator);
+    var pos: usize = 0;
+    var row_cells: std.ArrayListUnmanaged(CsvCellSpan) = .empty;
+    defer row_cells.deinit(alloc);
+    var scratch: std.ArrayListUnmanaged(u8) = .empty;
+    defer scratch.deinit(alloc);
 
-    var hdr_it = std.mem.splitScalar(u8, header_line, ',');
-    while (hdr_it.next()) |raw_col| {
-        const name = std.mem.trim(u8, raw_col, " \t\"");
-        try col_names.append(vm.allocator, try vm.symbols.intern(name));
-    }
-    const ncols = col_names.items.len;
+    if (!try nextCsvRow(alloc, text, &pos, &row_cells)) return error.Domain;
+    const ncols = row_cells.items.len;
     if (ncols == 0) return error.Domain;
 
-    var cols = try vm.allocator.alloc(std.ArrayListUnmanaged(Value), ncols);
-    defer {
-        for (cols) |*c| {
-            for (c.items) |v| heap.release(v);
-            c.deinit(vm.allocator);
-        }
-        vm.allocator.free(cols);
+    var col_names: std.ArrayListUnmanaged(u32) = .empty;
+    defer col_names.deinit(alloc);
+    try col_names.ensureTotalCapacity(alloc, ncols);
+    for (row_cells.items) |span| {
+        const name = try @call(.never_inline, unescapeCsvField, .{ alloc, text[span.start..span.end], span.quoted, &scratch });
+        col_names.appendAssumeCapacity(try vm.symbols.intern(name));
     }
-    for (cols) |*c| c.* = .empty;
 
-    while (line_it.next()) |raw_line| {
-        const line = std.mem.trimEnd(u8, raw_line, "\r");
-        if (line.len == 0) continue;
-        var cell_it = std.mem.splitScalar(u8, line, ',');
+    // Pass 1: parse all row cell spans and infer each column's tightest dtype in one flat buffer.
+    var kinds = try alloc.alloc(CsvColKind, ncols);
+    defer alloc.free(kinds);
+    @memset(kinds, .empty);
+    var fits_i32 = try alloc.alloc(bool, ncols);
+    defer alloc.free(fits_i32);
+    @memset(fits_i32, true);
+
+    var all_cells: std.ArrayListUnmanaged(CsvCellSpan) = .empty;
+    defer all_cells.deinit(alloc);
+    var nrows: usize = 0;
+
+    while (try nextCsvRow(alloc, text, &pos, &row_cells)) {
+        nrows += 1;
         for (0..ncols) |c| {
-            const raw_cell = std.mem.trim(u8, cell_it.next() orelse "", " \t");
-            const val: Value = if (std.fmt.parseInt(i64, raw_cell, 10)) |iv|
-                try heap.intValue(iv)
-            else |_| if (std.fmt.parseFloat(f64, raw_cell)) |fv|
-                Value.float(fv)
-            else |_|
-                try array_mod.fromSlice(heap, .u8, std.mem.trim(u8, raw_cell, "\""));
-            try cols[c].append(vm.allocator, val);
+            const span: CsvCellSpan = if (c < row_cells.items.len)
+                row_cells.items[c]
+            else
+                .{ .start = 0, .end = 0, .quoted = false };
+            try all_cells.append(alloc, span);
+            if (kinds[c] == .str) continue;
+            const field = try @call(.never_inline, unescapeCsvField, .{ alloc, text[span.start..span.end], span.quoted, &scratch });
+            if (field.len == 0) {
+                fits_i32[c] = false;
+                continue;
+            }
+            if (span.quoted) {
+                kinds[c] = .str;
+                continue;
+            }
+            if (kinds[c] == .empty or kinds[c] == .int) {
+                if (std.fmt.parseInt(i64, field, 10)) |iv| {
+                    kinds[c] = .int;
+                    if (iv < std.math.minInt(i32) + 1 or iv > std.math.maxInt(i32)) fits_i32[c] = false;
+                    continue;
+                } else |_| {}
+            }
+            if (std.fmt.parseFloat(f64, field)) |_| {
+                kinds[c] = .float;
+            } else |_| {
+                kinds[c] = .str;
+            }
         }
     }
 
+    // Pass 2: directly build typed dense columns (zero per-cell Value boxing for numeric columns!).
     const keys = try array_mod.fromSlice(heap, .sym, col_names.items);
     defer heap.release(keys);
     const vals = try array_mod.initDense(heap, .val, ncols);
     defer heap.release(vals);
     const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals.asObj())).payloadMut(.val);
     @memset(vslots, Value.nil());
+
     for (0..ncols) |c| {
-        const col_list = try array_mod.initDense(heap, .val, cols[c].items.len);
-        const cslots = @as(*DenseHeader, @fieldParentPtr("header", col_list.asObj())).payloadMut(.val);
-        for (cols[c].items, cslots) |v, *d| d.* = heap.retain(v);
-        vslots[c] = try table_mod.tightenList(heap, col_list);
+        switch (kinds[c]) {
+            .int => {
+                if (fits_i32[c]) {
+                    const col = try array_mod.initDense(heap, .i32, nrows);
+                    errdefer heap.release(col);
+                    const dst = @as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.i32);
+                    for (0..nrows) |r| {
+                        const sp = all_cells.items[r * ncols + c];
+                        const field = try unescapeCsvField(alloc, text[sp.start..sp.end], sp.quoted, &scratch);
+                        dst[r] = if (field.len == 0) std.math.minInt(i32) else @intCast(std.fmt.parseInt(i64, field, 10) catch 0);
+                    }
+                    vslots[c] = col;
+                } else {
+                    const col = try array_mod.initDense(heap, .i64, nrows);
+                    errdefer heap.release(col);
+                    const dst = @as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.i64);
+                    for (0..nrows) |r| {
+                        const sp = all_cells.items[r * ncols + c];
+                        const field = try unescapeCsvField(alloc, text[sp.start..sp.end], sp.quoted, &scratch);
+                        dst[r] = if (field.len == 0) value_mod.int_null else (std.fmt.parseInt(i64, field, 10) catch value_mod.int_null);
+                    }
+                    vslots[c] = col;
+                }
+            },
+            .float => {
+                const col = try array_mod.initDense(heap, .f64, nrows);
+                errdefer heap.release(col);
+                const dst = @as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.f64);
+                for (0..nrows) |r| {
+                    const sp = all_cells.items[r * ncols + c];
+                    const field = try unescapeCsvField(alloc, text[sp.start..sp.end], sp.quoted, &scratch);
+                    dst[r] = if (field.len == 0) value_mod.floatNull() else (std.fmt.parseFloat(f64, field) catch value_mod.floatNull());
+                }
+                vslots[c] = col;
+            },
+            .empty, .str => {
+                const col = try array_mod.initDense(heap, .val, nrows);
+                errdefer heap.release(col);
+                const dst = @as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.val);
+                @memset(dst, Value.nil());
+                for (0..nrows) |r| {
+                    const sp = all_cells.items[r * ncols + c];
+                    const field = try unescapeCsvField(alloc, text[sp.start..sp.end], sp.quoted, &scratch);
+                    dst[r] = try array_mod.fromSlice(heap, .u8, field);
+                }
+                vslots[c] = col;
+            },
+        }
     }
+
     const tbl = try heap.allocTable(keys, vals);
     return Value.obj(&tbl.header);
+}
+
+fn writeCsvField(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), bytes: []const u8) KError!void {
+    var needs_quote = false;
+    for (bytes) |b| {
+        if (b == ',' or b == '"' or b == '\n' or b == '\r') {
+            needs_quote = true;
+            break;
+        }
+    }
+    if (!needs_quote) {
+        try out.appendSlice(alloc, bytes);
+        return;
+    }
+    try out.append(alloc, '"');
+    for (bytes) |b| {
+        if (b == '"') try out.append(alloc, '"');
+        try out.append(alloc, b);
+    }
+    try out.append(alloc, '"');
+}
+
+/// Pure-Zig zero-dep RFC-4180 CSV serializer: `tocsv[table]` -> `u8` string.
+fn nativeToCsv(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (args.len != 1 or !args[0].isObj()) return error.Type;
+    const heap = vm.heap;
+    const alloc = vm.allocator;
+    const hdr = args[0].asObj();
+    var owned_tbl: ?Value = null;
+    defer if (owned_tbl) |v| heap.release(v);
+
+    const tbl: *const heap_mod.TableObj = switch (hdr.kind) {
+        .table => @fieldParentPtr("header", hdr),
+        .dict => blk: {
+            const tv = try table_mod.dictToTable(heap, @fieldParentPtr("header", hdr));
+            owned_tbl = tv;
+            break :blk @fieldParentPtr("header", tv.asObj());
+        },
+        else => return error.Type,
+    };
+
+    const kh = tbl.columns.asObj();
+    const vh = tbl.values.asObj();
+    const ncols = array_mod.arrayLen(kh);
+    const nrows = table_mod.tableRowCount(tbl);
+
+    var out: std.ArrayListUnmanaged(u8) = .empty;
+    defer out.deinit(alloc);
+
+    for (0..ncols) |c| {
+        if (c > 0) try out.append(alloc, ',');
+        const k = try array_mod.getElement(heap, kh, c);
+        defer heap.release(k);
+        if (k.isSym()) {
+            try writeCsvField(alloc, &out, vm.symbols.nameOf(k.asSym()));
+        } else {
+            const ks = try render_mod.formatValue(alloc, heap, vm.symbols, k);
+            defer alloc.free(ks);
+            try writeCsvField(alloc, &out, ks);
+        }
+    }
+    try out.append(alloc, '\n');
+
+    var cols = try alloc.alloc(Value, ncols);
+    defer {
+        for (cols) |cv| heap.release(cv);
+        alloc.free(cols);
+    }
+    @memset(cols, Value.nil());
+    for (0..ncols) |c| {
+        cols[c] = try array_mod.getElement(heap, vh, c);
+    }
+
+    var num_buf: [64]u8 = undefined;
+    for (0..nrows) |r| {
+        for (0..ncols) |c| {
+            if (c > 0) try out.append(alloc, ',');
+            const cell = try array_mod.getElement(heap, cols[c].asObj(), r);
+            defer heap.release(cell);
+            switch (cell.tag()) {
+                .nil => {},
+                .bool => try out.append(alloc, if (cell.asBool()) '1' else '0'),
+                .char => try writeCsvField(alloc, &out, &.{cell.asChar()}),
+                .sym => try writeCsvField(alloc, &out, vm.symbols.nameOf(cell.asSym())),
+                .int => {
+                    const iv = cell.asInt();
+                    if (iv != value_mod.int_null) {
+                        const s = std.fmt.bufPrint(&num_buf, "{d}", .{iv}) catch unreachable;
+                        try out.appendSlice(alloc, s);
+                    }
+                },
+                .float, .float32 => {
+                    const fv = cell.asFloat();
+                    if (std.math.isFinite(fv)) {
+                        const s = std.fmt.bufPrint(&num_buf, "{d}", .{fv}) catch unreachable;
+                        try out.appendSlice(alloc, s);
+                    }
+                },
+                .obj => {
+                    const ch = cell.asObj();
+                    if (ch.dtype == .u8 and (ch.kind == .dense_array or ch.kind == .strided_view)) {
+                        const cd = try array_mod.ensureDense(heap, @constCast(ch));
+                        defer heap.releaseHeader(&cd.header);
+                        try writeCsvField(alloc, &out, cd.payloadConst(.u8));
+                    } else {
+                        const s = try render_mod.formatValue(alloc, heap, vm.symbols, cell);
+                        defer alloc.free(s);
+                        try writeCsvField(alloc, &out, s);
+                    }
+                },
+                else => {},
+            }
+        }
+        try out.append(alloc, '\n');
+    }
+    return array_mod.fromSlice(heap, .u8, out.items);
+}
+
+/// Pure-Zig zero-dep JSON serializer: `tojson[val]` -> `u8` JSON string (reuses `` `j@x ``).
+fn nativeToJson(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (args.len != 1) return error.Arity;
+    return verbs_mod.encodeJsonValue(vm, args[0]);
+}
+
+/// Pure-Zig zero-dep Arrow IPC (Feather v2 file & stream) reader: `fromipc bytes` -> `TableObj`.
+fn nativeFromIpc(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (args.len != 1 or !table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    const dense = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
+    defer vm.heap.releaseHeader(&dense.header);
+    return @call(.never_inline, ipc_mod.decodeIpc, .{ sess, dense.payloadConst(.u8) });
+}
+
+/// Pure-Zig zero-dep Arrow IPC stream writer: `toipc table` -> `u8` bytes.
+fn nativeToIpc(ctx: ?*anyopaque, _: *Vm, args: []const Value) KError!Value {
+    if (args.len != 1) return error.Arity;
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    return @call(.never_inline, ipc_mod.encodeIpcStream, .{ sess, args[0] });
+}
+
+/// Extracts a list of column-name slices from a K symbol, symbol vector, string, or list of strings/symbols.
+fn extractColNames(
+    alloc: std.mem.Allocator,
+    vm: *Vm,
+    val: Value,
+    owned_bufs: *std.ArrayListUnmanaged([]u8),
+) KError![]const []const u8 {
+    var names: std.ArrayListUnmanaged([]const u8) = .empty;
+    errdefer names.deinit(alloc);
+    if (val.isSym()) {
+        try names.append(alloc, vm.symbols.nameOf(val.asSym()));
+        return names.toOwnedSlice(alloc);
+    }
+    if (table_mod.isArray(val)) {
+        const hdr = val.asObj();
+        const len = array_mod.arrayLen(hdr);
+        if (hdr.dtype == .sym) {
+            try names.ensureTotalCapacity(alloc, len);
+            for (0..len) |i| {
+                const e = try array_mod.getElement(vm.heap, hdr, i);
+                defer vm.heap.release(e);
+                names.appendAssumeCapacity(vm.symbols.nameOf(e.asSym()));
+            }
+            return names.toOwnedSlice(alloc);
+        }
+        if (hdr.dtype == .u8) {
+            const d = try array_mod.ensureDense(vm.heap, @constCast(hdr));
+            defer vm.heap.releaseHeader(&d.header);
+            const copy = try alloc.dupe(u8, d.payloadConst(.u8));
+            errdefer alloc.free(copy);
+            try owned_bufs.append(alloc, copy);
+            try names.append(alloc, copy);
+            return names.toOwnedSlice(alloc);
+        }
+        if (hdr.dtype == .val) {
+            try names.ensureTotalCapacity(alloc, len);
+            for (0..len) |i| {
+                const e = try array_mod.getElement(vm.heap, hdr, i);
+                defer vm.heap.release(e);
+                if (e.isSym()) {
+                    names.appendAssumeCapacity(vm.symbols.nameOf(e.asSym()));
+                } else if (table_mod.isArray(e) and e.asObj().dtype == .u8) {
+                    const d = try array_mod.ensureDense(vm.heap, @constCast(e.asObj()));
+                    defer vm.heap.releaseHeader(&d.header);
+                    const copy = try alloc.dupe(u8, d.payloadConst(.u8));
+                    errdefer alloc.free(copy);
+                    try owned_bufs.append(alloc, copy);
+                    names.appendAssumeCapacity(copy);
+                } else return error.Type;
+            }
+            return names.toOwnedSlice(alloc);
+        }
+    }
+    return error.Type;
+}
+
+/// Pure-Zig zero-dep Apache Parquet reader:
+/// - `fromparquet bytes` -> all columns
+/// - `fromparquet[cols; bytes]` -> projected columns only (`cols` = symbol/syms/string/strings)
+fn nativeFromParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    if (args.len == 1) {
+        if (!table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
+        const dense = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
+        defer vm.heap.releaseHeader(&dense.header);
+        return @call(.never_inline, parquet_mod.decodeParquet, .{ sess, dense.payloadConst(.u8), null });
+    }
+    if (args.len == 2) {
+        if (!table_mod.isArray(args[1]) or args[1].asObj().dtype != .u8) return error.Type;
+        var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (owned_bufs.items) |b| vm.allocator.free(b);
+            owned_bufs.deinit(vm.allocator);
+        }
+        const cols = try extractColNames(vm.allocator, vm, args[0], &owned_bufs);
+        defer vm.allocator.free(cols);
+        const dense = try array_mod.ensureDense(vm.heap, @constCast(args[1].asObj()));
+        defer vm.heap.releaseHeader(&dense.header);
+        return @call(.never_inline, parquet_mod.decodeParquet, .{ sess, dense.payloadConst(.u8), cols });
+    }
+    return error.Arity;
+}
+
+/// Direct `pread` Apache Parquet file reader (reads only footer + requested column byte ranges!):
+/// - `readparquet["path"]` -> all columns (no full-file copy)
+/// - `readparquet["path"; cols]` -> projected columns only (skips reading unread columns from disk!)
+fn nativeReadParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    if (args.len != 1 and args.len != 2) return error.Arity;
+    if (!table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
+    const path_d = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
+    defer vm.heap.releaseHeader(&path_d.header);
+    if (args.len == 1) {
+        return @call(.never_inline, parquet_mod.decodeParquetFile, .{ sess, path_d.payloadConst(.u8), null });
+    }
+    var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned_bufs.items) |b| vm.allocator.free(b);
+        owned_bufs.deinit(vm.allocator);
+    }
+    const cols = try extractColNames(vm.allocator, vm, args[1], &owned_bufs);
+    defer vm.allocator.free(cols);
+    return @call(.never_inline, parquet_mod.decodeParquetFile, .{ sess, path_d.payloadConst(.u8), cols });
 }
 
 /// Pure-Zig zero-dep JSON parser using `std.json` -> K scalars, arrays, and dicts!
@@ -534,7 +1063,10 @@ test "Session executes core K verbs, adverbs, dicts, tables, amend, CSV, JSON, a
             .{ .expr = "t:+`a`b!(1 2 3;4 5 6); #t", .expected = "3" },
             .{ .expr = "date[2000;1;1]", .expected = "0" },
             .{ .expr = "t:fromcsv \"x,y\\n1,10\\n2,20\\n3,30\"; +/t[`y]", .expected = "60" },
+            .{ .expr = "t:fromcsv \"name,val\\n\\\"a,b\\\",1.5\\n\\\"c\\\"\\\"d\\\",\\n\"; (t[`name][0]~\"a,b\")&(t[`name][1]~\"c\\\"d\")&1=+/^t[`val]", .expected = "1b" },
+            .{ .expr = "t:fromcsv \"k,v\\n\\\"a,b\\\",10\\nx,20\\n\"; t2:fromcsv tocsv t; (30=+/t2[`v])&(t2[`k][0]~\"a,b\")", .expected = "1b" },
             .{ .expr = "j:fromjson \"{\\\"a\\\":[1,2,3]}\"; +/j[`a]", .expected = "6" },
+            .{ .expr = "j:fromjson tojson `a`b!(1 2;\"hi\"); (3=+/j[`a])&(j[`b]~\"hi\")", .expected = "1b" },
             .{ .expr = "s:\"this  is  spaced\"; s@&0=0&':s=\" \"", .expected = "\"this is spaced\"" },
         };
 
@@ -542,6 +1074,18 @@ test "Session executes core K verbs, adverbs, dicts, tables, amend, CSV, JSON, a
             const got = try s.evalRender(acct.allocator(), c.expr);
             defer acct.allocator().free(got);
             try std.testing.expectEqualStrings(c.expected, got);
+        }
+
+        // Native file read/write round-trip (`write` -> `read` -> `fromcsv` -> `tocsv`)
+        if (comptime builtin.os.tag != .freestanding) {
+            const tmp_path = "/tmp/kiwi_v2_io_roundtrip_test.csv";
+            defer _ = std.c.unlink(tmp_path);
+            const got_io = try s.evalRender(
+                acct.allocator(),
+                "t:+`sym`px`qty!(`a`b;10.5 20.0;2 3); n:write[\"" ++ tmp_path ++ "\";tocsv t]; t2:fromcsv read \"" ++ tmp_path ++ "\"; (+/t2[`px]*t2[`qty];n>0)",
+            );
+            defer acct.allocator().free(got_io);
+            try std.testing.expectEqualStrings("(81.0;1b)", got_io);
         }
     }
     try acct.expectZeroLeaks();

@@ -19,8 +19,8 @@ for src in (PACKAGE_SRC, V2_PYTHON_SRC):
 
 from kiwi_array_jupyter_kernel.binding import (
     LIB_ENV_VAR,
-    KiwiEvalResult,
-    KiwiSession,
+    EvalResult,
+    Session,
     experiment_root,
     find_library_path,
     platform_library_name,
@@ -49,7 +49,7 @@ class FakeSession:
         self.mapping = mapping
         self.calls = []
 
-    def eval(self, source: str) -> KiwiEvalResult:
+    def eval(self, source: str) -> EvalResult:
         self.calls.append(source)
         return self.mapping[source]
 
@@ -70,9 +70,9 @@ def test_iter_executable_statements_groups_balanced_multiline_source():
 def test_execute_cell_returns_echoed_outputs_in_order():
     session = FakeSession(
         {
-            "a:1 2 3": KiwiEvalResult(status="ok", echoed=False, text=None),
-            "+/a": KiwiEvalResult(status="ok", echoed=True, text="6"),
-            "*/a": KiwiEvalResult(status="ok", echoed=True, text="6"),
+            "a:1 2 3": EvalResult(status="ok", echoed=False, text=None),
+            "+/a": EvalResult(status="ok", echoed=True, text="6"),
+            "*/a": EvalResult(status="ok", echoed=True, text="6"),
         }
     )
 
@@ -85,8 +85,8 @@ def test_execute_cell_returns_echoed_outputs_in_order():
 def test_execute_cell_sends_multiline_statements_as_one_eval():
     session = FakeSession(
         {
-            "f:{\nx+1\n}": KiwiEvalResult(status="ok", echoed=False, text=None),
-            "f 3": KiwiEvalResult(status="ok", echoed=True, text="4"),
+            "f:{\nx+1\n}": EvalResult(status="ok", echoed=False, text=None),
+            "f 3": EvalResult(status="ok", echoed=True, text="4"),
         }
     )
 
@@ -99,8 +99,8 @@ def test_execute_cell_sends_multiline_statements_as_one_eval():
 def test_execute_cell_strips_inline_comments_before_eval():
     session = FakeSession(
         {
-            "f:{\nx+1\n}": KiwiEvalResult(status="ok", echoed=False, text=None),
-            "f 3": KiwiEvalResult(status="ok", echoed=True, text="4"),
+            "f:{\nx+1\n}": EvalResult(status="ok", echoed=False, text=None),
+            "f 3": EvalResult(status="ok", echoed=True, text="4"),
         }
     )
 
@@ -113,7 +113,7 @@ def test_execute_cell_strips_inline_comments_before_eval():
 def test_execute_cell_reports_multiline_statement_start_line_on_error():
     session = FakeSession(
         {
-            "f:{\nx+1\n}": KiwiEvalResult(status="parse", echoed=False, text=None),
+            "f:{\nx+1\n}": EvalResult(status="parse", echoed=False, text=None),
         }
     )
 
@@ -128,7 +128,7 @@ def test_execute_cell_preserves_display_bundle():
     display_json = '{"$schema":"https://vega.github.io/schema/vega-lite/v5.json"}'
     session = FakeSession(
         {
-            "plot": KiwiEvalResult(
+            "plot": EvalResult(
                 status="ok",
                 echoed=True,
                 text=f'"{display_json}"',
@@ -167,8 +167,8 @@ def test_display_data_for_output_parses_json_mime_payload():
 def test_execute_cell_reports_error_line_number():
     session = FakeSession(
         {
-            "a:5": KiwiEvalResult(status="ok", echoed=False, text=None),
-            "a+b": KiwiEvalResult(status="name", echoed=False, text=None),
+            "a:5": EvalResult(status="ok", echoed=False, text=None),
+            "a+b": EvalResult(status="name", echoed=False, text=None),
         }
     )
 
@@ -212,7 +212,7 @@ def test_v2_bridge_executes_cells_vegalite_and_typed_arrays():
     if not lib.exists():
         build_bridge()
 
-    with KiwiSession(library_path=lib) as session:
+    with Session(library_path=lib) as session:
         outs = execute_cell(session, "a:1 2 3\n+/a\nf:{\n x+1 / inline comment\n}\nf 3")
         assert [(o.line_no, o.text) for o in outs] == [(2, "6"), (6, "4")]
 

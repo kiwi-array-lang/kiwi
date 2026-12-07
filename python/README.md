@@ -1,46 +1,52 @@
 # kiwi-array
 
-Self-contained Python runtime, CLI, and IPython magics for **Kiwi** (`kiwi-zig-v2`) — a compact K-like array language with native SIMD, Accelerate/Metal (macOS), and dynamic CUDA/cuBLAS (Linux).
+Zero-dependency Python bindings, CLI (`kiwi`), IPython/Jupyter magic (`%k` / `%%kiwi`), and Apache Arrow C Data Interface bridge for the `kiwi-zig-v2` array language runtime (CPU SIMD + BLAS + Apple Metal + NVIDIA CUDA + AMD ROCm/HIP + Cloud TPU).
 
-## Install
-
-```bash
-pip install kiwi-array
-```
-
-Each platform wheel bundles the native `libkiwi_bridge` shared library and `kiwi` CLI binary (~600 KB total; no separate backend packages required).
-
-## Python API
+## Quickstart
 
 ```python
 import numpy as np
-from kiwi_array import KiwiSession
+import kiwi_array as kiwi
 
-with KiwiSession() as k:
-    print(k.eval("+/1 2 3 * 10").text)  # 60
-    k.set_global_array("x", np.arange(1000, dtype=np.float64))
-    print(k.eval("(+/x)%#x").text)      # 499.5
-    out = k.get_global_array("x")
+with kiwi.Session() as k:
+    k["x"] = np.arange(1000, dtype=np.float64)
+    print(k.eval("+/x*x").text)
+    out = k.to_numpy("x")
 ```
 
-## IPython / Colab / Kaggle Magics
+## Zero-Copy Arrow Interop (DuckDB, Polars, PyArrow, Pandas)
+
+`Session` implements the Apache Arrow PyCapsule Interface (`__arrow_c_stream__` / `__arrow_c_array__`) with zero required Python dependencies:
+
+```python
+import duckdb, polars as pl
+import kiwi_array as kiwi
+
+with kiwi.Session() as k:
+    k["trades"] = duckdb.sql("SELECT sym, px, qty, dt FROM 'trades.parquet'")
+    k.eval("vwap: (+/trades[`px]*trades[`qty]) % +/trades[`qty]")
+    print("VWAP:", k["vwap"])
+
+    # Export a Kiwi table zero-copy back to Polars / PyArrow / DuckDB:
+    k.eval("out: +`sym`notional!(trades[`sym]; trades[`px]*trades[`qty])")
+    df = pl.DataFrame(k.to_arrow("out"))
+```
+
+## Jupyter / Colab / Kaggle Magic
 
 ```python
 %load_ext kiwi_array
 ```
 
-```text
-%%k
-x:10+2*!6
-(+/x)%#x
+```python
+%%kiwi -i trades,W -o summary
+summary: (+/trades[`px]*trades[`qty]) % +/trades[`qty]
 ```
 
-`%%kiwi` is an alias for `%%k`. Use `%kinfo` and `%ksmoke` (with optional `--gpu` or `--cpu`) for runtime diagnostics. Vega-Lite specs emitted with `` `j@... `` render inline automatically (set `KIWI_VEGALITE_THEME=dark` for dark mode).
+## CLI File I/O, Parquet & Arrow IPC Pipes
 
-## CLI & Jupyter Kernel
-
-```bash
-kiwi -e "+/!100"
-pip install kiwi-array-jupyter
-kiwi-array-jupyter-install --user
+```sh
+kiwi -e 't: readparquet["trades.parquet"; `px`qty]; (+/t[`px]*t[`qty]) % +/t[`qty]'
+kiwi -e 't: fromcsv read "trades.csv"; (+/t[`px]*t[`qty]) % +/t[`qty]'
+cat batch.arrows | kiwi -e 't: fromipc read "-"; write["-"; toipc t]'
 ```

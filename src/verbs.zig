@@ -3087,6 +3087,116 @@ fn dyadCaret(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
     }
     const rh = rhs.asObj();
     const rlen = array_mod.arrayLen(rh);
+
+    // Fast paths for dense/contiguous 1D numeric arrays (avoids boxing N elements into `.val`!)
+    if (rh.rank == 1) {
+        switch (rh.dtype) {
+            // `.bit`/`.i8`/`.i16`/`.i32` cannot represent K null sentinels -> O(1) zero-copy!
+            .bit, .i8, .i16, .i32 => return heap.retain(rhs),
+            .i64 => if (lhs.isInt()) {
+                if (array_mod.contiguousSlice(.i64, rh)) |src| {
+                    const nv: @Vector(4, i64) = @splat(value_mod.int_null);
+                    var has_null = false;
+                    var i: usize = 0;
+                    while (i + 4 <= rlen) : (i += 4) {
+                        const v: @Vector(4, i64) = src[i..][0..4].*;
+                        if (@reduce(.Or, v == nv)) {
+                            has_null = true;
+                            break;
+                        }
+                    }
+                    if (!has_null) {
+                        while (i < rlen) : (i += 1) {
+                            if (src[i] == value_mod.int_null) {
+                                has_null = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!has_null) return heap.retain(rhs);
+                    const fv = lhs.asInt();
+                    const fvec: @Vector(4, i64) = @splat(fv);
+                    const out = try array_mod.initDense(heap, .i64, rlen);
+                    const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.i64);
+                    var j: usize = 0;
+                    while (j + 4 <= rlen) : (j += 4) {
+                        const v: @Vector(4, i64) = src[j..][0..4].*;
+                        dst[j..][0..4].* = @select(i64, v == nv, fvec, v);
+                    }
+                    while (j < rlen) : (j += 1) dst[j] = if (src[j] == value_mod.int_null) fv else src[j];
+                    return out;
+                }
+            },
+            .f64 => if (lhs.isFloat() or lhs.isInt()) {
+                if (array_mod.contiguousSlice(.f64, rh)) |src| {
+                    var has_null = false;
+                    var i: usize = 0;
+                    while (i + 4 <= rlen) : (i += 4) {
+                        const v: @Vector(4, f64) = src[i..][0..4].*;
+                        if (@reduce(.Or, v != v)) {
+                            has_null = true;
+                            break;
+                        }
+                    }
+                    if (!has_null) {
+                        while (i < rlen) : (i += 1) {
+                            if (src[i] != src[i]) {
+                                has_null = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!has_null) return heap.retain(rhs);
+                    const fv: f64 = if (lhs.isFloat()) lhs.asFloat() else @floatFromInt(lhs.asInt());
+                    const fvec: @Vector(4, f64) = @splat(fv);
+                    const out = try array_mod.initDense(heap, .f64, rlen);
+                    const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.f64);
+                    var j: usize = 0;
+                    while (j + 4 <= rlen) : (j += 4) {
+                        const v: @Vector(4, f64) = src[j..][0..4].*;
+                        dst[j..][0..4].* = @select(f64, v != v, fvec, v);
+                    }
+                    while (j < rlen) : (j += 1) dst[j] = if (src[j] != src[j]) fv else src[j];
+                    return out;
+                }
+            },
+            .f32 => if (lhs.isFloat() or lhs.isInt()) {
+                if (array_mod.contiguousSlice(.f32, rh)) |src| {
+                    var has_null = false;
+                    var i: usize = 0;
+                    while (i + 8 <= rlen) : (i += 8) {
+                        const v: @Vector(8, f32) = src[i..][0..8].*;
+                        if (@reduce(.Or, v != v)) {
+                            has_null = true;
+                            break;
+                        }
+                    }
+                    if (!has_null) {
+                        while (i < rlen) : (i += 1) {
+                            if (src[i] != src[i]) {
+                                has_null = true;
+                                break;
+                            }
+                        }
+                    }
+                    if (!has_null) return heap.retain(rhs);
+                    const fv: f32 = @floatCast(if (lhs.isFloat()) lhs.asFloat() else @as(f64, @floatFromInt(lhs.asInt())));
+                    const fvec: @Vector(8, f32) = @splat(fv);
+                    const out = try array_mod.initDense(heap, .f32, rlen);
+                    const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.f32);
+                    var j: usize = 0;
+                    while (j + 8 <= rlen) : (j += 8) {
+                        const v: @Vector(8, f32) = src[j..][0..8].*;
+                        dst[j..][0..8].* = @select(f32, v != v, fvec, v);
+                    }
+                    while (j < rlen) : (j += 1) dst[j] = if (src[j] != src[j]) fv else src[j];
+                    return out;
+                }
+            },
+            else => {},
+        }
+    }
+
     const fill_val: Value = if (rh.dtype.isFloat() and lhs.isInt())
         Value.float(@floatFromInt(lhs.asInt()))
     else

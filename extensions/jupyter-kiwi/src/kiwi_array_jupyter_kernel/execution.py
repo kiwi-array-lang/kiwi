@@ -3,11 +3,11 @@ from __future__ import annotations
 from dataclasses import dataclass
 from typing import Iterator, Protocol
 
-from .binding import KiwiEvalResult
+from .binding import EvalResult
 
 
 class SessionProtocol(Protocol):
-    def eval(self, source: str) -> KiwiEvalResult:
+    def eval(self, source: str) -> EvalResult:
         ...
 
 

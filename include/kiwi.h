@@ -39,6 +39,10 @@ typedef enum {
   KIWI_DTYPE_I64  = 3,
   KIWI_DTYPE_F32  = 4,
   KIWI_DTYPE_F64  = 5,
+  KIWI_DTYPE_I8   = 6,
+  KIWI_DTYPE_I16  = 7,
+  KIWI_DTYPE_F16  = 8,
+  KIWI_DTYPE_BF16 = 9,
 } kiwi_dtype_t;
 
 /* Borrowed views owned by the session; valid until the next kiwi_eval or kiwi_destroy. */
@@ -88,12 +92,64 @@ void          kiwi_destroy(kiwi_t* s);
 /* Evaluation (zero FFI alloc/free per call; output pointers are session-owned) */
 kiwi_status_t kiwi_eval(kiwi_t* s, const char* src, size_t src_len, kiwi_result_t* out);
 
-/* Typed array interop */
+/* Apache Arrow C Data Interface & C Stream Interface (standard zero-dep ABI) */
+#ifndef ARROW_C_DATA_INTERFACE
+#define ARROW_C_DATA_INTERFACE
+struct ArrowSchema {
+  const char* format;
+  const char* name;
+  const char* metadata;
+  int64_t flags;
+  int64_t n_children;
+  struct ArrowSchema** children;
+  struct ArrowSchema* dictionary;
+  void (*release)(struct ArrowSchema*);
+  void* private_data;
+};
+
+struct ArrowArray {
+  int64_t length;
+  int64_t null_count;
+  int64_t offset;
+  int64_t n_buffers;
+  int64_t n_children;
+  const void** buffers;
+  struct ArrowArray** children;
+  struct ArrowArray* dictionary;
+  void (*release)(struct ArrowArray*);
+  void* private_data;
+};
+#endif
+
+#ifndef ARROW_C_STREAM_INTERFACE
+#define ARROW_C_STREAM_INTERFACE
+struct ArrowArrayStream {
+  int (*get_schema)(struct ArrowArrayStream*, struct ArrowSchema* out);
+  int (*get_next)(struct ArrowArrayStream*, struct ArrowArray* out);
+  const char* (*get_last_error)(struct ArrowArrayStream*);
+  void (*release)(struct ArrowArrayStream*);
+  void* private_data;
+};
+#endif
+
+/* Typed N-D numeric tensor interop */
 kiwi_status_t kiwi_set_array(kiwi_t* s, const char* name, size_t name_len,
                              kiwi_dtype_t dtype, const void* data,
                              const int64_t* dims, size_t ndim);
 kiwi_status_t kiwi_get_array(kiwi_t* s, const char* name, size_t name_len,
                              kiwi_array_view_t* out);
+
+/* Apache Arrow C Data / Stream Interface interop (vectors, strings, symbols, nulls, tables).
+ * kiwi_export_arrow is zero-copy for numeric/bool/symbol payloads; exported buffers stay valid
+ * even after kiwi_destroy(s) until the consumer invokes out_array->release(out_array). */
+kiwi_status_t kiwi_import_arrow(kiwi_t* s, const char* name, size_t name_len,
+                                const struct ArrowSchema* schema,
+                                const struct ArrowArray* array);
+kiwi_status_t kiwi_import_arrow_stream(kiwi_t* s, const char* name, size_t name_len,
+                                       struct ArrowArrayStream* stream);
+kiwi_status_t kiwi_export_arrow(kiwi_t* s, const char* name, size_t name_len,
+                                struct ArrowSchema* out_schema,
+                                struct ArrowArray* out_array);
 
 /* Diagnostics & stateless syntax highlighting */
 const char*   kiwi_status_name(kiwi_status_t status);

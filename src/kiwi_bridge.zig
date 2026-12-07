@@ -3,10 +3,12 @@ const kiwi = @import("kiwi");
 
 const c_alloc = std.heap.c_allocator;
 const vegalite_mime: []const u8 = "application/vnd.vegalite.v5+json";
+const html_mime: []const u8 = "text/html";
 
 const BridgeHandle = struct {
     allocator: std.mem.Allocator,
     session: *kiwi.Session,
+    ref_count: std.atomic.Value(usize) = .init(1),
     text_buf: std.ArrayListUnmanaged(u8) = .empty,
     display_buf: std.ArrayListUnmanaged(u8) = .empty,
     info_buf: [256]u8 = undefined,
@@ -14,18 +16,44 @@ const BridgeHandle = struct {
     /// when a global was a lazy view/range, keeping its borrowed `data` pointer valid.
     pinned_view: ?*kiwi.ObjHeader = null,
 
+    fn retain(self: *BridgeHandle) void {
+        _ = self.ref_count.fetchAdd(1, .monotonic);
+    }
+
+    fn release(self: *BridgeHandle) void {
+        if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
+            const alloc = self.allocator;
+            self.releasePinned();
+            self.text_buf.deinit(alloc);
+            self.display_buf.deinit(alloc);
+            self.session.destroy();
+            alloc.destroy(self);
+        }
+    }
+
+    fn ownerHooks(self: *BridgeHandle) kiwi.arrow.OwnerHooks {
+        return .{
+            .ctx = @ptrCast(self),
+            .retain = retainOpaque,
+            .release = releaseOpaque,
+        };
+    }
+
+    fn retainOpaque(ctx: *anyopaque) void {
+        const h: *BridgeHandle = @ptrCast(@alignCast(ctx));
+        h.retain();
+    }
+
+    fn releaseOpaque(ctx: *anyopaque) void {
+        const h: *BridgeHandle = @ptrCast(@alignCast(ctx));
+        h.release();
+    }
+
     fn releasePinned(self: *BridgeHandle) void {
         if (self.pinned_view) |hdr| {
             self.session.heap.releaseHeader(hdr);
             self.pinned_view = null;
         }
-    }
-
-    fn deinit(self: *BridgeHandle) void {
-        self.releasePinned();
-        self.text_buf.deinit(self.allocator);
-        self.display_buf.deinit(self.allocator);
-        self.session.destroy();
     }
 };
 
@@ -111,9 +139,78 @@ pub export fn kiwi_create(device: c_int) ?*anyopaque {
 pub export fn kiwi_destroy(raw: ?*anyopaque) void {
     const ptr = raw orelse return;
     const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
+    h.releasePinned();
+    h.release();
+}
+
+fn appendHtmlEscaped(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), bytes: []const u8) !void {
+    for (bytes) |b| {
+        switch (b) {
+            '&' => try out.appendSlice(alloc, "&amp;"),
+            '<' => try out.appendSlice(alloc, "&lt;"),
+            '>' => try out.appendSlice(alloc, "&gt;"),
+            '"' => try out.appendSlice(alloc, "&quot;"),
+            else => try out.append(alloc, b),
+        }
+    }
+}
+
+fn renderTableHtml(h: *BridgeHandle, tbl: *const kiwi.heap.TableObj) !void {
+    @branchHint(.cold);
     const alloc = h.allocator;
-    h.deinit();
-    alloc.destroy(h);
+    const heap = &h.session.heap;
+    const kh = tbl.columns.asObj();
+    const vh = tbl.values.asObj();
+    const ncols = kiwi.array.arrayLen(kh);
+    const nrows = kiwi.table.tableRowCount(tbl);
+    const max_rows: usize = @min(nrows, 50);
+
+    try h.display_buf.appendSlice(alloc, "<table style=\"border-collapse:collapse;font-family:ui-monospace,monospace;font-size:12px\"><thead><tr>");
+    for (0..ncols) |c| {
+        try h.display_buf.appendSlice(alloc, "<th style=\"border-bottom:1px solid #888;padding:3px 8px;text-align:left\">");
+        const k = try kiwi.array.getElement(heap, kh, c);
+        defer heap.release(k);
+        if (k.isSym()) {
+            try appendHtmlEscaped(alloc, &h.display_buf, h.session.symbols.nameOf(k.asSym()));
+        } else {
+            const ks = try h.session.formatValue(alloc, k);
+            defer alloc.free(ks);
+            try appendHtmlEscaped(alloc, &h.display_buf, ks);
+        }
+        try h.display_buf.appendSlice(alloc, "</th>");
+    }
+    try h.display_buf.appendSlice(alloc, "</tr></thead><tbody>");
+
+    for (0..max_rows) |r| {
+        try h.display_buf.appendSlice(alloc, "<tr>");
+        for (0..ncols) |c| {
+            try h.display_buf.appendSlice(alloc, "<td style=\"padding:2px 8px\">");
+            const col = try kiwi.array.getElement(heap, vh, c);
+            defer heap.release(col);
+            const cell = try kiwi.array.getElement(heap, col.asObj(), r);
+            defer heap.release(cell);
+            if (cell.isObj() and cell.asObj().dtype == .u8 and (cell.asObj().kind == .dense_array or cell.asObj().kind == .strided_view)) {
+                const cd = try kiwi.array.ensureDense(heap, @constCast(cell.asObj()));
+                defer heap.releaseHeader(&cd.header);
+                try appendHtmlEscaped(alloc, &h.display_buf, cd.payloadConst(.u8));
+            } else if (cell.isSym()) {
+                try appendHtmlEscaped(alloc, &h.display_buf, h.session.symbols.nameOf(cell.asSym()));
+            } else {
+                const cs = try h.session.formatValue(alloc, cell);
+                defer alloc.free(cs);
+                try appendHtmlEscaped(alloc, &h.display_buf, cs);
+            }
+            try h.display_buf.appendSlice(alloc, "</td>");
+        }
+        try h.display_buf.appendSlice(alloc, "</tr>");
+    }
+    try h.display_buf.appendSlice(alloc, "</tbody></table>");
+    if (nrows > max_rows) {
+        var foot: [96]u8 = undefined;
+        const msg = std.fmt.bufPrint(&foot, "<div style=\"font-size:11px;opacity:0.7;margin-top:4px\">showing {d} of {d} rows &times; {d} cols</div>", .{ max_rows, nrows, ncols }) catch "";
+        try h.display_buf.appendSlice(alloc, msg);
+    }
+    try h.display_buf.append(alloc, 0);
 }
 
 /// Evaluates UTF-8 K source. Writes borrowed views (valid until next `kiwi_eval` / `kiwi_destroy`)
@@ -172,10 +269,22 @@ pub export fn kiwi_eval(
         .text_len = rendered.len,
     };
 
-    // Detect Vega-Lite JSON spec strings produced by `` `j@dict `` for rich display bundles.
+    // Detect Vega-Lite JSON spec strings produced by `` `j@dict `` or TableObj for rich display bundles.
     if (val.isObj()) {
         const hdr = val.asObj();
-        if ((hdr.kind == .dense_array or hdr.kind == .strided_view) and hdr.dtype == .u8) {
+        if (hdr.kind == .table) {
+            const tbl: *const kiwi.heap.TableObj = @fieldParentPtr("header", hdr);
+            if (renderTableHtml(h, tbl)) |_| {
+                if (h.display_buf.items.len > 1) {
+                    res.display_mime = html_mime.ptr;
+                    res.display_mime_len = html_mime.len;
+                    res.display_data = h.display_buf.items.ptr;
+                    res.display_data_len = h.display_buf.items.len - 1;
+                }
+            } else |_| {
+                h.display_buf.clearRetainingCapacity();
+            }
+        } else if ((hdr.kind == .dense_array or hdr.kind == .strided_view) and hdr.dtype == .u8) {
             if (kiwi.array.ensureDense(&h.session.heap, @constCast(hdr))) |dense| {
                 defer h.session.heap.releaseHeader(&dense.header);
                 const bytes = dense.payloadConst(.u8);
@@ -269,25 +378,18 @@ pub export fn kiwi_set_array(
     errdefer h.session.heap.releaseHeader(&arr.header);
 
     if (total > 0) {
-        switch (dtype) {
-            .bit => {
-                const src: [*]const bool = @ptrCast(@alignCast(data_ptr.?));
-                const dst = arr.payloadMut(.bit);
-                @memset(dst, 0);
-                for (0..total) |i| {
-                    if (src[i]) dst[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
-                }
-            },
-            .u8 => @memcpy(arr.payloadMut(.u8), @as([*]const u8, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
-            .i8 => @memcpy(arr.payloadMut(.i8), @as([*]const i8, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
-            .i16 => @memcpy(arr.payloadMut(.i16), @as([*]const i16, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
-            .i32 => @memcpy(arr.payloadMut(.i32), @as([*]const i32, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
-            .i64 => @memcpy(arr.payloadMut(.i64), @as([*]const i64, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
-            .f16 => @memcpy(arr.payloadMut(.f16), @as([*]const f16, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
-            .bf16 => @memcpy(arr.payloadMut(.bf16), @as([*]const u16, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
-            .f32 => @memcpy(arr.payloadMut(.f32), @as([*]const f32, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
-            .f64 => @memcpy(arr.payloadMut(.f64), @as([*]const f64, @ptrCast(@alignCast(data_ptr.?)))[0..total]),
-            else => unreachable,
+        if (dtype == .bit) {
+            const src: [*]const bool = @ptrCast(@alignCast(data_ptr.?));
+            const dst = arr.payloadMut(.bit);
+            @memset(dst, 0);
+            for (0..total) |i| {
+                if (src[i]) dst[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
+            }
+        } else {
+            const nbytes = total * dtype.elemBytes();
+            const src: [*]const u8 = @ptrCast(data_ptr.?);
+            const dst = arr.rawBytes() + kiwi.heap.dense_payload_offset;
+            @memcpy(dst[0..nbytes], src[0..nbytes]);
         }
     }
 
@@ -359,6 +461,71 @@ pub export fn kiwi_get_array(
         view.dims[i] = @intCast(dims[i]);
     }
     dst_view.* = view;
+    return 0;
+}
+
+/// Imports an Apache Arrow C Data Interface array or struct (table) into a Kiwi global.
+pub export fn kiwi_import_arrow(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    schema_ptr: ?*const kiwi.arrow.ArrowSchema,
+    array_ptr: ?*const kiwi.arrow.ArrowArray,
+) c_int {
+    const ptr = raw orelse return 10;
+    if (name_ptr == null or name_len == 0) return 3;
+    const schema = schema_ptr orelse return 4;
+    const array = array_ptr orelse return 4;
+    const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
+    const sym_id = h.session.symbols.intern(name_ptr.?[0..name_len]) catch |err| return errorToStatus(err);
+    h.releasePinned();
+    const val = kiwi.arrow.importArray(h.session, schema, array) catch |err| return errorToStatus(err);
+    defer h.session.heap.release(val);
+    h.session.vm.setGlobal(sym_id, val) catch |err| return errorToStatus(err);
+    return 0;
+}
+
+/// Imports an Apache Arrow C Stream Interface stream (e.g. DuckDB / Polars / PyArrow Table) into a Kiwi global.
+pub export fn kiwi_import_arrow_stream(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    stream_ptr: ?*kiwi.arrow.ArrowArrayStream,
+) c_int {
+    const ptr = raw orelse return 10;
+    if (name_ptr == null or name_len == 0) return 3;
+    const stream = stream_ptr orelse return 4;
+    const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
+    const sym_id = h.session.symbols.intern(name_ptr.?[0..name_len]) catch |err| return errorToStatus(err);
+    h.releasePinned();
+    const val = kiwi.arrow.importStream(h.session, stream) catch |err| return errorToStatus(err);
+    defer h.session.heap.release(val);
+    h.session.vm.setGlobal(sym_id, val) catch |err| return errorToStatus(err);
+    return 0;
+}
+
+/// Exports a Kiwi global array or table zero-copy via the Apache Arrow C Data Interface.
+/// Exported buffers retain the underlying Kiwi session until `out_array->release` is invoked.
+pub export fn kiwi_export_arrow(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    out_schema: ?*kiwi.arrow.ArrowSchema,
+    out_array: ?*kiwi.arrow.ArrowArray,
+) c_int {
+    if (out_schema) |s| s.* = .{};
+    if (out_array) |a| a.* = .{};
+    const ptr = raw orelse return 10;
+    if (name_ptr == null or name_len == 0) return 3;
+    const schema_dst = out_schema orelse return 4;
+    const array_dst = out_array orelse return 4;
+    const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
+    const sym_id = h.session.symbols.lookup(name_ptr.?[0..name_len]) orelse return 3;
+    if (sym_id >= h.session.vm.globals.items.len) return 3;
+    const val = h.session.vm.globals.items[sym_id];
+    if (val.isNil() or !val.isObj()) return 2;
+
+    kiwi.arrow.exportValue(h.allocator, h.session, h.ownerHooks(), val, null, schema_dst, array_dst) catch |err| return errorToStatus(err);
     return 0;
 }
 

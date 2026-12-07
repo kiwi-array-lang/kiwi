@@ -1,15 +1,14 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import platform
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
 
-DEVICE_VALUES = {"auto": 0, "cpu": 1, "gpu": 2}
-
-STATUS_NAMES = {
+STATUS_NAMES: dict[int, str] = {
     0: "ok",
     1: "parse",
     2: "type",
@@ -24,7 +23,14 @@ STATUS_NAMES = {
     11: "oom",
 }
 
-DTYPE_CODES = {
+DEVICE_VALUES: dict[str, int] = {
+    "auto": 0,
+    "cpu": 1,
+    "gpu": 2,
+}
+
+# Maps NumPy / buffer dtype strings to kiwi.h kiwi_dtype_t enum values.
+NUMPY_TO_KIWI_DTYPE: dict[str, int] = {
     "bool": 0,
     "uint8": 1,
     "int32": 2,
@@ -34,10 +40,10 @@ DTYPE_CODES = {
     "int8": 6,
     "int16": 7,
     "float16": 8,
-    "bfloat16": 9,
 }
 
-CODE_TO_CTYPE = {
+KIWI_TO_CTYPE: dict[int, Any] = {
+    0: ctypes.c_bool,
     1: ctypes.c_uint8,
     2: ctypes.c_int32,
     3: ctypes.c_int64,
@@ -45,6 +51,8 @@ CODE_TO_CTYPE = {
     5: ctypes.c_double,
     6: ctypes.c_int8,
     7: ctypes.c_int16,
+    8: ctypes.c_uint16,  # f16 view reinterpreted as np.float16
+    9: ctypes.c_uint16,  # bf16 raw bits
 }
 
 
@@ -79,17 +87,284 @@ class _CKiwiTok(ctypes.Structure):
     ]
 
 
+# ---------------------------------------------------------------------------
+# Apache Arrow C Data / Stream Interface (zero external Python dependencies!)
+# ---------------------------------------------------------------------------
+
+
+class _CArrowSchema(ctypes.Structure):
+    pass
+
+
+_CArrowSchema._fields_ = [
+    ("format", ctypes.c_char_p),
+    ("name", ctypes.c_char_p),
+    ("metadata", ctypes.c_void_p),
+    ("flags", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("children", ctypes.c_void_p),
+    ("dictionary", ctypes.c_void_p),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+class _CArrowArray(ctypes.Structure):
+    pass
+
+
+_CArrowArray._fields_ = [
+    ("length", ctypes.c_int64),
+    ("null_count", ctypes.c_int64),
+    ("offset", ctypes.c_int64),
+    ("n_buffers", ctypes.c_int64),
+    ("n_children", ctypes.c_int64),
+    ("buffers", ctypes.c_void_p),
+    ("children", ctypes.c_void_p),
+    ("dictionary", ctypes.c_void_p),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+
+class _CArrowArrayStream(ctypes.Structure):
+    pass
+
+
+_STREAM_GET_SCHEMA_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_STREAM_GET_NEXT_FN = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)
+_STREAM_GET_ERR_FN = ctypes.CFUNCTYPE(ctypes.c_char_p, ctypes.c_void_p)
+_STREAM_RELEASE_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+_CArrowArrayStream._fields_ = [
+    ("get_schema", ctypes.c_void_p),
+    ("get_next", ctypes.c_void_p),
+    ("get_last_error", ctypes.c_void_p),
+    ("release", ctypes.c_void_p),
+    ("private_data", ctypes.c_void_p),
+]
+
+_RELEASE_SCHEMA_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_RELEASE_ARRAY_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+
+# Immortal NUL-terminated C strings (PyCapsule_New borrows `name` without copying it!)
+_CAP_NAME_SCHEMA = ctypes.create_string_buffer(b"arrow_schema")
+_CAP_NAME_ARRAY = ctypes.create_string_buffer(b"arrow_array")
+_CAP_NAME_STREAM = ctypes.create_string_buffer(b"arrow_array_stream")
+
+# IMPORTANT: PyCapsule destructors run during dealloc when ob_refcnt == 0, so the
+# capsule parameter MUST be `c_void_p` (never `py_object`, which would INCREF/DECREF to 0!).
+_PyCapsule_Destructor = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_PyCapsule_New = ctypes.pythonapi.PyCapsule_New
+_PyCapsule_New.argtypes = [ctypes.c_void_p, ctypes.c_char_p, _PyCapsule_Destructor]
+_PyCapsule_New.restype = ctypes.py_object
+_PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
+_PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_GetPointer.restype = ctypes.c_void_p
+_PyCapsule_GetPointerRaw = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(
+    ctypes.cast(ctypes.pythonapi.PyCapsule_GetPointer, ctypes.c_void_p).value
+)
+
+_CAPSULE_KEEPALIVE: dict[int, Any] = {}
+
+
+@_PyCapsule_Destructor
+def _destroy_schema_capsule(cap_ptr: int) -> None:
+    ptr = _PyCapsule_GetPointerRaw(cap_ptr, _CAP_NAME_SCHEMA)
+    if not ptr:
+        return
+    obj = _CAPSULE_KEEPALIVE.pop(ptr, None)
+    if obj is not None and obj.release:
+        _RELEASE_SCHEMA_FN(obj.release)(ctypes.addressof(obj))
+
+
+@_PyCapsule_Destructor
+def _destroy_array_capsule(cap_ptr: int) -> None:
+    ptr = _PyCapsule_GetPointerRaw(cap_ptr, _CAP_NAME_ARRAY)
+    if not ptr:
+        return
+    obj = _CAPSULE_KEEPALIVE.pop(ptr, None)
+    if obj is not None and obj.release:
+        _RELEASE_ARRAY_FN(obj.release)(ctypes.addressof(obj))
+
+
+@_PyCapsule_Destructor
+def _destroy_stream_capsule(cap_ptr: int) -> None:
+    ptr = _PyCapsule_GetPointerRaw(cap_ptr, _CAP_NAME_STREAM)
+    if not ptr:
+        return
+    holder = _CAPSULE_KEEPALIVE.pop(ptr, None)
+    if holder is not None:
+        stream = holder["stream"]
+        if stream.release:
+            _STREAM_RELEASE_FN(stream.release)(ctypes.addressof(stream))
+
+
+def _make_schema_capsule(schema: _CArrowSchema) -> Any:
+    ptr = ctypes.addressof(schema)
+    _CAPSULE_KEEPALIVE[ptr] = schema
+    return _PyCapsule_New(ptr, _CAP_NAME_SCHEMA, _destroy_schema_capsule)
+
+
+def _make_array_capsule(array: _CArrowArray) -> Any:
+    ptr = ctypes.addressof(array)
+    _CAPSULE_KEEPALIVE[ptr] = array
+    return _PyCapsule_New(ptr, _CAP_NAME_ARRAY, _destroy_array_capsule)
+
+
+def _make_single_batch_stream_capsule(schema: _CArrowSchema, array: _CArrowArray) -> Any:
+    stream = _CArrowArrayStream()
+    state: dict[str, Any] = {
+        "stream": stream,
+        "schema": schema,
+        "array": array,
+        "yielded": False,
+    }
+
+    @_STREAM_GET_SCHEMA_FN
+    def _get_schema(_self_ptr: int, out_ptr: int) -> int:
+        sc = state["schema"]
+        if not sc.release:
+            return 22  # EINVAL
+        ctypes.memmove(out_ptr, ctypes.addressof(sc), ctypes.sizeof(_CArrowSchema))
+        sc.release = None
+        return 0
+
+    @_STREAM_GET_NEXT_FN
+    def _get_next(_self_ptr: int, out_ptr: int) -> int:
+        if state["yielded"]:
+            ctypes.memset(out_ptr, 0, ctypes.sizeof(_CArrowArray))
+            return 0
+        state["yielded"] = True
+        ar = state["array"]
+        if not ar.release:
+            ctypes.memset(out_ptr, 0, ctypes.sizeof(_CArrowArray))
+            return 0
+        ctypes.memmove(out_ptr, ctypes.addressof(ar), ctypes.sizeof(_CArrowArray))
+        ar.release = None
+        return 0
+
+    @_STREAM_GET_ERR_FN
+    def _get_last_error(_self_ptr: int) -> Optional[bytes]:
+        return None
+
+    @_STREAM_RELEASE_FN
+    def _release(self_ptr: int) -> None:
+        st = _CArrowArrayStream.from_address(self_ptr)
+        st.release = None
+        sc = state["schema"]
+        if sc.release:
+            _RELEASE_SCHEMA_FN(sc.release)(ctypes.addressof(sc))
+        ar = state["array"]
+        if ar.release:
+            _RELEASE_ARRAY_FN(ar.release)(ctypes.addressof(ar))
+
+    state["cbs"] = (_get_schema, _get_next, _get_last_error, _release)
+    stream.get_schema = ctypes.cast(_get_schema, ctypes.c_void_p).value
+    stream.get_next = ctypes.cast(_get_next, ctypes.c_void_p).value
+    stream.get_last_error = ctypes.cast(_get_last_error, ctypes.c_void_p).value
+    stream.release = ctypes.cast(_release, ctypes.c_void_p).value
+    stream.private_data = None
+
+    ptr = ctypes.addressof(stream)
+    _CAPSULE_KEEPALIVE[ptr] = state
+    return _PyCapsule_New(ptr, _CAP_NAME_STREAM, _destroy_stream_capsule)
+
+
+# ---------------------------------------------------------------------------
+# Public Result & Arrow Export Wrappers
+# ---------------------------------------------------------------------------
+
+
 @dataclass(frozen=True)
-class KiwiEvalResult:
+class EvalResult:
     status: str
     echoed: bool
     text: Optional[str]
     display_mime: Optional[str] = None
     display_data: Optional[str] = None
 
+    def _repr_html_(self) -> Optional[str]:
+        if self.display_mime == "text/html" and self.display_data:
+            return self.display_data
+        return None
 
-class KiwiBridgeError(RuntimeError):
+    def _repr_mimebundle_(self, include=None, exclude=None) -> dict[str, Any]:
+        del include, exclude
+        bundle: dict[str, Any] = {"text/plain": self.text or ""}
+        if self.display_mime and self.display_data:
+            if self.display_mime == "text/html":
+                bundle["text/html"] = self.display_data
+            elif "vegalite" in self.display_mime:
+                try:
+                    spec = json.loads(self.display_data)
+                    bundle[self.display_mime] = spec
+                    from .notebook import vegalite_html
+
+                    bundle["text/html"] = vegalite_html(spec)
+                except json.JSONDecodeError:
+                    pass
+        return bundle
+
+    def __str__(self) -> str:
+        return self.text or ""
+
+
+class ArrowExport:
+    """Zero-copy Arrow PyCapsule view of a Kiwi global (works directly with Polars, DuckDB, PyArrow, Pandas)."""
+
+    def __init__(self, session: "Session", name: str) -> None:
+        self._session = session
+        self._name = name
+
+    def _export_pair(self) -> tuple[_CArrowSchema, _CArrowArray]:
+        schema = _CArrowSchema()
+        array = _CArrowArray()
+        raw_name = self._name.encode("utf-8")
+        rc = self._session._lib.kiwi_export_arrow(
+            self._session._require_handle(),
+            raw_name,
+            len(raw_name),
+            ctypes.byref(schema),
+            ctypes.byref(array),
+        )
+        if rc != 0:
+            raise BridgeError(f"export_arrow({self._name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+        return schema, array
+
+    def _repr_html_(self) -> Optional[str]:
+        res = self._session.eval(self._name)
+        return res._repr_html_()
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self._name!r})"
+
+
+class ArrowTable(ArrowExport):
+    """Zero-copy Arrow C Stream view of a Kiwi table (consumed as a DataFrame/Table by Polars, DuckDB, PyArrow)."""
+
+    def __arrow_c_stream__(self, requested_schema: Any = None) -> Any:
+        del requested_schema
+        schema, array = self._export_pair()
+        return _make_single_batch_stream_capsule(schema, array)
+
+
+class ArrowArray(ArrowExport):
+    """Zero-copy Arrow C Data view of a 1D Kiwi vector/symbol/string array (consumed as a Series/Array)."""
+
+    def __arrow_c_array__(self, requested_schema: Any = None) -> tuple[Any, Any]:
+        del requested_schema
+        schema, array = self._export_pair()
+        return _make_schema_capsule(schema), _make_array_capsule(array)
+
+
+class BridgeError(RuntimeError):
     pass
+
+
+# ---------------------------------------------------------------------------
+# Library Discovery & Zero-Config GPU Auto-Hinting
+# ---------------------------------------------------------------------------
 
 
 def platform_library_name(stem: str = "kiwi_bridge") -> str:
@@ -113,44 +388,42 @@ def find_library_path() -> Path:
         p = Path(env_path).expanduser().resolve()
         if p.is_file():
             return p
-        raise KiwiBridgeError(f"KIWI_BRIDGE_LIB points to missing file: {p}")
+        raise BridgeError(f"KIWI_BRIDGE_LIB points to missing file: {p}")
 
     fname = platform_library_name("kiwi_bridge")
     pkg_native = Path(__file__).resolve().parent / "_native" / fname
     if pkg_native.is_file():
         return pkg_native
 
-    for parent in Path(__file__).resolve().parents:
-        cand = parent / "zig-out" / "lib" / fname
-        if cand.is_file():
-            return cand
+    v2_root = Path(__file__).resolve().parents[2]
+    dev_lib = v2_root / "zig-out" / "lib" / fname
+    if dev_lib.is_file():
+        return dev_lib
 
-    raise KiwiBridgeError(f"Could not find {fname} in {pkg_native.parent} or zig-out/lib")
+    raise BridgeError(
+        f"Could not find {fname}. Checked {pkg_native} and {dev_lib}. "
+        f"Build it with `zig build bridge -Doptimize=ReleaseFast` or set KIWI_BRIDGE_LIB."
+    )
 
 
 def find_cli_path() -> Path:
-    env_path = os.environ.get("KIWI_CLI_BIN")
-    if env_path:
-        p = Path(env_path).expanduser().resolve()
-        if p.is_file():
-            return p
-        raise FileNotFoundError(f"KIWI_CLI_BIN points to missing file: {p}")
-
     fname = platform_cli_name("kiwi")
-    pkg_native = Path(__file__).resolve().parent / "_native" / fname
-    if pkg_native.is_file():
-        return pkg_native
+    pkg_dir = Path(__file__).resolve().parent
+    for sub in ("_native", "_bin"):
+        pkg_bin = pkg_dir / sub / fname
+        if pkg_bin.is_file():
+            return pkg_bin
 
-    for parent in Path(__file__).resolve().parents:
-        cand = parent / "zig-out" / "bin" / fname
-        if cand.is_file():
-            return cand
+    v2_root = Path(__file__).resolve().parents[2]
+    dev_bin = v2_root / "zig-out" / "bin" / fname
+    if dev_bin.is_file():
+        return dev_bin
 
-    raise FileNotFoundError(f"Could not find {fname} in {pkg_native.parent} or zig-out/bin")
+    raise BridgeError(f"Could not find Kiwi CLI binary {fname}.")
 
 
-def _load_cdll(path: Path) -> ctypes.CDLL:
-    lib = ctypes.CDLL(str(path))
+def _load_cdll(lib_path: Path) -> ctypes.CDLL:
+    lib = ctypes.CDLL(str(lib_path))
     lib.kiwi_create.argtypes = [ctypes.c_int]
     lib.kiwi_create.restype = ctypes.c_void_p
     lib.kiwi_destroy.argtypes = [ctypes.c_void_p]
@@ -179,6 +452,29 @@ def _load_cdll(path: Path) -> ctypes.CDLL:
         ctypes.POINTER(_CKiwiArrayView),
     ]
     lib.kiwi_get_array.restype = ctypes.c_int
+    lib.kiwi_import_arrow.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_void_p,
+    ]
+    lib.kiwi_import_arrow.restype = ctypes.c_int
+    lib.kiwi_import_arrow_stream.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.kiwi_import_arrow_stream.restype = ctypes.c_int
+    lib.kiwi_export_arrow.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.POINTER(_CArrowSchema),
+        ctypes.POINTER(_CArrowArray),
+    ]
+    lib.kiwi_export_arrow.restype = ctypes.c_int
     lib.kiwi_status_name.argtypes = [ctypes.c_int]
     lib.kiwi_status_name.restype = ctypes.c_char_p
     lib.kiwi_runtime_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
@@ -217,7 +513,7 @@ def _maybe_hint_tpu_library() -> None:
 
 
 def _maybe_hint_rocm_library() -> None:
-    """Preload AMD TheRock ROCm 7+ wheel libs (`_rocm_sdk_core`/`_rocm_sdk_libraries`) when present so dlopen finds them without LD_LIBRARY_PATH."""
+    """Preload AMD TheRock ROCm 7+ wheel libs when present so dlopen finds them without LD_LIBRARY_PATH."""
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
         return
     if os.environ.get("KIWI_ROCM") in ("0", "false", "False"):
@@ -269,7 +565,7 @@ def _maybe_hint_rocm_library() -> None:
 
 
 def _maybe_hint_cuda_library() -> None:
-    """Preload pip-installed NVIDIA CUDA wheel libs (`nvidia.cublas`, `nvidia.cuda_nvrtc`) when present so dlopen finds them without LD_LIBRARY_PATH."""
+    """Preload pip-installed NVIDIA CUDA wheel libs when present so dlopen finds them without LD_LIBRARY_PATH."""
     if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64", "aarch64"):
         return
     if os.environ.get("KIWI_CUDA") in ("0", "false", "False"):
@@ -304,8 +600,13 @@ def _maybe_hint_cuda_library() -> None:
         pass
 
 
-class KiwiSession:
-    """In-process Kiwi v2 session over the unified `kiwi.h` C ABI (zero per-call FFI frees)."""
+# ---------------------------------------------------------------------------
+# Clean-Slate Session API
+# ---------------------------------------------------------------------------
+
+
+class Session:
+    """In-process Kiwi v2 session over `kiwi.h` with zero-copy NumPy and Arrow C Data Interface interop."""
 
     def __init__(self, device: str = "auto", library_path: Optional[Path | str] = None) -> None:
         if device not in DEVICE_VALUES:
@@ -319,7 +620,7 @@ class KiwiSession:
         self._lib = _load_cdll(self.library_path)
         handle = self._lib.kiwi_create(DEVICE_VALUES[device])
         if not handle:
-            raise KiwiBridgeError("kiwi_create returned NULL")
+            raise BridgeError("kiwi_create returned NULL")
         self._handle: Optional[int] = handle
 
     def close(self) -> None:
@@ -327,10 +628,10 @@ class KiwiSession:
             self._lib.kiwi_destroy(self._handle)
             self._handle = None
 
-    def __enter__(self) -> "KiwiSession":
+    def __enter__(self) -> "Session":
         return self
 
-    def __exit__(self, *_: object) -> None:
+    def __exit__(self, exc_type, exc, tb) -> None:
         self.close()
 
     def __del__(self) -> None:
@@ -339,92 +640,221 @@ class KiwiSession:
         except Exception:
             pass
 
+    def _require_handle(self) -> int:
+        if not self._handle:
+            raise BridgeError("Session is closed")
+        return self._handle
+
     def runtime_info(self) -> str:
-        if not self._handle:
-            raise KiwiBridgeError("Session is closed")
         length = ctypes.c_size_t(0)
-        raw = self._lib.kiwi_runtime_info(self._handle, ctypes.byref(length))
-        return raw.decode("utf-8", errors="replace") if raw else "kiwi-zig-v2"
+        ptr = self._lib.kiwi_runtime_info(self._require_handle(), ctypes.byref(length))
+        return ptr.decode("utf-8", errors="replace") if ptr else ""
 
-    def eval(self, source: str) -> KiwiEvalResult:
-        if not self._handle:
-            raise KiwiBridgeError("Session is closed")
-        encoded = source.encode("utf-8")
-        res = _CKiwiResult()
-        self._lib.kiwi_eval(self._handle, encoded, len(encoded), ctypes.byref(res))
-        status = STATUS_NAMES.get(res.status, f"status_{res.status}")
-        text = (
-            ctypes.string_at(res.text, res.text_len).decode("utf-8", errors="replace")
-            if res.text
-            else None
-        )
-        mime = (
-            ctypes.string_at(res.display_mime, res.display_mime_len).decode("utf-8", errors="replace")
-            if res.display_mime
-            else None
-        )
-        data = (
-            ctypes.string_at(res.display_data, res.display_data_len).decode("utf-8", errors="replace")
-            if res.display_data
-            else None
-        )
-        return KiwiEvalResult(
-            status=status,
-            echoed=bool(res.echoed),
-            text=text,
-            display_mime=mime,
-            display_data=data,
-        )
+    def eval(self, source: str) -> EvalResult:
+        raw = source.encode("utf-8")
+        out = _CKiwiResult()
+        rc = self._lib.kiwi_eval(self._require_handle(), raw, len(raw), ctypes.byref(out))
+        status = STATUS_NAMES.get(rc, "error")
+        text: Optional[str] = None
+        if out.echoed and out.text:
+            text = ctypes.string_at(out.text, out.text_len).decode("utf-8", errors="replace")
+        mime: Optional[str] = None
+        data: Optional[str] = None
+        if out.display_mime and out.display_data:
+            mime = ctypes.string_at(out.display_mime, out.display_mime_len).decode("utf-8", errors="replace")
+            data = ctypes.string_at(out.display_data, out.display_data_len).decode("utf-8", errors="replace")
+        return EvalResult(status=status, echoed=bool(out.echoed), text=text, display_mime=mime, display_data=data)
 
-    def set_global_array(self, name: str, arr: Any) -> None:
-        """Bind a NumPy ndarray (`bool`, `uint8`, `int32`, `int64`, `float32`, `float64`) into the session."""
-        if not self._handle:
-            raise KiwiBridgeError("Session is closed")
+    def _set_scalar(self, name: str, value: Any) -> None:
+        raw_name = name.encode("utf-8")
+        h = self._require_handle()
+        if isinstance(value, bool):
+            buf = ctypes.c_bool(value)
+            rc = self._lib.kiwi_set_array(h, raw_name, len(raw_name), 0, ctypes.byref(buf), None, 0)
+        elif isinstance(value, int):
+            buf = ctypes.c_int64(value)
+            rc = self._lib.kiwi_set_array(h, raw_name, len(raw_name), 3, ctypes.byref(buf), None, 0)
+        elif isinstance(value, float):
+            buf = ctypes.c_double(value)
+            rc = self._lib.kiwi_set_array(h, raw_name, len(raw_name), 5, ctypes.byref(buf), None, 0)
+        elif isinstance(value, (str, bytes)):
+            b = value.encode("utf-8") if isinstance(value, str) else value
+            dims = (ctypes.c_int64 * 1)(len(b))
+            rc = self._lib.kiwi_set_array(h, raw_name, len(raw_name), 1, b if len(b) else None, dims, 1)
+        else:
+            raise TypeError(f"Unsupported scalar type: {type(value).__name__}")
+        if rc != 0:
+            raise BridgeError(f"set({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+
+    def _set_numpy(self, name: str, arr: Any) -> None:
         import numpy as np
 
         a = np.ascontiguousarray(arr)
-        dtype_code = DTYPE_CODES.get(a.dtype.name)
-        if dtype_code is None:
-            raise TypeError(f"Unsupported dtype {a.dtype}; expected one of {tuple(DTYPE_CODES)}")
-        name_b = name.encode("utf-8")
-        dims = (ctypes.c_int64 * a.ndim)(*[int(d) for d in a.shape])
+        dt_name = str(a.dtype)
+        if dt_name not in NUMPY_TO_KIWI_DTYPE:
+            raise TypeError(f"Unsupported numpy dtype for Kiwi bridge: {dt_name}")
+        c_dtype = NUMPY_TO_KIWI_DTYPE[dt_name]
+        dims = (ctypes.c_int64 * a.ndim)(*a.shape)
+        raw_name = name.encode("utf-8")
         rc = self._lib.kiwi_set_array(
-            self._handle, name_b, len(name_b), dtype_code, ctypes.c_void_p(a.ctypes.data), dims, a.ndim
+            self._require_handle(),
+            raw_name,
+            len(raw_name),
+            c_dtype,
+            a.ctypes.data if a.size else None,
+            dims if a.ndim else None,
+            a.ndim,
         )
         if rc != 0:
-            raise KiwiBridgeError(f"set_global_array({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+            raise BridgeError(f"set({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
 
-    def get_global_array(self, name: str) -> Any:
-        """Read a dense numeric/byte global back as a NumPy ndarray (copying out of the borrowed view)."""
-        if not self._handle:
-            raise KiwiBridgeError("Session is closed")
+    def _import_arrow_stream(self, name: str, obj: Any) -> None:
+        cap = obj.__arrow_c_stream__()
+        stream_ptr = _PyCapsule_GetPointer(cap, b"arrow_array_stream")
+        raw_name = name.encode("utf-8")
+        rc = self._lib.kiwi_import_arrow_stream(self._require_handle(), raw_name, len(raw_name), stream_ptr)
+        if rc != 0:
+            raise BridgeError(f"import_arrow_stream({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+
+    def _import_arrow_array(self, name: str, obj: Any) -> None:
+        schema_cap, array_cap = obj.__arrow_c_array__()
+        schema_ptr = _PyCapsule_GetPointer(schema_cap, b"arrow_schema")
+        array_ptr = _PyCapsule_GetPointer(array_cap, b"arrow_array")
+        raw_name = name.encode("utf-8")
+        rc = self._lib.kiwi_import_arrow(
+            self._require_handle(),
+            raw_name,
+            len(raw_name),
+            schema_ptr,
+            array_ptr,
+        )
+        if rc != 0:
+            raise BridgeError(f"import_arrow({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+
+    def set(self, name: str, value: Any) -> None:
+        """Bind a Python value (Arrow table/stream/array, DuckDB relation, Polars/Pandas DataFrame, NumPy tensor, or scalar) to a Kiwi global."""
+        if isinstance(value, (bool, int, float, str, bytes)):
+            self._set_scalar(name, value)
+            return
+        if hasattr(value, "__arrow_c_stream__"):
+            self._import_arrow_stream(name, value)
+            return
+        if hasattr(value, "__arrow_c_array__"):
+            self._import_arrow_array(name, value)
+            return
+        if hasattr(value, "__array_interface__") or hasattr(value, "__array__"):
+            self._set_numpy(name, value)
+            return
+        # Fallback for older Pandas DataFrames without __arrow_c_stream__
+        if type(value).__module__.startswith("pandas"):
+            import pyarrow as pa
+
+            self._import_arrow_stream(name, pa.Table.from_pandas(value))
+            return
+        raise TypeError(
+            f"Cannot bind {type(value).__name__!r} to Kiwi global {name!r}; "
+            "expected Arrow object (__arrow_c_stream__/__arrow_c_array__), NumPy array, or scalar."
+        )
+
+    def to_numpy(self, name: str) -> Any:
+        """Return a NumPy array copy of a dense numeric Kiwi global (supports 1D-8D tensors)."""
         import numpy as np
 
-        name_b = name.encode("utf-8")
         view = _CKiwiArrayView()
-        rc = self._lib.kiwi_get_array(self._handle, name_b, len(name_b), ctypes.byref(view))
+        raw_name = name.encode("utf-8")
+        rc = self._lib.kiwi_get_array(self._require_handle(), raw_name, len(raw_name), ctypes.byref(view))
         if rc != 0:
-            raise KiwiBridgeError(f"get_global_array({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
-        shape = tuple(int(view.dims[i]) for i in range(view.ndim))
+            raise BridgeError(f"to_numpy({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+        shape = tuple(view.dims[i] for i in range(view.ndim))
         if view.dtype == 8:
             if view.len == 0:
                 return np.empty(shape, dtype=np.float16)
             buf = (ctypes.c_uint16 * view.len).from_address(view.data)
             return np.ctypeslib.as_array(buf).view(np.float16).reshape(shape).copy()
         if view.dtype == 9:
-            try:
-                import ml_dtypes
-                bf_dt = ml_dtypes.bfloat16
-            except Exception:
-                bf_dt = np.uint16
             if view.len == 0:
-                return np.empty(shape, dtype=bf_dt)
+                return np.empty(shape, dtype=np.uint16)
             buf = (ctypes.c_uint16 * view.len).from_address(view.data)
-            return np.ctypeslib.as_array(buf).view(bf_dt).reshape(shape).copy()
-        ctype = CODE_TO_CTYPE.get(view.dtype)
-        if ctype is None:
-            raise KiwiBridgeError(f"Unsupported array view dtype code {view.dtype}")
+            return np.ctypeslib.as_array(buf).reshape(shape).copy()
+        ctype = KIWI_TO_CTYPE[view.dtype]
         if view.len == 0:
             return np.empty(shape, dtype=np.dtype(ctype))
         buf = (ctype * view.len).from_address(view.data)
         return np.ctypeslib.as_array(buf).reshape(shape).copy()
+
+    def to_arrow(self, name: str) -> ArrowExport:
+        """Return a zero-copy Arrow PyCapsule handle (ArrowTable for tables -> __arrow_c_stream__, ArrowArray for 1D vectors -> __arrow_c_array__)."""
+        schema = _CArrowSchema()
+        array = _CArrowArray()
+        raw_name = name.encode("utf-8")
+        rc = self._lib.kiwi_export_arrow(
+            self._require_handle(), raw_name, len(raw_name), ctypes.byref(schema), ctypes.byref(array)
+        )
+        if rc != 0:
+            raise BridgeError(f"to_arrow({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+        is_struct = schema.format == b"+s"
+        if schema.release:
+            _RELEASE_SCHEMA_FN(schema.release)(ctypes.addressof(schema))
+        if array.release:
+            _RELEASE_ARRAY_FN(array.release)(ctypes.addressof(array))
+        return ArrowTable(self, name) if is_struct else ArrowArray(self, name)
+
+    def get(self, name: str) -> Any:
+        """Fetch a Kiwi global in its most natural Python form (NumPy array for dense numerics, ArrowExport for tables/symbols/strings, or Python scalar)."""
+        view = _CKiwiArrayView()
+        raw_name = name.encode("utf-8")
+        rc = self._lib.kiwi_get_array(self._require_handle(), raw_name, len(raw_name), ctypes.byref(view))
+        if rc == 0:
+            if view.dtype == 1 and view.ndim == 1:
+                return ctypes.string_at(view.data, view.len).decode("utf-8", errors="replace") if view.len else ""
+            try:
+                return self.to_numpy(name)
+            except ImportError:
+                return self.to_arrow(name)
+        # Try Arrow export (tables, symbol vectors, string lists, bool vectors)
+        schema = _CArrowSchema()
+        array = _CArrowArray()
+        rc_a = self._lib.kiwi_export_arrow(
+            self._require_handle(), raw_name, len(raw_name), ctypes.byref(schema), ctypes.byref(array)
+        )
+        if rc_a == 0:
+            if schema.release:
+                _RELEASE_SCHEMA_FN(schema.release)(ctypes.addressof(schema))
+            if array.release:
+                _RELEASE_ARRAY_FN(array.release)(ctypes.addressof(array))
+            return self.to_arrow(name)
+        # Fallback: scalar via eval
+        res = self.eval(name)
+        if res.status != "ok":
+            raise BridgeError(f"get({name!r}) failed: {res.status}")
+        txt = (res.text or "").strip()
+        if txt == "1b":
+            return True
+        if txt == "0b":
+            return False
+        try:
+            return int(txt)
+        except ValueError:
+            pass
+        try:
+            return float(txt)
+        except ValueError:
+            return txt
+
+    def __setitem__(self, name: str, value: Any) -> None:
+        self.set(name, value)
+
+    def __getitem__(self, name: str) -> Any:
+        return self.get(name)
+
+    def tokenize(self, source: str) -> list[tuple[int, int, int]]:
+        raw = source.encode("utf-8")
+        if not raw:
+            return []
+        cap = max(64, len(raw) // 2 + 16)
+        buf = (_CKiwiTok * cap)()
+        needed = self._lib.kiwi_tokenize(raw, len(raw), buf, cap)
+        if needed > cap:
+            buf = (_CKiwiTok * needed)()
+            self._lib.kiwi_tokenize(raw, len(raw), buf, needed)
+        return [(buf[i].kind, buf[i].start, buf[i].end) for i in range(needed)]

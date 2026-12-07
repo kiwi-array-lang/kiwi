@@ -9,17 +9,18 @@ import sys
 import uuid
 from typing import Optional
 
-from .bridge import KiwiSession, find_library_path
+from .bridge import Session, find_library_path
 
-_SESSION: Optional[KiwiSession] = None
+_SESSION: Optional[Session] = None
 
 
-def _get_session(device: str = "auto") -> KiwiSession:
+def session(device: str = "auto") -> Session:
+    """Return the shared interactive notebook Kiwi Session (recreated if `device` changes)."""
     global _SESSION
     if _SESSION is None or _SESSION.device != device:
         if _SESSION is not None:
             _SESSION.close()
-        _SESSION = KiwiSession(device=device)
+        _SESSION = Session(device=device)
     return _SESSION
 
 
@@ -44,22 +45,46 @@ def vegalite_html(spec: object) -> str:
     )
 
 
-def _parse_device_flag(line: str, is_cell: bool) -> tuple[str, str]:
-    if not is_cell:
-        return "auto", line
+def _parse_magic_args(line: str) -> tuple[str, list[str], list[str]]:
     tokens = shlex.split(line) if line.strip() else []
     device = "auto"
-    if "--gpu" in tokens:
-        device = "gpu"
-    elif "--cpu" in tokens:
-        device = "cpu"
-    return device, ""
+    inputs: list[str] = []
+    outputs: list[str] = []
+    i = 0
+    while i < len(tokens):
+        tok = tokens[i]
+        if tok == "--gpu":
+            device = "gpu"
+        elif tok == "--cpu":
+            device = "cpu"
+        elif tok == "--auto":
+            device = "auto"
+        elif tok in ("-i", "--in") and i + 1 < len(tokens):
+            i += 1
+            inputs.extend(n.strip() for n in tokens[i].split(",") if n.strip())
+        elif tok in ("-o", "--out") and i + 1 < len(tokens):
+            i += 1
+            outputs.extend(n.strip() for n in tokens[i].split(",") if n.strip())
+        i += 1
+    return device, inputs, outputs
 
 
-def _run_code(code: str, device: str = "auto") -> None:
+def _run_code(
+    code: str,
+    device: str = "auto",
+    inputs: Optional[list[str]] = None,
+    outputs: Optional[list[str]] = None,
+    user_ns: Optional[dict[str, object]] = None,
+) -> None:
     from IPython.display import display
 
-    sess = _get_session(device)
+    sess = session(device)
+    if inputs and user_ns is not None:
+        for name in inputs:
+            if name not in user_ns:
+                raise KeyError(f"%%kiwi -i: Python variable {name!r} is not defined")
+            sess[name] = user_ns[name]
+
     for line_no, raw in enumerate(code.splitlines(), start=1):
         line = raw.rstrip("\r")
         trimmed = line.strip(" \t")
@@ -69,6 +94,9 @@ def _run_code(code: str, device: str = "auto") -> None:
         if res.status != "ok":
             raise RuntimeError(f"kiwi line {line_no}: !{res.status}")
         if res.echoed and res.text is not None:
+            if res.display_mime == "text/html" and res.display_data:
+                display({"text/plain": res.text, "text/html": res.display_data}, raw=True)
+                continue
             if res.display_mime and res.display_data and "vegalite" in res.display_mime:
                 try:
                     spec = json.loads(res.display_data)
@@ -81,6 +109,10 @@ def _run_code(code: str, device: str = "auto") -> None:
                     pass
             print(res.text)
 
+    if outputs and user_ns is not None:
+        for name in outputs:
+            user_ns[name] = sess[name]
+
 
 def load_ipython_extension(ipython) -> None:
     from IPython.core.magic import Magics, line_cell_magic, line_magic, magics_class
@@ -89,18 +121,24 @@ def load_ipython_extension(ipython) -> None:
     class KiwiMagics(Magics):
         @line_cell_magic("k")
         def k(self, line: str, cell: Optional[str] = None) -> None:
-            device, _ = _parse_device_flag(line, cell is not None)
-            _run_code(cell if cell is not None else line, device=device)
+            if cell is None:
+                _run_code(line, device="auto")
+            else:
+                device, inputs, outputs = _parse_magic_args(line)
+                _run_code(cell, device=device, inputs=inputs, outputs=outputs, user_ns=self.shell.user_ns)
 
         @line_cell_magic("kiwi")
         def kiwi(self, line: str, cell: Optional[str] = None) -> None:
-            device, _ = _parse_device_flag(line, cell is not None)
-            _run_code(cell if cell is not None else line, device=device)
+            if cell is None:
+                _run_code(line, device="auto")
+            else:
+                device, inputs, outputs = _parse_magic_args(line)
+                _run_code(cell, device=device, inputs=inputs, outputs=outputs, user_ns=self.shell.user_ns)
 
         @line_magic("kinfo")
         def kinfo(self, line: str = "") -> None:
             device = "gpu" if "--gpu" in line else ("cpu" if "--cpu" in line else "auto")
-            sess = _get_session(device)
+            sess = session(device)
             print(f"kiwi      : {sess.runtime_info()}")
             print(f"library   : {find_library_path()}")
             print(f"python    : {sys.version.split()[0]} ({platform.platform()})")
@@ -118,7 +156,7 @@ def load_ipython_extension(ipython) -> None:
         @line_magic("ksmoke")
         def ksmoke(self, line: str = "") -> None:
             device = "gpu" if "--gpu" in line else ("cpu" if "--cpu" in line else "auto")
-            sess = _get_session(device)
+            sess = session(device)
             checks = [
                 ("sum", "+/!100", "4950"),
                 ("matmul_f32", "a:64 64#1.0e; +/+/(+/*)\\:[a;a]", "262144.0"),
