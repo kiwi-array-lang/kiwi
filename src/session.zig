@@ -121,6 +121,7 @@ pub const Session = struct {
             @ptrCast(&nativeSqrt),
         };
         try self.registerNative("matmul", nativeMatmul, null, 2);
+        try self.registerNative("reshape", nativeReshape, null, 2);
         try self.registerNative("date", nativeCivilDate, null, 3);
         try self.registerNative("fromcsv", nativeFromCsv, null, 1);
         try self.registerNative("fromjson", nativeFromJson, null, 1);
@@ -310,15 +311,56 @@ fn nativeSqrt(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     return unaryFloatNative(fnSqrt, .sqrt, vm, args);
 }
 
+fn isObjGpuCached(hdr: *const heap_mod.ObjHeader) bool {
+    if (hdr.flags.gpu_cached) return true;
+    if (hdr.kind == .strided_view) {
+        const view: *const heap_mod.StridedView = @fieldParentPtr("header", hdr);
+        return view.base.header.flags.gpu_cached;
+    }
+    return false;
+}
+
 fn nativeMatmul(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     if (args.len != 2) return error.Arity;
     if (!table_mod.isArray(args[0]) or !table_mod.isArray(args[1])) return error.Type;
     const lh = args[0].asObj();
     const rh = args[1].asObj();
     const min_dim: usize = if (vm.gpu_mode == .metal) 128 else if (gpu_mod.is_cuda) 512 else 1536;
-    const gpu = if (array_mod.arrayLen(lh) >= min_dim or (lh.rank == 2 and array_mod.arrayLen(lh) >= min_dim * min_dim)) vm.ensureGpu() else vm.gpu;
+    const any_cached = isObjGpuCached(lh) or isObjGpuCached(rh);
+    const gpu = if (any_cached or array_mod.arrayLen(lh) >= min_dim or (lh.rank >= 2 and array_mod.arrayLen(lh) >= min_dim * min_dim)) vm.ensureGpu() else vm.gpu;
     if (try kernels.tryMatmulRowLists(vm.heap, gpu, vm.pool, lh, rh)) |mat_val| return mat_val;
     return kernels.matmul2DWithGpu(vm.heap, gpu, vm.pool, lh, rh);
+}
+
+/// Zero-copy N-D tensor reshape: `reshape[8 128 64; x]` -> flat rank-N view/array with identical element count.
+fn nativeReshape(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (args.len != 2) return error.Arity;
+    if (!table_mod.isArray(args[1])) return error.Type;
+    var dims: [heap_mod.max_rank]usize = undefined;
+    var ndims: usize = 0;
+    if (args[0].isInt()) {
+        const d = args[0].asInt();
+        if (d < 0) return error.Domain;
+        dims[0] = @intCast(d);
+        ndims = 1;
+    } else if (table_mod.isArray(args[0])) {
+        const sh = args[0].asObj();
+        if (!sh.dtype.isSignedInt() and sh.dtype != .bit) return error.Type;
+        const n = array_mod.arrayLen(sh);
+        if (n == 0 or n > heap_mod.max_rank) return error.Rank;
+        ndims = n;
+        for (0..n) |i| {
+            const elem = try array_mod.getElement(vm.heap, sh, i);
+            defer vm.heap.release(elem);
+            if (!elem.isInt()) return error.Type;
+            const d = elem.asInt();
+            if (d < 0) return error.Domain;
+            dims[i] = @intCast(d);
+        }
+    } else {
+        return error.Type;
+    }
+    return array_mod.reshape(vm.heap, @constCast(args[1].asObj()), dims[0..ndims]);
 }
 
 /// Howard Hinnant proleptic Gregorian civil date -> days since 2000-01-01 (K epoch).

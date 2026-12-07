@@ -466,6 +466,26 @@ fn matchBuiltinBinaryOp(base: Value) ?kernels.BinaryOp {
     };
 }
 
+fn unwrapEachChain(base: Value) struct { inner: Value, depth: u8 } {
+    var cur = base;
+    var depth: u8 = 0;
+    while (cur.tag() == .closure and depth < 4) {
+        const clos: *const heap_mod.ClosureObj = @fieldParentPtr("header", cur.asHeapHeader());
+        switch (clos.payload) {
+            .derived => |d| {
+                if (d.adverb == .each) {
+                    cur = d.base;
+                    depth += 1;
+                    continue;
+                }
+                break;
+            },
+            else => break,
+        }
+    }
+    return .{ .inner = cur, .depth = depth };
+}
+
 fn tryGpuBroadcast2DRow(
     vm: *Vm,
     op: kernels.BinaryOp,
@@ -475,14 +495,14 @@ fn tryGpuBroadcast2DRow(
 ) KError!?Value {
     if (comptime !gpu_mod.is_gpu_host) return null;
     if (mat_hdr.kind != .dense_array or vec_hdr.kind != .dense_array or mat_hdr.dtype != .f32 or vec_hdr.dtype != .f32) return null;
-    if (mat_hdr.rank != 2 or vec_hdr.rank != 1) return null;
+    if (mat_hdr.rank < 2 or vec_hdr.rank != 1) return null;
     const md: *const DenseHeader = @fieldParentPtr("header", mat_hdr);
     const vd: *const DenseHeader = @fieldParentPtr("header", vec_hdr);
     var m_buf: [1]usize = undefined;
     const mdims = md.dimsSlice(&m_buf);
-    const rows = mdims[0];
-    const cols = mdims[1];
-    if (vd.len != cols or md.len == 0) return null;
+    const cols = mdims[mdims.len - 1];
+    if (cols == 0 or vd.len != cols or md.len == 0) return null;
+    const rows = md.len / cols;
     const any_cached = mat_hdr.flags.gpu_cached or vec_hdr.flags.gpu_cached;
     const eager_ok = if (comptime gpu_mod.is_metal)
         (vm.gpu_mode == .metal and md.len >= 65_536)
@@ -491,8 +511,7 @@ fn tryGpuBroadcast2DRow(
     if (!any_cached and !eager_ok) return null;
 
     const g = vm.ensureGpu() orelse return null;
-    const out_dims = [_]usize{ rows, cols };
-    const out = try vm.heap.allocDense(.f32, md.len, &out_dims);
+    const out = try vm.heap.allocDense(.f32, md.len, mdims);
     errdefer vm.heap.releaseHeader(&out.header);
     if (g.broadcast2DF32Resident(@intFromEnum(op), md, vd, out, rows, cols, true, swap)) {
         return Value.obj(&out.header);
@@ -514,66 +533,81 @@ fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
         if (!isArray(x)) return vm.callValue(base, &.{x});
         const hdr = x.asObj();
 
-        // Contiguous/strided 2D row reduction & argmax fast paths:
-        // `+/ 'z`, `|/ 'z`, `&/ 'z`, `(*>)'z`, `{*>x}'z`, `(*<)'z`, `{*<x}'z`
-        if (hdr.rank == 2 and hdr.dtype.isNumeric()) {
-            var d_buf: [1]usize = undefined;
-            const dims = array_mod.arrayDims(hdr, &d_buf);
-            const rows = dims[0];
-            const cols = dims[1];
-            if (cols > 0) {
-                if (matchRowReduce(base)) |rop| {
-                    if (comptime gpu_mod.is_gpu_host) {
-                        if (hdr.kind == .dense_array and hdr.dtype == .f32) {
-                            const ad: *const DenseHeader = @fieldParentPtr("header", hdr);
-                            const eager_ok = if (comptime gpu_mod.is_metal)
-                                (vm.gpu_mode == .metal and ad.len >= 65_536)
-                            else
-                                ((vm.gpu_mode == .metal and ad.len >= 65_536) or ad.len >= gpu_mod.default_unary_min_len);
-                            if (hdr.flags.gpu_cached or eager_ok) {
-                                if (vm.ensureGpu()) |g| {
-                                    const out = try heap.allocDense(.f32, rows, null);
-                                    errdefer heap.releaseHeader(&out.header);
-                                    const gpu_rop: gpu_mod.ReduceOp = switch (rop) {
-                                        .sum => .sum,
-                                        .min => .min,
-                                        .max => .max,
-                                    };
-                                    if (g.reduceRowsF32Resident(gpu_rop, ad, out, rows, cols)) {
-                                        return Value.obj(&out.header);
+        // Contiguous/strided N-D last-2D transpose (`+'K` on rank 3, `(+')'K` on rank 4),
+        // plus N-D last-axis row reduction & argmax fast paths:
+        // rank 2: `+/ 'z`, `|/ 'z`, `&/ 'z`, `(*>)'z`;
+        // rank 3: `(+/')'z`, `(|/')'z`, `(&/')'z`, `((*>)')'z`; rank 4: `((|/')')'z`, etc.
+        if (hdr.rank >= 2 and hdr.dtype.isNumeric()) {
+            const chain = unwrapEachChain(base);
+            const target_rank: u8 = 2 + chain.depth;
+
+            // O(1) zero-copy batched last-2-dims transpose: `+'K` on rank-3 `[B,T,D]->[B,D,T]`, `(+')'K` on rank-4 `[B,H,T,D]->[B,H,D,T]`
+            if (chain.inner.tag() == .builtin and chain.inner.asBuiltin() == .add and hdr.rank == 3 + chain.depth) {
+                return array_mod.transposeLast2D(heap, @constCast(hdr));
+            }
+
+            if (hdr.rank == target_rank) {
+                var d_buf: [1]usize = undefined;
+                const dims = array_mod.arrayDims(hdr, &d_buf);
+                const cols = dims[dims.len - 1];
+                if (cols > 0) {
+                    var rows: usize = 1;
+                    for (dims[0 .. dims.len - 1]) |d| rows *= d;
+                    const out_dims: ?[]const usize = if (dims.len > 2) dims[0 .. dims.len - 1] else null;
+
+                    if (matchRowReduce(chain.inner)) |rop| {
+                        if (comptime gpu_mod.is_gpu_host) {
+                            if (hdr.kind == .dense_array and hdr.dtype == .f32) {
+                                const ad: *const DenseHeader = @fieldParentPtr("header", hdr);
+                                const eager_ok = if (comptime gpu_mod.is_metal)
+                                    (vm.gpu_mode == .metal and ad.len >= 65_536)
+                                else
+                                    ((vm.gpu_mode == .metal and ad.len >= 65_536) or ad.len >= gpu_mod.default_unary_min_len);
+                                if (hdr.flags.gpu_cached or eager_ok) {
+                                    if (vm.ensureGpu()) |g| {
+                                        const out = try heap.allocDense(.f32, rows, out_dims);
+                                        errdefer heap.releaseHeader(&out.header);
+                                        const gpu_rop: gpu_mod.ReduceOp = switch (rop) {
+                                            .sum => .sum,
+                                            .min => .min,
+                                            .max => .max,
+                                        };
+                                        if (g.reduceRowsF32Resident(gpu_rop, ad, out, rows, cols)) {
+                                            return Value.obj(&out.header);
+                                        }
+                                        heap.releaseHeader(&out.header);
                                     }
-                                    heap.releaseHeader(&out.header);
                                 }
                             }
                         }
+                        return switch (rop) {
+                            .sum => kernels.reduceRows2D(heap, vm.pool, .sum, hdr),
+                            .min => kernels.reduceRows2D(heap, vm.pool, .min, hdr),
+                            .max => kernels.reduceRows2D(heap, vm.pool, .max, hdr),
+                        };
                     }
-                    return switch (rop) {
-                        .sum => kernels.reduceRows2D(heap, vm.pool, .sum, hdr),
-                        .min => kernels.reduceRows2D(heap, vm.pool, .min, hdr),
-                        .max => kernels.reduceRows2D(heap, vm.pool, .max, hdr),
-                    };
-                }
-                if (matchRowArgmax(base)) |desc| {
-                    if (comptime gpu_mod.is_gpu_host) {
-                        if (hdr.kind == .dense_array and hdr.dtype == .f32) {
-                            const ad: *const DenseHeader = @fieldParentPtr("header", hdr);
-                            const eager_ok = if (comptime gpu_mod.is_metal)
-                                (vm.gpu_mode == .metal and ad.len >= 65_536)
-                            else
-                                ((vm.gpu_mode == .metal and ad.len >= 65_536) or ad.len >= gpu_mod.default_unary_min_len);
-                            if (hdr.flags.gpu_cached or eager_ok) {
-                                if (vm.ensureGpu()) |g| {
-                                    const out = try heap.allocDense(.i32, rows, null);
-                                    errdefer heap.releaseHeader(&out.header);
-                                    if (g.argmaxRowsF32Resident(desc, ad, out, rows, cols)) {
-                                        return Value.obj(&out.header);
+                    if (matchRowArgmax(chain.inner)) |desc| {
+                        if (comptime gpu_mod.is_gpu_host) {
+                            if (hdr.kind == .dense_array and hdr.dtype == .f32) {
+                                const ad: *const DenseHeader = @fieldParentPtr("header", hdr);
+                                const eager_ok = if (comptime gpu_mod.is_metal)
+                                    (vm.gpu_mode == .metal and ad.len >= 65_536)
+                                else
+                                    ((vm.gpu_mode == .metal and ad.len >= 65_536) or ad.len >= gpu_mod.default_unary_min_len);
+                                if (hdr.flags.gpu_cached or eager_ok) {
+                                    if (vm.ensureGpu()) |g| {
+                                        const out = try heap.allocDense(.i32, rows, out_dims);
+                                        errdefer heap.releaseHeader(&out.header);
+                                        if (g.argmaxRowsF32Resident(desc, ad, out, rows, cols)) {
+                                            return Value.obj(&out.header);
+                                        }
+                                        heap.releaseHeader(&out.header);
                                     }
-                                    heap.releaseHeader(&out.header);
                                 }
                             }
                         }
+                        return kernels.argmaxRows2D(heap, vm.pool, desc, hdr);
                     }
-                    return kernels.argmaxRows2D(heap, vm.pool, desc, hdr);
                 }
             }
         }
@@ -651,17 +685,15 @@ fn evalEachRight(vm: *Vm, base: Value, args: []const Value) KError!Value {
     const rhs = args[1];
     if (!isArray(rhs)) return vm.callValue(base, &.{ lhs, rhs });
     const rh = rhs.asObj();
-    // Contiguous 2D trailing-axis (row/bias) broadcast: `b +/: mat` -> rank-2 `(M, N)` dense
-    if (isArray(lhs) and rh.rank == 2 and lhs.asObj().rank == 1 and rh.dtype.isNumeric() and lhs.asObj().dtype.isNumeric()) {
+    // Contiguous N-D trailing-axis (row/bias) broadcast: `b +/: mat` -> rank-R `(..., M, N)` dense
+    if (isArray(lhs) and rh.rank >= 2 and lhs.asObj().rank == 1 and rh.dtype.isNumeric() and lhs.asObj().dtype.isNumeric()) {
         if (matchBuiltinBinaryOp(base)) |bop| {
             const lh = lhs.asObj();
             var r_buf: [1]usize = undefined;
             const rdims = array_mod.arrayDims(rh, &r_buf);
-            if (array_mod.arrayLen(lh) == rdims[1]) {
+            if (array_mod.arrayLen(lh) == rdims[rdims.len - 1]) {
                 if (try tryGpuBroadcast2DRow(vm, bop, rh, lh, true)) |gv| return gv;
-                return switch (bop) {
-                    inline else => |op| kernels.broadcast2DReuse(heap, vm.pool, op, rh, lh, true, true, null),
-                };
+                return kernels.broadcast2DReuse(heap, vm.pool, bop, rh, lh, true, true, null);
             }
         }
     }
@@ -715,17 +747,15 @@ fn evalEachLeft(vm: *Vm, base: Value, args: []const Value) KError!Value {
         }
     }
 
-    // Contiguous 2D trailing-axis (row/bias) broadcast: `mat +\: b` -> rank-2 `(M, N)` dense
-    if (isArray(rhs) and lh.rank == 2 and rhs.asObj().rank == 1 and lh.dtype.isNumeric() and rhs.asObj().dtype.isNumeric()) {
+    // Contiguous N-D trailing-axis (row/bias) broadcast: `mat +\: b` -> rank-R `(..., M, N)` dense
+    if (isArray(rhs) and lh.rank >= 2 and rhs.asObj().rank == 1 and lh.dtype.isNumeric() and rhs.asObj().dtype.isNumeric()) {
         if (matchBuiltinBinaryOp(base)) |bop| {
             const rh = rhs.asObj();
             var l_buf: [1]usize = undefined;
             const ldims = array_mod.arrayDims(lh, &l_buf);
-            if (array_mod.arrayLen(rh) == ldims[1]) {
+            if (array_mod.arrayLen(rh) == ldims[ldims.len - 1]) {
                 if (try tryGpuBroadcast2DRow(vm, bop, lh, rh, false)) |gv| return gv;
-                return switch (bop) {
-                    inline else => |op| kernels.broadcast2DReuse(heap, vm.pool, op, lh, rh, true, false, null),
-                };
+                return kernels.broadcast2DReuse(heap, vm.pool, bop, lh, rh, true, false, null);
             }
         }
     }

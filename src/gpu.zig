@@ -15,7 +15,7 @@ pub const is_cuda = gpu_cuda.is_cuda_host;
 pub const is_tpu = gpu_tpu.is_tpu_host;
 pub const is_gpu_host = is_metal or is_cuda;
 
-/// On Linux x86_64, dynamically probes CUDA first and Cloud TPU (PJRT `libtpu.so`) second.
+/// On Linux x86_64, dynamically probes NVIDIA CUDA, AMD ROCm/HIP, and Cloud TPU (PJRT `libtpu.so`).
 /// Other platforms compile directly to their single backend with +0 bytes TPU code.
 pub const LinuxAccelContext = struct {
     allocator: std.mem.Allocator,
@@ -68,7 +68,7 @@ pub const LinuxAccelContext = struct {
 
     pub fn backendLabel(self: *const LinuxAccelContext) []const u8 {
         return switch (self.backend) {
-            .cuda => "cuda",
+            .cuda => |c| c.backendLabel(),
             .tpu => "tpu",
         };
     }
@@ -141,6 +141,27 @@ pub const LinuxAccelContext = struct {
         const ok = switch (self.backend) {
             .cuda => |c| c.matmulResident(T, a_dense, b_dense, out_dense, m, n, k, trans_a, trans_b),
             .tpu => |t| t.matmulResident(T, a_dense, b_dense, out_dense, m, n, k, trans_a, trans_b),
+        };
+        if (ok) self.dispatches_matmul += 1;
+        return ok;
+    }
+
+    pub fn matmulBatchedResident(
+        self: *LinuxAccelContext,
+        comptime T: type,
+        a_dense: *const heap_mod.DenseHeader,
+        b_dense: *const heap_mod.DenseHeader,
+        out_dense: *heap_mod.DenseHeader,
+        batch: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+    ) bool {
+        const ok = switch (self.backend) {
+            .cuda => |c| c.matmulBatchedResident(T, a_dense, b_dense, out_dense, batch, m, n, k, trans_a, trans_b),
+            .tpu => |t| t.matmulBatchedResident(T, a_dense, b_dense, out_dense, batch, m, n, k, trans_a, trans_b),
         };
         if (ok) self.dispatches_matmul += 1;
         return ok;

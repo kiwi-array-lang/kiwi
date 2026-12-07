@@ -216,6 +216,94 @@ def _maybe_hint_tpu_library() -> None:
         pass
 
 
+def _maybe_hint_rocm_library() -> None:
+    """Preload AMD TheRock ROCm 7+ wheel libs (`_rocm_sdk_core`/`_rocm_sdk_libraries`) when present so dlopen finds them without LD_LIBRARY_PATH."""
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64"):
+        return
+    if os.environ.get("KIWI_ROCM") in ("0", "false", "False"):
+        return
+    if not (os.path.exists("/dev/kfd") or os.path.exists("/dev/dri/renderD128")):
+        return
+    try:
+        import importlib.util
+
+        rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
+        for pkg, sub, groups in (
+            (
+                "_rocm_sdk_core",
+                "lib",
+                (
+                    ("libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so"),
+                    ("libhiprtc.so.7", "libhiprtc.so.6", "libhiprtc.so"),
+                ),
+            ),
+            (
+                "_rocm_sdk_core",
+                "lib/host-math/lib",
+                (("librocm-openblas.so.0",),),
+            ),
+            (
+                "_rocm_sdk_libraries",
+                "lib",
+                (("libhipblas.so.3", "libhipblas.so.2", "libhipblas.so"),),
+            ),
+        ):
+            spec = importlib.util.find_spec(pkg)
+            if not (spec and spec.submodule_search_locations):
+                continue
+            for loc in spec.submodule_search_locations:
+                lib_dir = Path(loc) / sub
+                if not lib_dir.is_dir():
+                    continue
+                for names in groups:
+                    for nm in names:
+                        cand = lib_dir / nm
+                        if cand.is_file():
+                            try:
+                                ctypes.CDLL(str(cand), mode=rtld_global)
+                                break
+                            except OSError:
+                                pass
+    except Exception:
+        pass
+
+
+def _maybe_hint_cuda_library() -> None:
+    """Preload pip-installed NVIDIA CUDA wheel libs (`nvidia.cublas`, `nvidia.cuda_nvrtc`) when present so dlopen finds them without LD_LIBRARY_PATH."""
+    if platform.system() != "Linux" or platform.machine() not in ("x86_64", "AMD64", "aarch64"):
+        return
+    if os.environ.get("KIWI_CUDA") in ("0", "false", "False"):
+        return
+    if not os.path.exists("/dev/nvidiactl"):
+        return
+    try:
+        import importlib.util
+
+        rtld_global = getattr(ctypes, "RTLD_GLOBAL", 0)
+        for pkg, names in (
+            ("nvidia.cublas", ("libcublasLt.so.12", "libcublas.so.12", "libcublas.so.11", "libcublas.so")),
+            ("nvidia.cuda_nvrtc", ("libnvrtc.so.12", "libnvrtc.so.11", "libnvrtc.so")),
+        ):
+            spec = importlib.util.find_spec(pkg)
+            if not (spec and spec.submodule_search_locations):
+                continue
+            for loc in spec.submodule_search_locations:
+                lib_dir = Path(loc) / "lib"
+                if not lib_dir.is_dir():
+                    continue
+                for nm in names:
+                    cand = lib_dir / nm
+                    if cand.is_file():
+                        try:
+                            ctypes.CDLL(str(cand), mode=rtld_global)
+                            if nm.startswith("libcublas.so") or nm.startswith("libnvrtc.so"):
+                                break
+                        except OSError:
+                            pass
+    except Exception:
+        pass
+
+
 class KiwiSession:
     """In-process Kiwi v2 session over the unified `kiwi.h` C ABI (zero per-call FFI frees)."""
 
@@ -223,6 +311,8 @@ class KiwiSession:
         if device not in DEVICE_VALUES:
             raise ValueError(f"Unknown device {device!r}; expected one of {tuple(DEVICE_VALUES)}")
         if device != "cpu":
+            _maybe_hint_cuda_library()
+            _maybe_hint_rocm_library()
             _maybe_hint_tpu_library()
         self.device = device
         self.library_path = Path(library_path) if library_path else find_library_path()

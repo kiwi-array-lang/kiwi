@@ -113,6 +113,8 @@ pub const AnalyzedInputs = struct {
     rows: usize,
     cols: usize,
     is_2d: bool,
+    out_rank: u8 = 1,
+    out_dims: [heap_mod.max_rank]usize = @splat(0),
     all_dense_f32: bool,
     any_gpu_cached: bool,
     scalar_mask: u8,
@@ -121,6 +123,10 @@ pub const AnalyzedInputs = struct {
     scalars: [max_inputs]f64,
     headers: [max_inputs]?*const ObjHeader,
     denses: [max_inputs]?*const DenseHeader,
+
+    pub fn outDimsSlice(self: *const AnalyzedInputs) ?[]const usize {
+        return if (self.out_rank >= 2) self.out_dims[0..self.out_rank] else null;
+    }
 };
 
 /// Inspects runtime input values for `plan`. Returns `null` if any input is incompatible with
@@ -148,12 +154,10 @@ pub fn analyzeInputs(plan: *const FusedPlan, inputs: []const Value) ?AnalyzedInp
     if (!plan.allConstsFitF32()) res.work_dt = .f64;
 
     var has_array = false;
-    var has_2d = false;
-    var dims_2d: [2]usize = .{ 0, 0 };
-    var len_1d: usize = 0;
-    var has_1d = false;
+    var max_rank_seen: u8 = 0;
+    var target_dims: [heap_mod.max_rank]usize = @splat(0);
 
-    // Pass 1: classify each input as scalar or float array and find target shape.
+    // Pass 1: classify each input as scalar or float array and find target shape (highest rank).
     for (inputs, 0..) |v, i| {
         if (v.isObj()) {
             const hdr = v.asObj();
@@ -172,21 +176,12 @@ pub fn analyzeInputs(plan: *const FusedPlan, inputs: []const Value) ?AnalyzedInp
 
             var scratch: [1]usize = undefined;
             const dims = array_mod.arrayDims(hdr, &scratch);
-            if (dims.len == 2) {
-                if (has_2d) {
-                    if (dims[0] != dims_2d[0] or dims[1] != dims_2d[1]) return null;
-                } else {
-                    has_2d = true;
-                    dims_2d = .{ dims[0], dims[1] };
-                }
-            } else if (dims.len == 1) {
-                if (!has_1d) {
-                    has_1d = true;
-                    len_1d = dims[0];
-                }
-            } else {
-                // Rank > 2: keep on general fallback
-                return null;
+            if (dims.len > heap_mod.max_rank) return null;
+            if (dims.len > max_rank_seen) {
+                max_rank_seen = @intCast(dims.len);
+                @memcpy(target_dims[0..dims.len], dims);
+            } else if (dims.len == max_rank_seen) {
+                if (!std.mem.eql(usize, target_dims[0..dims.len], dims)) return null;
             }
         } else if (v.isFloat()) {
             const f = v.asFloat();
@@ -210,10 +205,13 @@ pub fn analyzeInputs(plan: *const FusedPlan, inputs: []const Value) ?AnalyzedInp
     if (!has_array) return null;
     if (res.work_dt != .f32) res.all_dense_f32 = false;
 
-    // Pass 2: validate conformability across all array inputs.
-    if (has_2d) {
-        const rows = dims_2d[0];
-        const cols = dims_2d[1];
+    // Pass 2: validate conformability across all array inputs (supports rank 1..max_rank with leading-axes broadcast).
+    res.out_rank = max_rank_seen;
+    res.out_dims = target_dims;
+    if (max_rank_seen >= 2) {
+        const cols = target_dims[max_rank_seen - 1];
+        var rows: usize = 1;
+        for (target_dims[0 .. max_rank_seen - 1]) |d| rows *= d;
         res.is_2d = true;
         res.rows = rows;
         res.cols = cols;
@@ -222,10 +220,10 @@ pub fn analyzeInputs(plan: *const FusedPlan, inputs: []const Value) ?AnalyzedInp
             const hdr = res.headers[i] orelse continue;
             var scratch: [1]usize = undefined;
             const dims = array_mod.arrayDims(hdr, &scratch);
-            if (dims.len == 2) {
+            if (dims.len == max_rank_seen and std.mem.eql(usize, dims, target_dims[0..max_rank_seen])) {
                 res.kinds[i] = .array;
-            } else if (dims.len == 1 and dims[0] == rows and rows > 0 and cols > 0) {
-                // K leading-axis (column) broadcast: `(M, N) op (M,)`
+            } else if (dims.len == max_rank_seen - 1 and rows > 0 and cols > 0 and std.mem.eql(usize, dims, target_dims[0 .. max_rank_seen - 1])) {
+                // K leading-axes broadcast: `(..., M, N) op (..., M)`
                 res.kinds[i] = .bcast_axis0;
                 res.bcast_axis0_mask |= (@as(u8, 1) << @intCast(i));
             } else {
@@ -233,6 +231,7 @@ pub fn analyzeInputs(plan: *const FusedPlan, inputs: []const Value) ?AnalyzedInp
             }
         }
     } else {
+        const len_1d = target_dims[0];
         res.len = len_1d;
         for (inputs, 0..) |_, i| {
             const hdr = res.headers[i] orelse continue;
@@ -258,8 +257,7 @@ pub fn execCpuFused(
     if (info.len == 0) {
         return switch (plan.reduce) {
             .none => blk: {
-                const out_dims: ?[]const usize = if (info.is_2d) &[_]usize{ info.rows, info.cols } else null;
-                const out = try heap.allocDense(info.work_dt, 0, out_dims);
+                const out = try heap.allocDense(info.work_dt, 0, info.outDimsSlice());
                 break :blk Value.obj(&out.header);
             },
             .sum => Value.float(0.0),
@@ -303,8 +301,7 @@ fn execCpuTyped(
     const n = info.len;
 
     if (plan.reduce == .none) {
-        const out_dims: ?[]const usize = if (info.is_2d) &[_]usize{ info.rows, info.cols } else null;
-        const out = try heap.allocDense(dt, n, out_dims);
+        const out = try heap.allocDense(dt, n, info.outDimsSlice());
         errdefer heap.releaseHeader(&out.header);
         const dst = out.payloadMut(dt);
 
@@ -585,102 +582,28 @@ fn evalTile(
                         @memset(dst_buf, sc_val[ni]);
                         ptrs[ni] = dst_buf;
                     }
-                } else if (!a_sc and !b_sc) {
-                    const as = ptrs[node.a];
-                    const bs = ptrs[node.b];
-                    var j: usize = 0;
-                    switch (node.op) {
-                        .add => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @as(Vec, as[j..][0..lanes].*) + @as(Vec, bs[j..][0..lanes].*);
-                            while (j < cnt) : (j += 1) dst_buf[j] = as[j] + bs[j];
-                        },
-                        .sub => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @as(Vec, as[j..][0..lanes].*) - @as(Vec, bs[j..][0..lanes].*);
-                            while (j < cnt) : (j += 1) dst_buf[j] = as[j] - bs[j];
-                        },
-                        .mul => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @as(Vec, as[j..][0..lanes].*) * @as(Vec, bs[j..][0..lanes].*);
-                            while (j < cnt) : (j += 1) dst_buf[j] = as[j] * bs[j];
-                        },
-                        .div => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @as(Vec, as[j..][0..lanes].*) / @as(Vec, bs[j..][0..lanes].*);
-                            while (j < cnt) : (j += 1) dst_buf[j] = as[j] / bs[j];
-                        },
-                        .min => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @min(@as(Vec, as[j..][0..lanes].*), @as(Vec, bs[j..][0..lanes].*));
-                            while (j < cnt) : (j += 1) dst_buf[j] = @min(as[j], bs[j]);
-                        },
-                        .max => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @max(@as(Vec, as[j..][0..lanes].*), @as(Vec, bs[j..][0..lanes].*));
-                            while (j < cnt) : (j += 1) dst_buf[j] = @max(as[j], bs[j]);
-                        },
-                        else => unreachable,
-                    }
-                    ptrs[ni] = dst_buf;
-                } else if (a_sc) {
-                    const sv: T = sc_val[node.a];
-                    const vs: Vec = @splat(sv);
-                    const bs = ptrs[node.b];
-                    var j: usize = 0;
-                    switch (node.op) {
-                        .add => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = vs + @as(Vec, bs[j..][0..lanes].*);
-                            while (j < cnt) : (j += 1) dst_buf[j] = sv + bs[j];
-                        },
-                        .sub => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = vs - @as(Vec, bs[j..][0..lanes].*);
-                            while (j < cnt) : (j += 1) dst_buf[j] = sv - bs[j];
-                        },
-                        .mul => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = vs * @as(Vec, bs[j..][0..lanes].*);
-                            while (j < cnt) : (j += 1) dst_buf[j] = sv * bs[j];
-                        },
-                        .div => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = vs / @as(Vec, bs[j..][0..lanes].*);
-                            while (j < cnt) : (j += 1) dst_buf[j] = sv / bs[j];
-                        },
-                        .min => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @min(vs, @as(Vec, bs[j..][0..lanes].*));
-                            while (j < cnt) : (j += 1) dst_buf[j] = @min(sv, bs[j]);
-                        },
-                        .max => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @max(vs, @as(Vec, bs[j..][0..lanes].*));
-                            while (j < cnt) : (j += 1) dst_buf[j] = @max(sv, bs[j]);
-                        },
-                        else => unreachable,
-                    }
-                    ptrs[ni] = dst_buf;
                 } else {
-                    const as = ptrs[node.a];
-                    const sv: T = sc_val[node.b];
-                    const vs: Vec = @splat(sv);
-                    var j: usize = 0;
-                    switch (node.op) {
-                        .add => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @as(Vec, as[j..][0..lanes].*) + vs;
-                            while (j < cnt) : (j += 1) dst_buf[j] = as[j] + sv;
-                        },
-                        .sub => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @as(Vec, as[j..][0..lanes].*) - vs;
-                            while (j < cnt) : (j += 1) dst_buf[j] = as[j] - sv;
-                        },
-                        .mul => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @as(Vec, as[j..][0..lanes].*) * vs;
-                            while (j < cnt) : (j += 1) dst_buf[j] = as[j] * sv;
-                        },
-                        .div => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @as(Vec, as[j..][0..lanes].*) / vs;
-                            while (j < cnt) : (j += 1) dst_buf[j] = as[j] / sv;
-                        },
-                        .min => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @min(@as(Vec, as[j..][0..lanes].*), vs);
-                            while (j < cnt) : (j += 1) dst_buf[j] = @min(as[j], sv);
-                        },
-                        .max => {
-                            while (j + lanes <= cnt) : (j += lanes) dst_buf[j..][0..lanes].* = @max(@as(Vec, as[j..][0..lanes].*), vs);
-                            while (j < cnt) : (j += 1) dst_buf[j] = @max(as[j], sv);
-                        },
+                    const kop: kernels.BinaryOp = switch (node.op) {
+                        .add => .add,
+                        .sub => .sub,
+                        .mul => .mul,
+                        .div => .div,
+                        .min => .min,
+                        .max => .max,
                         else => unreachable,
+                    };
+                    if (!a_sc and !b_sc) {
+                        switch (kop) {
+                            inline else => |cop| kernels.simdFloatBinary(T, cop, ptrs[node.a], ptrs[node.b], dst_buf),
+                        }
+                    } else if (a_sc) {
+                        switch (kop) {
+                            inline else => |cop| kernels.simdFloatBinaryScalar(T, cop, ptrs[node.b], sc_val[node.a], true, dst_buf),
+                        }
+                    } else {
+                        switch (kop) {
+                            inline else => |cop| kernels.simdFloatBinaryScalar(T, cop, ptrs[node.a], sc_val[node.b], false, dst_buf),
+                        }
                     }
                     ptrs[ni] = dst_buf;
                 }
@@ -765,3 +688,175 @@ pub const FusedGpuResult = union(enum) {
     array,
     scalar: f32,
 };
+
+// ---------------------------------------------------------------------------
+// Differential Oracle Test: Random FusedPlan DAGs vs Scalar Reference (0 Leaks)
+// ---------------------------------------------------------------------------
+
+fn evalScalarOracle(
+    comptime T: type,
+    plan: *const FusedPlan,
+    in0: []const T,
+    in1: []const T,
+    in2_scalar: T,
+    bcast_in1: bool,
+    cols: usize,
+    idx: usize,
+) T {
+    var vals: [max_nodes]T = undefined;
+    for (0..plan.node_count) |ni| {
+        const node = plan.nodes[ni];
+        vals[ni] = switch (node.op) {
+            .const_f64 => @floatCast(plan.consts[node.a]),
+            .input => switch (node.a) {
+                0 => in0[idx],
+                1 => if (bcast_in1) in1[idx / cols] else in1[idx],
+                2 => in2_scalar,
+                else => unreachable,
+            },
+            .add, .sub, .mul, .div, .min, .max => applyBinScalar(T, node.op, vals[node.a], vals[node.b]),
+            .neg => -vals[node.a],
+            .exp, .log, .sin, .cos, .tanh, .sqrt => applyUnaryScalar(T, node.op, vals[node.a]),
+        };
+    }
+    return vals[plan.node_count - 1];
+}
+
+test "differential oracle: 64 seeded random FusedPlan DAGs match scalar reference across f32/f64/2D/reduce with zero leaks" {
+    const AccountingAllocator = @import("accounting_allocator.zig").AccountingAllocator;
+    var acct = AccountingAllocator.init(std.testing.allocator);
+    {
+        var heap = Heap.init(acct.allocator(), 0);
+        defer heap.deinit();
+
+        const rows: usize = 13;
+        const cols: usize = 41; // non-multiple of SIMD lanes & tile_len (533 elems)
+        const n: usize = rows * cols;
+        const dims2d = [_]usize{ rows, cols };
+
+        const a32 = try heap.allocDense(.f32, n, null);
+        defer heap.releaseHeader(&a32.header);
+        const b32 = try heap.allocDense(.f32, n, null);
+        defer heap.releaseHeader(&b32.header);
+        const a64 = try heap.allocDense(.f64, n, null);
+        defer heap.releaseHeader(&a64.header);
+        const b64 = try heap.allocDense(.f64, n, null);
+        defer heap.releaseHeader(&b64.header);
+        const m2d = try heap.allocDense(.f32, n, &dims2d);
+        defer heap.releaseHeader(&m2d.header);
+        const r1d = try heap.allocDense(.f32, rows, null);
+        defer heap.releaseHeader(&r1d.header);
+
+        var prng = std.Random.DefaultPrng.init(0x5eed_f05e);
+        const rng = prng.random();
+        for (0..n) |i| {
+            const x: f32 = rng.float(f32) * 1.6 - 0.8;
+            const y: f32 = rng.float(f32) * 1.6 - 0.8;
+            a32.payloadMut(.f32)[i] = x;
+            b32.payloadMut(.f32)[i] = y;
+            a64.payloadMut(.f64)[i] = @floatCast(x);
+            b64.payloadMut(.f64)[i] = @floatCast(y);
+            m2d.payloadMut(.f32)[i] = x;
+        }
+        for (0..rows) |r| {
+            r1d.payloadMut(.f32)[r] = rng.float(f32) * 1.2 - 0.6;
+        }
+
+        const bin_ops = [_]FusedOp{ .add, .sub, .mul, .min, .max };
+        const un_ops = [_]FusedOp{ .neg, .exp, .sin, .cos, .tanh };
+        const reds = [_]FusedReduce{ .none, .sum, .min, .max };
+
+        for (0..64) |case_idx| {
+            var plan = FusedPlan{
+                .num_inputs = 3,
+                .num_consts = 2,
+                .reduce = reds[case_idx % reds.len],
+            };
+            plan.consts[0] = 0.25 + @as(f64, @floatFromInt(case_idx % 5)) * 0.15;
+            plan.consts[1] = -0.35;
+
+            // Seed 5 leaf nodes (in0, in1, in2_scalar, const0, const1)
+            plan.nodes[0] = .{ .op = .input, .a = 0, .b = 0 };
+            plan.nodes[1] = .{ .op = .input, .a = 1, .b = 0 };
+            plan.nodes[2] = .{ .op = .input, .a = 2, .b = 0 };
+            plan.nodes[3] = .{ .op = .const_f64, .a = 0, .b = 0 };
+            plan.nodes[4] = .{ .op = .const_f64, .a = 1, .b = 0 };
+            plan.node_count = 5;
+
+            const extra_ops: usize = 2 + (case_idx % 7); // total 7..13 nodes
+            for (0..extra_ops) |_| {
+                const cur = plan.node_count;
+                if (rng.boolean()) {
+                    const op = bin_ops[rng.intRangeLessThan(usize, 0, bin_ops.len)];
+                    const lhs: u8 = rng.intRangeLessThan(u8, 0, cur);
+                    const rhs: u8 = rng.intRangeLessThan(u8, 0, cur);
+                    plan.nodes[cur] = .{ .op = op, .a = lhs, .b = rhs };
+                } else {
+                    const op = un_ops[rng.intRangeLessThan(usize, 0, un_ops.len)];
+                    const arg: u8 = rng.intRangeLessThan(u8, 0, cur);
+                    plan.nodes[cur] = .{ .op = op, .a = arg, .b = 0 };
+                }
+                plan.node_count += 1;
+            }
+            plan.computeHash();
+
+            const sc_val: f64 = 0.42;
+            const mode = case_idx % 3; // 0 = f32 1D, 1 = f64 1D, 2 = f32 2D col-broadcast
+            const inputs = switch (mode) {
+                0 => [_]Value{ Value.obj(&a32.header), Value.obj(&b32.header), Value.float(sc_val) },
+                1 => [_]Value{ Value.obj(&a64.header), Value.obj(&b64.header), Value.float(sc_val) },
+                2 => [_]Value{ Value.obj(&m2d.header), Value.obj(&r1d.header), Value.float(sc_val) },
+                else => unreachable,
+            };
+            const info = analyzeInputs(&plan, &inputs).?;
+            const got = try execCpuFused(&heap, null, &plan, &info);
+            defer heap.release(got);
+
+            if (mode == 1) {
+                if (plan.reduce == .none) {
+                    const got_sl = array_mod.contiguousSlice(.f64, got.asObj()).?;
+                    for (0..n) |i| {
+                        const want = evalScalarOracle(f64, &plan, a64.payloadConst(.f64), b64.payloadConst(.f64), sc_val, false, cols, i);
+                        if (std.math.isFinite(want)) try std.testing.expectApproxEqAbs(want, got_sl[i], 1e-9);
+                    }
+                } else {
+                    var acc: f64 = switch (plan.reduce) {
+                        .sum => 0.0,
+                        .min => std.math.inf(f64),
+                        .max => -std.math.inf(f64),
+                        .none => unreachable,
+                    };
+                    for (0..n) |i| {
+                        const w = evalScalarOracle(f64, &plan, a64.payloadConst(.f64), b64.payloadConst(.f64), sc_val, false, cols, i);
+                        acc = combineReduce(f64, plan.reduce, acc, w);
+                    }
+                    if (std.math.isFinite(acc)) try std.testing.expectApproxEqAbs(acc, got.asFloat(), 1e-7 * (@abs(acc) + 1.0));
+                }
+            } else {
+                const in0 = if (mode == 0) a32.payloadConst(.f32) else m2d.payloadConst(.f32);
+                const in1 = if (mode == 0) b32.payloadConst(.f32) else r1d.payloadConst(.f32);
+                const bcast = (mode == 2);
+                if (plan.reduce == .none) {
+                    const got_sl = array_mod.contiguousSlice(.f32, got.asObj()).?;
+                    for (0..n) |i| {
+                        const want = evalScalarOracle(f32, &plan, in0, in1, @floatCast(sc_val), bcast, cols, i);
+                        if (std.math.isFinite(want)) try std.testing.expectApproxEqAbs(want, got_sl[i], 1e-4 * (@abs(want) + 1.0));
+                    }
+                } else {
+                    var acc: f32 = switch (plan.reduce) {
+                        .sum => 0.0,
+                        .min => std.math.inf(f32),
+                        .max => -std.math.inf(f32),
+                        .none => unreachable,
+                    };
+                    for (0..n) |i| {
+                        const w = evalScalarOracle(f32, &plan, in0, in1, @floatCast(sc_val), bcast, cols, i);
+                        acc = combineReduce(f32, plan.reduce, acc, w);
+                    }
+                    if (std.math.isFinite(acc)) try std.testing.expectApproxEqAbs(@as(f64, acc), got.asFloat(), 1e-3 * (@abs(@as(f64, acc)) + 1.0));
+                }
+            }
+        }
+    }
+    try acct.expectZeroLeaks();
+}

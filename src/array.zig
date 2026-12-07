@@ -191,6 +191,32 @@ pub fn initIota(heap: *Heap, n: usize) KError!Value {
 
 pub fn getDenseElement(heap: *Heap, dense: *const DenseHeader, idx: usize) KError!Value {
     std.debug.assert(idx < dense.len);
+    if (comptime heap_mod.is_gpu_host) {
+        if (dense.header.flags.gpu_dirty) {
+            if (heap_mod.gpu_peek_fn) |peek| {
+                const dt = dense.header.dtype;
+                if (dt != .bit and dt != .val) {
+                    const eb = dt.elemBytes();
+                    var raw: [8]u8 align(8) = undefined;
+                    if (peek(dense, idx * eb, raw[0..eb])) {
+                        return switch (dt) {
+                            .u8 => Value.char(raw[0]),
+                            .i8 => Value.inlineInt(@as(i64, @as(i8, @bitCast(raw[0])))),
+                            .i16 => Value.inlineInt(@as(i64, std.mem.bytesToValue(i16, raw[0..2]))),
+                            .i32 => Value.inlineInt(@as(i64, std.mem.bytesToValue(i32, raw[0..4]))),
+                            .i64 => heap.intValue(std.mem.bytesToValue(i64, raw[0..8])),
+                            .f16 => Value.float32(@floatCast(std.mem.bytesToValue(f16, raw[0..2]))),
+                            .bf16 => Value.float32(heap_mod.bf16ToF32(std.mem.bytesToValue(u16, raw[0..2]))),
+                            .f32 => Value.float32(std.mem.bytesToValue(f32, raw[0..4])),
+                            .f64 => Value.float(std.mem.bytesToValue(f64, raw[0..8])),
+                            .sym => Value.sym(std.mem.bytesToValue(u32, raw[0..4])),
+                            .bit, .val => unreachable,
+                        };
+                    }
+                }
+            }
+        }
+    }
     return switch (dense.header.dtype) {
         .bit => Value.fromBool(bitGet(dense.payloadConst(.bit), idx)),
         .u8 => Value.char(dense.payloadConst(.u8)[idx]),
@@ -408,14 +434,21 @@ pub fn reverseAxis0(heap: *Heap, hdr: *ObjHeader) KError!Value {
     return sliceAxis0(heap, hdr, axis0 - 1, axis0, -1);
 }
 
+/// O(1) last-2-dims transpose via flat strided view (works for rank >= 2, e.g. 2D `[M,N]->[N,M]` and 3D/4D batched `[...,T,D]->[...,D,T]`).
+pub fn transposeLast2D(heap: *Heap, hdr: *ObjHeader) KError!Value {
+    if (hdr.rank < 2) return error.Rank;
+    const r: usize = hdr.rank;
+    var p = extractStridedParams(hdr);
+    std.mem.swap(usize, &p.shape[r - 2], &p.shape[r - 1]);
+    std.mem.swap(isize, &p.strides[r - 2], &p.strides[r - 1]);
+    const view = try heap.allocStrided(p.base, p.elem_offset, p.len, p.shape[0..r], p.strides[0..r]);
+    return Value.obj(&view.header);
+}
+
 /// O(1) 2D transpose via flat strided view.
 pub fn transpose2D(heap: *Heap, hdr: *ObjHeader) KError!Value {
     if (hdr.rank != 2) return error.Rank;
-    var p = extractStridedParams(hdr);
-    std.mem.swap(usize, &p.shape[0], &p.shape[1]);
-    std.mem.swap(isize, &p.strides[0], &p.strides[1]);
-    const view = try heap.allocStrided(p.base, p.elem_offset, p.len, p.shape[0..2], p.strides[0..2]);
-    return Value.obj(&view.header);
+    return transposeLast2D(heap, hdr);
 }
 
 /// O(1) view reshape when contiguous; materializes once into `new_dims` when non-contiguous or range.

@@ -393,7 +393,7 @@ fn simdIntBinaryChecked(comptime T: type, comptime op: BinaryOp, a: []const T, b
     return true;
 }
 
-fn simdFloatBinary(comptime T: type, comptime op: BinaryOp, a: []const T, b: []const T, dst: []T) void {
+pub fn simdFloatBinary(comptime T: type, comptime op: BinaryOp, a: []const T, b: []const T, dst: []T) void {
     const n = dst.len;
     const lanes = simdLanes(T);
     const Vec = @Vector(lanes, T);
@@ -461,14 +461,14 @@ fn simdCompareWord(comptime T: type, comptime op: CompareOp, a: []const T, b: []
 /// Elementwise binary numeric operation `left op right`.
 /// Preserves shape (must match), uses zero-copy SIMD when homogeneous contiguous,
 /// chunked L1 loader otherwise, and inline SIMD overflow promotion for narrow ints.
-pub fn binaryArrays(heap: *Heap, comptime op: BinaryOp, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader) KError!Value {
+pub fn binaryArrays(heap: *Heap, op: BinaryOp, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader) KError!Value {
     return binaryArraysReuse(heap, null, op, left_hdr, right_hdr, null);
 }
 
 pub fn binaryArraysReuse(
     heap: *Heap,
     pool: ?*MorselPool,
-    comptime op: BinaryOp,
+    op: BinaryOp,
     left_hdr: *const ObjHeader,
     right_hdr: *const ObjHeader,
     reuse: ?*DenseHeader,
@@ -534,7 +534,7 @@ fn binaryFloatImpl(
     heap: *Heap,
     pool: ?*MorselPool,
     comptime dt: DType,
-    comptime op: BinaryOp,
+    op: BinaryOp,
     left_hdr: *const ObjHeader,
     right_hdr: *const ObjHeader,
     len: usize,
@@ -554,17 +554,21 @@ fn binaryFloatImpl(
         if (array_mod.contiguousSlice(dt, right_hdr)) |rs| {
             if (pool) |p| {
                 if (len >= parallel_min_len) {
-                    const Ctx = struct { a: []const T, b: []const T, d: []T };
+                    const Ctx = struct { op: BinaryOp, a: []const T, b: []const T, d: []T };
                     const worker = struct {
                         fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                            simdFloatBinary(T, op, ctx.a[r.start..r.end], ctx.b[r.start..r.end], ctx.d[r.start..r.end]);
+                            switch (ctx.op) {
+                                inline else => |cop| simdFloatBinary(T, cop, ctx.a[r.start..r.end], ctx.b[r.start..r.end], ctx.d[r.start..r.end]),
+                            }
                         }
                     }.run;
-                    _ = p.run(len, morsel_mod.default_grain, 8, Ctx{ .a = ls, .b = rs, .d = dst }, worker);
+                    _ = p.run(len, morsel_mod.default_grain, 8, Ctx{ .op = op, .a = ls, .b = rs, .d = dst }, worker);
                     return Value.obj(&out.header);
                 }
             }
-            simdFloatBinary(T, op, ls, rs, dst);
+            switch (op) {
+                inline else => |cop| simdFloatBinary(T, cop, ls, rs, dst),
+            }
             return Value.obj(&out.header);
         }
     }
@@ -577,7 +581,9 @@ fn binaryFloatImpl(
         const count = @min(chunk_len, len - i);
         loadChunk(T, left_hdr, i, a_buf[0..count]);
         loadChunk(T, right_hdr, i, b_buf[0..count]);
-        simdFloatBinary(T, op, a_buf[0..count], b_buf[0..count], dst[i .. i + count]);
+        switch (op) {
+            inline else => |cop| simdFloatBinary(T, cop, a_buf[0..count], b_buf[0..count], dst[i .. i + count]),
+        }
     }
     return Value.obj(&out.header);
 }
@@ -588,7 +594,7 @@ fn binaryFloatImpl(
 fn binaryIntWithPromotion(
     heap: *Heap,
     dt: DType,
-    comptime op: BinaryOp,
+    op: BinaryOp,
     left_hdr: *const ObjHeader,
     right_hdr: *const ObjHeader,
     len: usize,
@@ -633,7 +639,11 @@ fn binaryIntWithPromotion(
                     break :b b_buf[0..count];
                 };
                 const target_slice = if (stage_chunk) tmp_out[0..count] else dst[i .. i + count];
-                if (!simdIntBinaryChecked(T, op, a_slice, b_slice, target_slice)) {
+                const ok_chunk = switch (op) {
+                    .div => unreachable,
+                    inline .add, .sub, .mul, .min, .max => |cop| simdIntBinaryChecked(T, cop, a_slice, b_slice, target_slice),
+                };
+                if (!ok_chunk) {
                     const wider = nextWiderIntDType(comptime_dt) orelse return error.Domain;
                     // Promote `out[0..i]` into `wider` and continue from `i` (untouched source at `i..`).
                     const promoted = try binaryIntWithPromotion(heap, wider, op, left_hdr, right_hdr, len, dims, out, i, null);
@@ -667,7 +677,7 @@ fn widenPrefixInto(comptime OutT: type, prev: *const DenseHeader, dst: []OutT) v
 // Public Comparisons (`<`, `>`, `=` -> packed `.bit`)
 // ---------------------------------------------------------------------------
 
-pub fn compareArrays(heap: *Heap, comptime op: CompareOp, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader) KError!Value {
+pub fn compareArrays(heap: *Heap, op: CompareOp, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader) KError!Value {
     var l_scratch: [1]usize = undefined;
     var r_scratch: [1]usize = undefined;
     const l_dims = array_mod.arrayDims(left_hdr, &l_scratch);
@@ -720,7 +730,9 @@ pub fn compareArrays(heap: *Heap, comptime op: CompareOp, left_hdr: *const ObjHe
                     loadChunk(T, right_hdr, base, b_buf[0..count]);
                     break :b b_buf[0..count];
                 };
-                dst_words[w_idx] = simdCompareWord(T, op, a_slice, b_slice);
+                dst_words[w_idx] = switch (op) {
+                    inline else => |cop| simdCompareWord(T, cop, a_slice, b_slice),
+                };
             }
         },
         else => unreachable,
@@ -816,7 +828,7 @@ fn simdIntBinaryScalarChecked(
     return true;
 }
 
-fn simdFloatBinaryScalar(
+pub fn simdFloatBinaryScalar(
     comptime T: type,
     comptime op: BinaryOp,
     a: []const T,
@@ -889,7 +901,7 @@ fn simdCompareScalarWord(comptime T: type, comptime op: CompareOp, a: []const T,
 
 pub fn binaryArrayScalar(
     heap: *Heap,
-    comptime op: BinaryOp,
+    op: BinaryOp,
     arr_hdr: *const ObjHeader,
     scalar: Value,
     scalar_on_left: bool,
@@ -899,7 +911,7 @@ pub fn binaryArrayScalar(
 
 pub fn binaryArrayScalarReuse(
     heap: *Heap,
-    comptime op: BinaryOp,
+    op: BinaryOp,
     arr_hdr: *const ObjHeader,
     scalar: Value,
     scalar_on_left: bool,
@@ -959,14 +971,18 @@ pub fn binaryArrayScalarReuse(
                 errdefer heap.releaseHeader(&out.header);
                 const dst = out.payloadMut(dt);
                 if (array_mod.contiguousSlice(dt, arr_hdr)) |src| {
-                    simdFloatBinaryScalar(T, op, src, sc, scalar_on_left, dst);
+                    switch (op) {
+                        inline else => |cop| simdFloatBinaryScalar(T, cop, src, sc, scalar_on_left, dst),
+                    }
                 } else {
                     var buf: [chunk_len]T = undefined;
                     var i: usize = 0;
                     while (i < len) : (i += chunk_len) {
                         const count = @min(chunk_len, len - i);
                         loadChunk(T, arr_hdr, i, buf[0..count]);
-                        simdFloatBinaryScalar(T, op, buf[0..count], sc, scalar_on_left, dst[i .. i + count]);
+                        switch (op) {
+                            inline else => |cop| simdFloatBinaryScalar(T, cop, buf[0..count], sc, scalar_on_left, dst[i .. i + count]),
+                        }
                     }
                 }
                 break :blk Value.obj(&out.header);
@@ -981,7 +997,7 @@ pub fn binaryArrayScalarReuse(
 fn binaryIntScalarWithPromotion(
     heap: *Heap,
     dt: DType,
-    comptime op: BinaryOp,
+    op: BinaryOp,
     arr_hdr: *const ObjHeader,
     scalar: Value,
     scalar_on_left: bool,
@@ -1020,7 +1036,11 @@ fn binaryIntScalarWithPromotion(
                     break :b a_buf[0..count];
                 };
                 const target_slice = if (stage_chunk) tmp_out[0..count] else dst[i .. i + count];
-                if (!simdIntBinaryScalarChecked(T, op, a_slice, sc, scalar_on_left, target_slice)) {
+                const ok_chunk = switch (op) {
+                    .div => unreachable,
+                    inline .add, .sub, .mul, .min, .max => |cop| simdIntBinaryScalarChecked(T, cop, a_slice, sc, scalar_on_left, target_slice),
+                };
+                if (!ok_chunk) {
                     const wider = nextWiderIntDType(comptime_dt) orelse return error.Domain;
                     const promoted = try binaryIntScalarWithPromotion(heap, wider, op, arr_hdr, scalar, scalar_on_left, len, dims, out, i, null);
                     heap.releaseHeader(&out.header);
@@ -1036,7 +1056,7 @@ fn binaryIntScalarWithPromotion(
 
 pub fn compareArrayScalar(
     heap: *Heap,
-    comptime op: CompareOp,
+    op: CompareOp,
     arr_hdr: *const ObjHeader,
     scalar: Value,
     scalar_on_left: bool,
@@ -1073,7 +1093,9 @@ pub fn compareArrayScalar(
                 loadChunk(u8, arr_hdr, base, buf[0..count]);
                 break :b buf[0..count];
             };
-            dst_words[w_idx] = simdCompareScalarWord(u8, op, slice, sc);
+            dst_words[w_idx] = switch (op) {
+                inline else => |cop| simdCompareScalarWord(u8, cop, slice, sc),
+            };
         }
         return Value.obj(&out.header);
     }
@@ -1117,7 +1139,9 @@ pub fn compareArrayScalar(
                     loadChunk(T, arr_hdr, base, buf[0..count]);
                     break :b buf[0..count];
                 };
-                dst_words[w_idx] = simdCompareScalarWord(T, op, slice, sc);
+                dst_words[w_idx] = switch (op) {
+                    inline else => |cop| simdCompareScalarWord(T, cop, slice, sc),
+                };
             }
         },
         else => unreachable,
@@ -1306,7 +1330,7 @@ fn scanIntWithPromotion(
 // Reductions (`+/`, `&/`, `|/`) — O(1) range, @popCount bit, SIMD + MorselPool
 // ---------------------------------------------------------------------------
 
-pub fn reduceFlat(heap: *Heap, pool: ?*MorselPool, comptime op: ReduceOp, hdr: *const ObjHeader) KError!Value {
+pub fn reduceFlat(heap: *Heap, pool: ?*MorselPool, op: ReduceOp, hdr: *const ObjHeader) KError!Value {
     const len = array_mod.arrayLen(hdr);
     if (!hdr.dtype.isNumeric()) return error.Type;
 
@@ -1421,7 +1445,7 @@ fn reduceFloatSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) T
     return res;
 }
 
-fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, comptime op: ReduceOp, hdr: *const ObjHeader, len: usize) T {
+fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op: ReduceOp, hdr: *const ObjHeader, len: usize) T {
     if (array_mod.contiguousSlice(dt, hdr)) |slice| {
         if (pool) |p| {
             if (len >= parallel_min_len) {
@@ -1430,18 +1454,20 @@ fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, com
                     .min => std.math.inf(T),
                     .max => -std.math.inf(T),
                 });
-                const Ctx = struct { src: []const T, partials: *[morsel_mod.max_workers]T };
+                const Ctx = struct { op: ReduceOp, src: []const T, partials: *[morsel_mod.max_workers]T };
                 const worker = struct {
                     fn run(ctx: Ctx, w: usize, r: morsel_mod.Range) void {
-                        const sub = reduceFloatSlice(T, op, ctx.src[r.start..r.end]);
-                        ctx.partials[w] = switch (op) {
+                        const sub = switch (ctx.op) {
+                            inline else => |cop| reduceFloatSlice(T, cop, ctx.src[r.start..r.end]),
+                        };
+                        ctx.partials[w] = switch (ctx.op) {
                             .sum => ctx.partials[w] + sub,
                             .min => @min(ctx.partials[w], sub),
                             .max => @max(ctx.partials[w], sub),
                         };
                     }
                 }.run;
-                const used = p.run(len, morsel_mod.default_grain, 8, Ctx{ .src = slice, .partials = &partials }, worker);
+                const used = p.run(len, morsel_mod.default_grain, 8, Ctx{ .op = op, .src = slice, .partials = &partials }, worker);
                 var total = partials[0];
                 for (partials[1..used]) |v| {
                     total = switch (op) {
@@ -1453,18 +1479,24 @@ fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, com
                 return total;
             }
         }
-        return reduceFloatSlice(T, op, slice);
+        return switch (op) {
+            inline else => |cop| reduceFloatSlice(T, cop, slice),
+        };
     }
 
     var buf: [chunk_len]T = undefined;
     const first_count = @min(chunk_len, len);
     loadChunk(T, hdr, 0, buf[0..first_count]);
-    var acc = reduceFloatSlice(T, op, buf[0..first_count]);
+    var acc = switch (op) {
+        inline else => |cop| reduceFloatSlice(T, cop, buf[0..first_count]),
+    };
     var i: usize = first_count;
     while (i < len) : (i += chunk_len) {
         const count = @min(chunk_len, len - i);
         loadChunk(T, hdr, i, buf[0..count]);
-        const sub = reduceFloatSlice(T, op, buf[0..count]);
+        const sub = switch (op) {
+            inline else => |cop| reduceFloatSlice(T, cop, buf[0..count]),
+        };
         acc = switch (op) {
             .sum => acc + sub,
             .min => @min(acc, sub),
@@ -1551,7 +1583,7 @@ fn reduceIntSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) i64
     return @as(i64, res);
 }
 
-fn reduceIntImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, comptime op: ReduceOp, hdr: *const ObjHeader, len: usize) KError!i64 {
+fn reduceIntImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op: ReduceOp, hdr: *const ObjHeader, len: usize) KError!i64 {
     if (array_mod.contiguousSlice(dt, hdr)) |slice| {
         if (pool) |p| {
             if (len >= parallel_min_len) {
@@ -1560,18 +1592,20 @@ fn reduceIntImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, compt
                     .min => std.math.maxInt(i64),
                     .max => std.math.minInt(i64),
                 });
-                const Ctx = struct { src: []const T, partials: *[morsel_mod.max_workers]i64 };
+                const Ctx = struct { op: ReduceOp, src: []const T, partials: *[morsel_mod.max_workers]i64 };
                 const worker = struct {
                     fn run(ctx: Ctx, w: usize, r: morsel_mod.Range) void {
-                        const sub = reduceIntSlice(T, op, ctx.src[r.start..r.end]);
-                        ctx.partials[w] = switch (op) {
+                        const sub = switch (ctx.op) {
+                            inline else => |cop| reduceIntSlice(T, cop, ctx.src[r.start..r.end]),
+                        };
+                        ctx.partials[w] = switch (ctx.op) {
                             .sum => ctx.partials[w] +% sub,
                             .min => @min(ctx.partials[w], sub),
                             .max => @max(ctx.partials[w], sub),
                         };
                     }
                 }.run;
-                const used = p.run(len, morsel_mod.default_grain, 8, Ctx{ .src = slice, .partials = &partials }, worker);
+                const used = p.run(len, morsel_mod.default_grain, 8, Ctx{ .op = op, .src = slice, .partials = &partials }, worker);
                 var total = partials[0];
                 for (partials[1..used]) |v| {
                     total = switch (op) {
@@ -1583,18 +1617,24 @@ fn reduceIntImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, compt
                 return total;
             }
         }
-        return reduceIntSlice(T, op, slice);
+        return switch (op) {
+            inline else => |cop| reduceIntSlice(T, cop, slice),
+        };
     }
 
     var buf: [chunk_len]T = undefined;
     const first_count = @min(chunk_len, len);
     loadChunk(T, hdr, 0, buf[0..first_count]);
-    var acc = reduceIntSlice(T, op, buf[0..first_count]);
+    var acc = switch (op) {
+        inline else => |cop| reduceIntSlice(T, cop, buf[0..first_count]),
+    };
     var i: usize = first_count;
     while (i < len) : (i += chunk_len) {
         const count = @min(chunk_len, len - i);
         loadChunk(T, hdr, i, buf[0..count]);
-        const sub = reduceIntSlice(T, op, buf[0..count]);
+        const sub = switch (op) {
+            inline else => |cop| reduceIntSlice(T, cop, buf[0..count]),
+        };
         acc = switch (op) {
             .sum => acc +% sub,
             .min => @min(acc, sub),
@@ -2200,6 +2240,8 @@ inline fn canonicalFloatKey(comptime T: type, comptime Bits: type, x: T) Bits {
 const Matrix2DSource = struct {
     data_offset: usize,
     base: *const DenseHeader,
+    batch: usize = 1,
+    batch_stride: usize = 0,
     rows: usize,
     cols: usize,
     ld: usize,
@@ -2207,26 +2249,67 @@ const Matrix2DSource = struct {
 };
 
 fn inspectMatrix2D(comptime dt: DType, hdr: *const ObjHeader) ?Matrix2DSource {
-    if (hdr.dtype != dt or hdr.rank != 2) return null;
+    if (hdr.dtype != dt or hdr.rank < 2) return null;
+    const r: usize = hdr.rank;
     switch (hdr.kind) {
         .dense_array => {
             const dense: *const DenseHeader = @fieldParentPtr("header", hdr);
-            const dims = dense.shape.?.dims[0..2];
-            return .{ .data_offset = 0, .base = dense, .rows = dims[0], .cols = dims[1], .ld = dims[1], .trans = false };
+            const dims = dense.shape.?.dims[0..r];
+            const rows = dims[r - 2];
+            const cols = dims[r - 1];
+            var batch: usize = 1;
+            for (dims[0 .. r - 2]) |d| batch *= d;
+            return .{
+                .data_offset = 0,
+                .base = dense,
+                .batch = batch,
+                .batch_stride = rows * cols,
+                .rows = rows,
+                .cols = cols,
+                .ld = cols,
+                .trans = false,
+            };
         },
         .strided_view => {
             const view: *const StridedView = @fieldParentPtr("header", hdr);
-            const rows = view.shape[0];
-            const cols = view.shape[1];
-            const s0 = view.strides[0];
-            const s1 = view.strides[1];
-            if (s1 == 1 and s0 >= @as(isize, @intCast(cols))) {
-                return .{ .data_offset = view.elem_offset, .base = view.base, .rows = rows, .cols = cols, .ld = @intCast(s0), .trans = false };
+            const rows = view.shape[r - 2];
+            const cols = view.shape[r - 1];
+            const s_r = view.strides[r - 2];
+            const s_c = view.strides[r - 1];
+            var ld: usize = 0;
+            var trans = false;
+            if (s_c == 1 and s_r >= @as(isize, @intCast(cols))) {
+                ld = @intCast(s_r);
+                trans = false;
+            } else if (s_r == 1 and s_c >= @as(isize, @intCast(rows))) {
+                ld = @intCast(s_c);
+                trans = true;
+            } else {
+                return null;
             }
-            if (s0 == 1 and s1 >= @as(isize, @intCast(rows))) {
-                return .{ .data_offset = view.elem_offset, .base = view.base, .rows = rows, .cols = cols, .ld = @intCast(s1), .trans = true };
+            const mat_elems = rows * cols;
+            var batch: usize = 1;
+            if (r > 2) {
+                var expected_stride: isize = @intCast(mat_elems);
+                var di: usize = r - 2;
+                while (di > 0) {
+                    di -= 1;
+                    const dim = view.shape[di];
+                    if (dim > 1 and view.strides[di] != expected_stride) return null;
+                    batch *= dim;
+                    expected_stride *= @intCast(dim);
+                }
             }
-            return null;
+            return .{
+                .data_offset = view.elem_offset,
+                .base = view.base,
+                .batch = batch,
+                .batch_stride = mat_elems,
+                .rows = rows,
+                .cols = cols,
+                .ld = ld,
+                .trans = trans,
+            };
         },
         else => return null,
     }
@@ -2237,8 +2320,35 @@ pub fn matmul2D(heap: *Heap, left_hdr: *const ObjHeader, right_hdr: *const ObjHe
 }
 
 pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, pool: ?*MorselPool, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader) KError!Value {
-    if (left_hdr.rank != 2 or right_hdr.rank != 2) return error.Rank;
+    if (left_hdr.rank < 2 or right_hdr.rank < 2) return error.Rank;
     if (!left_hdr.dtype.isFloat() or left_hdr.dtype != right_hdr.dtype) return error.Type;
+
+    // Weight-broadcast batched matmul: `[...batch..., M, K] @ [K, N] -> [...batch..., M, N]`
+    // Flattens into ONE contiguous 2D GEMM `[batch*M, K] @ [K, N]` (CPU/Metal/CUDA/ROCm/TPU).
+    const is_weight_bcast = left_hdr.rank >= 3 and right_hdr.rank == 2;
+    if (!is_weight_bcast and left_hdr.rank != right_hdr.rank) return error.Rank;
+
+    var l_buf: [1]usize = undefined;
+    var r_buf: [1]usize = undefined;
+    const l_dims = array_mod.arrayDims(left_hdr, &l_buf);
+    const r_dims = array_mod.arrayDims(right_hdr, &r_buf);
+    const out_rank: usize = l_dims.len;
+    var batch: usize = 1;
+    var out_dims_buf: [heap_mod.max_rank]usize = undefined;
+    for (0..out_rank - 2) |i| {
+        if (!is_weight_bcast and l_dims[i] != r_dims[i]) return error.Length;
+        out_dims_buf[i] = l_dims[i];
+        batch = std.math.mul(usize, batch, l_dims[i]) catch return error.OutOfMemory;
+    }
+    const m_dim = l_dims[out_rank - 2];
+    const k_dim = l_dims[out_rank - 1];
+    const rk_dim = r_dims[r_dims.len - 2];
+    const n_dim = r_dims[r_dims.len - 1];
+    if (k_dim != rk_dim) return error.Length;
+    out_dims_buf[out_rank - 2] = m_dim;
+    out_dims_buf[out_rank - 1] = n_dim;
+    const out_dims = out_dims_buf[0..out_rank];
+    const out_total = std.math.mul(usize, batch, std.math.mul(usize, m_dim, n_dim) catch return error.OutOfMemory) catch return error.OutOfMemory;
 
     return switch (left_hdr.dtype) {
         inline .f32, .f64 => |dt| blk: {
@@ -2248,31 +2358,47 @@ pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, pool: ?*MorselPoo
             var r_owned: ?*DenseHeader = null;
             defer if (r_owned) |d| heap.releaseHeader(&d.header);
 
-            const la = inspectMatrix2D(dt, left_hdr) orelse mat: {
+            const la = if (is_weight_bcast) mat: {
+                const d = try array_mod.ensureDense(heap, @constCast(left_hdr));
+                l_owned = d;
+                break :mat Matrix2DSource{
+                    .data_offset = 0,
+                    .base = d,
+                    .batch = 1,
+                    .batch_stride = 0,
+                    .rows = batch * m_dim,
+                    .cols = k_dim,
+                    .ld = k_dim,
+                    .trans = false,
+                };
+            } else (inspectMatrix2D(dt, left_hdr) orelse mat: {
                 const d = try array_mod.ensureDense(heap, @constCast(left_hdr));
                 l_owned = d;
                 break :mat inspectMatrix2D(dt, &d.header).?;
-            };
+            });
             const rb = inspectMatrix2D(dt, right_hdr) orelse mat: {
                 const d = try array_mod.ensureDense(heap, @constCast(right_hdr));
                 r_owned = d;
                 break :mat inspectMatrix2D(dt, &d.header).?;
             };
-            if (la.cols != rb.rows) return error.Length;
 
-            const out_dims = [_]usize{ la.rows, rb.cols };
-            const out = try heap.allocDense(dt, la.rows * rb.cols, &out_dims);
+            const eff_batch: usize = if (is_weight_bcast) 1 else batch;
+            const eff_m: usize = if (is_weight_bcast) batch * m_dim else m_dim;
+
+            const out = try heap.allocDense(dt, out_total, out_dims);
             errdefer heap.releaseHeader(&out.header);
 
-            // Resident async GEMM (CUDA/TPU/Metal): dispatch BEFORE touching host slices so chained ops stay in one stream / command buffer!
+            // Resident async GEMM (CUDA/ROCm/TPU/Metal): dispatch BEFORE touching host slices so chained ops stay in one stream / command buffer!
             if (comptime gpu_mod.is_gpu_host) {
                 if (gpu) |g| {
-                    const a_cols = if (la.trans) la.rows else la.cols;
-                    const b_cols = if (rb.trans) rb.rows else rb.cols;
-                    const ops = std.math.mul(usize, std.math.mul(usize, la.rows, rb.cols) catch std.math.maxInt(usize), la.cols) catch std.math.maxInt(usize);
+                    const a_cols = if (la.trans) eff_m else k_dim;
+                    const b_cols = if (rb.trans) k_dim else n_dim;
+                    const mn = std.math.mul(usize, eff_m, n_dim) catch std.math.maxInt(usize);
+                    const mnk = std.math.mul(usize, mn, k_dim) catch std.math.maxInt(usize);
+                    const ops = std.math.mul(usize, eff_batch, mnk) catch std.math.maxInt(usize);
                     const any_resident = la.base.header.flags.gpu_cached or rb.base.header.flags.gpu_cached;
                     if ((any_resident or ops >= g.matmulMinOps(T)) and la.data_offset == 0 and la.ld == a_cols and rb.data_offset == 0 and rb.ld == b_cols) {
-                        if (g.matmulResident(T, la.base, rb.base, out, la.rows, rb.cols, la.cols, la.trans, rb.trans)) {
+                        if (g.matmulBatchedResident(T, la.base, rb.base, out, eff_batch, eff_m, n_dim, k_dim, la.trans, rb.trans)) {
                             break :blk Value.obj(&out.header);
                         }
                     }
@@ -2283,63 +2409,93 @@ pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, pool: ?*MorselPoo
             const b_slice = rb.base.payloadConst(dt)[rb.data_offset..];
             const c_slice = out.payloadMut(dt);
 
-            if (gpu) |g| {
-                const ops = std.math.mul(usize, std.math.mul(usize, la.rows, rb.cols) catch std.math.maxInt(usize), la.cols) catch std.math.maxInt(usize);
-                if (ops >= g.matmulMinOps(T)) {
-                    if (comptime dt == .f32) {
-                        if (g.matmulF32NoCopy(
-                            la.rows,
-                            rb.cols,
-                            la.cols,
-                            a_slice,
-                            la.ld,
-                            la.trans,
-                            b_slice,
-                            rb.ld,
-                            rb.trans,
-                            c_slice,
-                            rb.cols,
-                            denseNoCopySpan(la.base, la.data_offset, 4),
-                            denseNoCopySpan(rb.base, rb.data_offset, 4),
-                            denseNoCopySpan(out, 0, 4),
-                        )) {
-                            break :blk Value.obj(&out.header);
-                        }
-                    } else if (comptime dt == .f64 and gpu_mod.is_cuda) {
-                        if (g.matmulF64(
-                            la.rows,
-                            rb.cols,
-                            la.cols,
-                            a_slice,
-                            la.ld,
-                            la.trans,
-                            b_slice,
-                            rb.ld,
-                            rb.trans,
-                            c_slice,
-                            rb.cols,
-                        )) {
-                            break :blk Value.obj(&out.header);
+            if (eff_batch == 1) {
+                if (gpu) |g| {
+                    const ops = std.math.mul(usize, std.math.mul(usize, eff_m, n_dim) catch std.math.maxInt(usize), k_dim) catch std.math.maxInt(usize);
+                    if (ops >= g.matmulMinOps(T)) {
+                        if (comptime dt == .f32) {
+                            if (g.matmulF32NoCopy(
+                                eff_m,
+                                n_dim,
+                                k_dim,
+                                a_slice,
+                                la.ld,
+                                la.trans,
+                                b_slice,
+                                rb.ld,
+                                rb.trans,
+                                c_slice,
+                                n_dim,
+                                denseNoCopySpan(la.base, la.data_offset, 4),
+                                denseNoCopySpan(rb.base, rb.data_offset, 4),
+                                denseNoCopySpan(out, 0, 4),
+                            )) {
+                                break :blk Value.obj(&out.header);
+                            }
+                        } else if (comptime dt == .f64 and gpu_mod.is_cuda) {
+                            if (g.matmulF64(
+                                eff_m,
+                                n_dim,
+                                k_dim,
+                                a_slice,
+                                la.ld,
+                                la.trans,
+                                b_slice,
+                                rb.ld,
+                                rb.trans,
+                                c_slice,
+                                n_dim,
+                            )) {
+                                break :blk Value.obj(&out.header);
+                            }
                         }
                     }
                 }
+                blas_mod.matmulWithPool(T, pool, eff_m, n_dim, k_dim, a_slice, la.ld, la.trans, b_slice, rb.ld, rb.trans, c_slice, n_dim);
+            } else if (pool != null and eff_batch >= 2 and eff_batch * eff_m * n_dim * k_dim >= 262_144) {
+                const Ctx = struct {
+                    a: []const T,
+                    b: []const T,
+                    c: []T,
+                    sa: usize,
+                    sb: usize,
+                    sc: usize,
+                    m: usize,
+                    n: usize,
+                    k: usize,
+                    lda: usize,
+                    ldb: usize,
+                    ta: bool,
+                    tb: bool,
+                };
+                const worker = struct {
+                    fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                        for (r.start..r.end) |bi| {
+                            blas_mod.matmulWithPool(T, null, ctx.m, ctx.n, ctx.k, ctx.a[bi * ctx.sa ..], ctx.lda, ctx.ta, ctx.b[bi * ctx.sb ..], ctx.ldb, ctx.tb, ctx.c[bi * ctx.sc ..], ctx.n);
+                        }
+                    }
+                }.run;
+                _ = pool.?.run(eff_batch, 1, 2, Ctx{
+                    .a = a_slice,
+                    .b = b_slice,
+                    .c = c_slice,
+                    .sa = la.batch_stride,
+                    .sb = rb.batch_stride,
+                    .sc = m_dim * n_dim,
+                    .m = m_dim,
+                    .n = n_dim,
+                    .k = k_dim,
+                    .lda = la.ld,
+                    .ldb = rb.ld,
+                    .ta = la.trans,
+                    .tb = rb.trans,
+                }, worker);
+            } else {
+                const sc = m_dim * n_dim;
+                for (0..eff_batch) |bi| {
+                    blas_mod.matmulWithPool(T, null, m_dim, n_dim, k_dim, a_slice[bi * la.batch_stride ..], la.ld, la.trans, b_slice[bi * rb.batch_stride ..], rb.ld, rb.trans, c_slice[bi * sc ..], n_dim);
+                }
             }
-
-            blas_mod.matmulWithPool(
-                T,
-                pool,
-                la.rows,
-                rb.cols,
-                la.cols,
-                a_slice,
-                la.ld,
-                la.trans,
-                b_slice,
-                rb.ld,
-                rb.trans,
-                c_slice,
-                rb.cols,
-            );
             break :blk Value.obj(&out.header);
         },
         inline .f16, .bf16 => |dt| blk: {
@@ -2349,68 +2505,89 @@ pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, pool: ?*MorselPoo
             var r_owned: ?*DenseHeader = null;
             defer if (r_owned) |d| heap.releaseHeader(&d.header);
 
-            const la = inspectMatrix2D(dt, left_hdr) orelse mat: {
+            const la = if (is_weight_bcast) mat: {
+                const d = try array_mod.ensureDense(heap, @constCast(left_hdr));
+                l_owned = d;
+                break :mat Matrix2DSource{
+                    .data_offset = 0,
+                    .base = d,
+                    .batch = 1,
+                    .batch_stride = 0,
+                    .rows = batch * m_dim,
+                    .cols = k_dim,
+                    .ld = k_dim,
+                    .trans = false,
+                };
+            } else (inspectMatrix2D(dt, left_hdr) orelse mat: {
                 const d = try array_mod.ensureDense(heap, @constCast(left_hdr));
                 l_owned = d;
                 break :mat inspectMatrix2D(dt, &d.header).?;
-            };
+            });
             const rb = inspectMatrix2D(dt, right_hdr) orelse mat: {
                 const d = try array_mod.ensureDense(heap, @constCast(right_hdr));
                 r_owned = d;
                 break :mat inspectMatrix2D(dt, &d.header).?;
             };
-            if (la.cols != rb.rows) return error.Length;
 
-            const out_dims = [_]usize{ la.rows, rb.cols };
-            const out = try heap.allocDense(dt, la.rows * rb.cols, &out_dims);
+            const eff_batch: usize = if (is_weight_bcast) 1 else batch;
+            const eff_m: usize = if (is_weight_bcast) batch * m_dim else m_dim;
+
+            const out = try heap.allocDense(dt, out_total, out_dims);
             errdefer heap.releaseHeader(&out.header);
 
-            // Native half-precision Tensor Core / MPS / TPU MXU GEMM:
+            // Native half-precision Tensor Core / MPS / TPU MXU (batched or 2D) GEMM:
             // `T == f16` -> FP16, `T == u16` -> BF16 (accumulated in FP32, stored as `dt`).
             if (comptime gpu_mod.is_gpu_host) {
                 if (gpu) |g| {
-                    const a_cols = if (la.trans) la.rows else la.cols;
-                    const b_cols = if (rb.trans) rb.rows else rb.cols;
-                    const ops = std.math.mul(usize, std.math.mul(usize, la.rows, rb.cols) catch std.math.maxInt(usize), la.cols) catch std.math.maxInt(usize);
+                    const a_cols = if (la.trans) eff_m else k_dim;
+                    const b_cols = if (rb.trans) k_dim else n_dim;
+                    const mn = std.math.mul(usize, eff_m, n_dim) catch std.math.maxInt(usize);
+                    const mnk = std.math.mul(usize, mn, k_dim) catch std.math.maxInt(usize);
+                    const ops = std.math.mul(usize, eff_batch, mnk) catch std.math.maxInt(usize);
                     const any_resident = la.base.header.flags.gpu_cached or rb.base.header.flags.gpu_cached;
                     if ((any_resident or ops >= g.matmulMinOps(T)) and la.data_offset == 0 and la.ld == a_cols and rb.data_offset == 0 and rb.ld == b_cols) {
-                        if (g.matmulResident(T, la.base, rb.base, out, la.rows, rb.cols, la.cols, la.trans, rb.trans)) {
+                        if (g.matmulBatchedResident(T, la.base, rb.base, out, eff_batch, eff_m, n_dim, k_dim, la.trans, rb.trans)) {
                             break :blk Value.obj(&out.header);
                         }
                     }
                 }
             }
 
-            // CPU fallback: unpack A & B into temporary f32 buffers, run BLAS sgemm, pack back to `dt`.
-            const a_rows_phys = if (la.trans) la.cols else la.rows;
-            const a_cols_phys = if (la.trans) la.rows else la.cols;
-            const b_rows_phys = if (rb.trans) rb.cols else rb.rows;
-            const b_cols_phys = if (rb.trans) rb.rows else rb.cols;
-            const a_src = la.base.payloadConst(dt)[la.data_offset..];
-            const b_src = rb.base.payloadConst(dt)[rb.data_offset..];
+            // CPU fallback: unpack per-batch A & B into reusable temporary f32 buffers, run BLAS sgemm, pack back to `dt`.
+            const a_rows_phys = if (la.trans) k_dim else eff_m;
+            const a_cols_phys = if (la.trans) eff_m else k_dim;
+            const b_rows_phys = if (rb.trans) n_dim else k_dim;
+            const b_cols_phys = if (rb.trans) k_dim else n_dim;
+            const a_src_all = la.base.payloadConst(dt)[la.data_offset..];
+            const b_src_all = rb.base.payloadConst(dt)[rb.data_offset..];
             const a_f32 = try heap.backing.alloc(f32, a_rows_phys * a_cols_phys);
             defer heap.backing.free(a_f32);
             const b_f32 = try heap.backing.alloc(f32, b_rows_phys * b_cols_phys);
             defer heap.backing.free(b_f32);
-            const c_f32 = try heap.backing.alloc(f32, la.rows * rb.cols);
+            const c_f32 = try heap.backing.alloc(f32, eff_m * n_dim);
             defer heap.backing.free(c_f32);
+            const c_dst_all = out.payloadMut(dt);
 
-            for (0..a_rows_phys) |r| {
-                for (0..a_cols_phys) |c| {
-                    const v = a_src[r * la.ld + c];
-                    a_f32[r * a_cols_phys + c] = if (comptime dt == .f16) @floatCast(v) else heap_mod.bf16ToF32(v);
+            for (0..eff_batch) |bi| {
+                const a_src = a_src_all[bi * la.batch_stride ..];
+                const b_src = b_src_all[bi * rb.batch_stride ..];
+                for (0..a_rows_phys) |r| {
+                    for (0..a_cols_phys) |c| {
+                        const v = a_src[r * la.ld + c];
+                        a_f32[r * a_cols_phys + c] = if (comptime dt == .f16) @floatCast(v) else heap_mod.bf16ToF32(v);
+                    }
                 }
-            }
-            for (0..b_rows_phys) |r| {
-                for (0..b_cols_phys) |c| {
-                    const v = b_src[r * rb.ld + c];
-                    b_f32[r * b_cols_phys + c] = if (comptime dt == .f16) @floatCast(v) else heap_mod.bf16ToF32(v);
+                for (0..b_rows_phys) |r| {
+                    for (0..b_cols_phys) |c| {
+                        const v = b_src[r * rb.ld + c];
+                        b_f32[r * b_cols_phys + c] = if (comptime dt == .f16) @floatCast(v) else heap_mod.bf16ToF32(v);
+                    }
                 }
-            }
-            blas_mod.matmulWithPool(f32, pool, la.rows, rb.cols, la.cols, a_f32, a_cols_phys, la.trans, b_f32, b_cols_phys, rb.trans, c_f32, rb.cols);
-            const c_dst = out.payloadMut(dt);
-            for (c_f32, c_dst) |v, *d| {
-                d.* = if (comptime dt == .f16) @floatCast(v) else heap_mod.f32ToBf16(v);
+                blas_mod.matmulWithPool(f32, if (eff_batch == 1) pool else null, eff_m, n_dim, k_dim, a_f32, a_cols_phys, la.trans, b_f32, b_cols_phys, rb.trans, c_f32, n_dim);
+                const c_dst = c_dst_all[bi * (eff_m * n_dim) .. (bi + 1) * (eff_m * n_dim)];
+                for (c_f32, c_dst) |v, *d| {
+                    d.* = if (comptime dt == .f16) @floatCast(v) else heap_mod.f32ToBf16(v);
+                }
             }
             break :blk Value.obj(&out.header);
         },
@@ -2742,17 +2919,19 @@ pub fn reduceRows2D(
     comptime op: ReduceOp,
     hdr: *const ObjHeader,
 ) KError!Value {
-    if (hdr.rank != 2) return error.Rank;
+    if (hdr.rank < 2) return error.Rank;
     var s_buf: [1]usize = undefined;
     const dims = array_mod.arrayDims(hdr, &s_buf);
-    const rows = dims[0];
-    const cols = dims[1];
+    const cols = dims[dims.len - 1];
     if (cols == 0) return error.Domain;
+    var rows: usize = 1;
+    for (dims[0 .. dims.len - 1]) |d| rows *= d;
+    const out_dims: ?[]const usize = if (dims.len > 2) dims[0 .. dims.len - 1] else null;
 
     // Fast path for contiguous row-major floats (`f16`/`bf16` stream via L1 `f32`, `f32`/`f64` direct)
     if (hdr.dtype.isFloat()) {
         if (hdr.dtype.isHalfFloat()) {
-            const out = try heap.allocDense(.f32, rows, null);
+            const out = try heap.allocDense(.f32, rows, out_dims);
             errdefer heap.releaseHeader(&out.header);
             const dst = out.payloadMut(.f32);
             var buf: [chunk_len]f32 = undefined;
@@ -2776,7 +2955,7 @@ pub fn reduceRows2D(
         return switch (hdr.dtype) {
             inline .f32, .f64 => |dt| blk: {
                 const T = dt.ElemType();
-                const out = try heap.allocDense(dt, rows, null);
+                const out = try heap.allocDense(dt, rows, out_dims);
                 errdefer heap.releaseHeader(&out.header);
                 const dst = out.payloadMut(dt);
 
@@ -2801,23 +2980,42 @@ pub fn reduceRows2D(
                 }
 
                 // Strided 2D (e.g. transposed matrix `+z`)
-                const view: *const StridedView = @fieldParentPtr("header", hdr);
-                const base_src = view.base.payloadConst(dt);
-                const s0 = view.strides[0];
-                const s1 = view.strides[1];
-                for (0..rows) |r| {
-                    const row_base: isize = @as(isize, @intCast(view.elem_offset)) + @as(isize, @intCast(r)) * s0;
-                    var acc: T = if (op == .sum) 0 else base_src[@intCast(row_base)];
-                    const start_c: usize = if (op == .sum) 0 else 1;
-                    for (start_c..cols) |c| {
-                        const v = base_src[@intCast(row_base + @as(isize, @intCast(c)) * s1)];
+                if (hdr.rank == 2) {
+                    const view: *const StridedView = @fieldParentPtr("header", hdr);
+                    const base_src = view.base.payloadConst(dt);
+                    const s0 = view.strides[0];
+                    const s1 = view.strides[1];
+                    for (0..rows) |r| {
+                        const row_base: isize = @as(isize, @intCast(view.elem_offset)) + @as(isize, @intCast(r)) * s0;
+                        var acc: T = if (op == .sum) 0 else base_src[@intCast(row_base)];
+                        const start_c: usize = if (op == .sum) 0 else 1;
+                        for (start_c..cols) |c| {
+                            const v = base_src[@intCast(row_base + @as(isize, @intCast(c)) * s1)];
+                            acc = switch (op) {
+                                .sum => acc + v,
+                                .min => @min(acc, v),
+                                .max => @max(acc, v),
+                            };
+                        }
+                        dst[r] = acc;
+                    }
+                    break :blk Value.obj(&out.header);
+                }
+                var buf: [chunk_len]T = undefined;
+                for (0..rows) |row| {
+                    var acc: T = if (op == .sum) 0 else if (op == .min) std.math.inf(T) else -std.math.inf(T);
+                    var c: usize = 0;
+                    while (c < cols) : (c += chunk_len) {
+                        const cnt = @min(chunk_len, cols - c);
+                        loadChunk(T, hdr, row * cols + c, buf[0..cnt]);
+                        const rval = reduceFloatSlice(T, op, buf[0..cnt]);
                         acc = switch (op) {
-                            .sum => acc + v,
-                            .min => @min(acc, v),
-                            .max => @max(acc, v),
+                            .sum => acc + rval,
+                            .min => @min(acc, rval),
+                            .max => @max(acc, rval),
                         };
                     }
-                    dst[r] = acc;
+                    dst[row] = acc;
                 }
                 break :blk Value.obj(&out.header);
             },
@@ -2828,7 +3026,7 @@ pub fn reduceRows2D(
     // Signed integer 2D matrices (`i8`/`i16`/`i32`/`i64`)
     if (hdr.dtype.isSignedInt()) {
         const out_dt: DType = if (op == .sum) .i64 else hdr.dtype;
-        const out = try heap.allocDense(out_dt, rows, null);
+        const out = try heap.allocDense(out_dt, rows, out_dims);
         errdefer heap.releaseHeader(&out.header);
         switch (hdr.dtype) {
             inline .i8, .i16, .i32, .i64 => |dt| {
@@ -2878,14 +3076,16 @@ pub fn argmaxRows2D(
     descending: bool,
     hdr: *const ObjHeader,
 ) KError!Value {
-    if (hdr.rank != 2) return error.Rank;
+    if (hdr.rank < 2) return error.Rank;
     var s_buf: [1]usize = undefined;
     const dims = array_mod.arrayDims(hdr, &s_buf);
-    const rows = dims[0];
-    const cols = dims[1];
+    const cols = dims[dims.len - 1];
     if (cols == 0 or cols > std.math.maxInt(i32)) return error.Domain;
+    var rows: usize = 1;
+    for (dims[0 .. dims.len - 1]) |d| rows *= d;
+    const out_dims: ?[]const usize = if (dims.len > 2) dims[0 .. dims.len - 1] else null;
 
-    const out = try heap.allocDense(.i32, rows, null);
+    const out = try heap.allocDense(.i32, rows, out_dims);
     errdefer heap.releaseHeader(&out.header);
     const dst = out.payloadMut(.i32);
 
@@ -2975,34 +3175,69 @@ pub fn argmaxRows2D(
     }
 }
 
+fn broadcast2DFloatSlice(
+    comptime T: type,
+    op: BinaryOp,
+    m: []const T,
+    v: []const T,
+    d: []T,
+    row_start: usize,
+    row_end: usize,
+    cols: usize,
+    by_row: bool,
+    swap: bool,
+) void {
+    switch (op) {
+        inline else => |cop| {
+            for (row_start..row_end) |row| {
+                const mr = m[row * cols .. (row + 1) * cols];
+                const dr = d[row * cols .. (row + 1) * cols];
+                if (by_row) {
+                    if (swap) simdFloatBinary(T, cop, v, mr, dr) else simdFloatBinary(T, cop, mr, v, dr);
+                } else {
+                    simdFloatBinaryScalar(T, cop, mr, v[row], swap, dr);
+                }
+            }
+        },
+    }
+}
+
 /// 2D broadcast `(M, N) op (M,)` (leading-axis / column broadcast, `by_row = false`)
 /// or `(M, N) op\: (N,)` (trailing-axis / row bias broadcast, `by_row = true`).
 pub fn broadcast2DReuse(
     heap: *Heap,
     pool: ?*MorselPool,
-    comptime op: BinaryOp,
+    op: BinaryOp,
     mat_hdr: *const ObjHeader,
     vec_hdr: *const ObjHeader,
     by_row: bool,
     swap: bool,
     reuse: ?*DenseHeader,
 ) KError!Value {
-    if (mat_hdr.rank != 2 or vec_hdr.rank != 1) return error.Rank;
+    if (mat_hdr.rank < 2) return error.Rank;
+    if (by_row and vec_hdr.rank != 1) return error.Rank;
+    if (!by_row and vec_hdr.rank != mat_hdr.rank - 1) return error.Rank;
     var m_buf: [1]usize = undefined;
     const m_dims = array_mod.arrayDims(mat_hdr, &m_buf);
-    const rows = m_dims[0];
-    const cols = m_dims[1];
+    const cols = m_dims[m_dims.len - 1];
+    var rows: usize = 1;
+    for (m_dims[0 .. m_dims.len - 1]) |d| rows *= d;
     const vlen = array_mod.arrayLen(vec_hdr);
     const expected = if (by_row) cols else rows;
     if (vlen != expected) return error.Length;
 
     const total = rows * cols;
     const target_dt = try commonNumericDType(mat_hdr.dtype, vec_hdr.dtype, op);
-    const out_dims = [_]usize{ rows, cols };
-    const out = if (reuse != null and reuse.?.header.dtype == target_dt and reuse.?.header.rank == 2 and reuse.?.len == total) blk: {
+    const can_reuse = blk_r: {
+        const r = reuse orelse break :blk_r false;
+        if (r.header.dtype != target_dt or r.header.rank != mat_hdr.rank or r.len != total) break :blk_r false;
+        var r_buf: [1]usize = undefined;
+        break :blk_r std.mem.eql(usize, r.dimsSlice(&r_buf), m_dims);
+    };
+    const out = if (can_reuse) blk: {
         heap.retainHeader(&reuse.?.header);
         break :blk reuse.?;
-    } else try heap.allocDense(target_dt, total, &out_dims);
+    } else try heap.allocDense(target_dt, total, m_dims);
     errdefer heap.releaseHeader(&out.header);
 
     if (target_dt.isFloat()) {
@@ -3013,32 +3248,16 @@ pub fn broadcast2DReuse(
                 if (array_mod.contiguousSlice(dt, mat_hdr)) |ms| {
                     if (array_mod.contiguousSlice(dt, vec_hdr)) |vs| {
                         if (pool != null and total >= parallel_min_len and rows >= 8) {
-                            const Ctx = struct { m: []const T, v: []const T, d: []T, cols: usize, by_row: bool, swap: bool };
+                            const Ctx = struct { op: BinaryOp, m: []const T, v: []const T, d: []T, cols: usize, by_row: bool, swap: bool };
                             const worker = struct {
                                 fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                                    for (r.start..r.end) |row| {
-                                        const mr = ctx.m[row * ctx.cols .. (row + 1) * ctx.cols];
-                                        const dr = ctx.d[row * ctx.cols .. (row + 1) * ctx.cols];
-                                        if (ctx.by_row) {
-                                            if (ctx.swap) simdFloatBinary(T, op, ctx.v, mr, dr) else simdFloatBinary(T, op, mr, ctx.v, dr);
-                                        } else {
-                                            simdFloatBinaryScalar(T, op, mr, ctx.v[row], ctx.swap, dr);
-                                        }
-                                    }
+                                    broadcast2DFloatSlice(T, ctx.op, ctx.m, ctx.v, ctx.d, r.start, r.end, ctx.cols, ctx.by_row, ctx.swap);
                                 }
                             }.run;
                             const grain = @max(@as(usize, 1), 65536 / @max(cols, 1));
-                            _ = pool.?.run(rows, grain, 8, Ctx{ .m = ms, .v = vs, .d = dst, .cols = cols, .by_row = by_row, .swap = swap }, worker);
+                            _ = pool.?.run(rows, grain, 8, Ctx{ .op = op, .m = ms, .v = vs, .d = dst, .cols = cols, .by_row = by_row, .swap = swap }, worker);
                         } else {
-                            for (0..rows) |row| {
-                                const mr = ms[row * cols .. (row + 1) * cols];
-                                const dr = dst[row * cols .. (row + 1) * cols];
-                                if (by_row) {
-                                    if (swap) simdFloatBinary(T, op, vs, mr, dr) else simdFloatBinary(T, op, mr, vs, dr);
-                                } else {
-                                    simdFloatBinaryScalar(T, op, mr, vs[row], swap, dr);
-                                }
-                            }
+                            broadcast2DFloatSlice(T, op, ms, vs, dst, 0, rows, cols, by_row, swap);
                         }
                         return Value.obj(&out.header);
                     }
@@ -3055,7 +3274,9 @@ pub fn broadcast2DReuse(
                         while (c < cols) : (c += chunk_len) {
                             const cnt = @min(chunk_len, cols - c);
                             loadChunk(T, mat_hdr, row_off + c, m_chunk[0..cnt]);
-                            simdFloatBinaryScalar(T, op, m_chunk[0..cnt], sc_buf[0], swap, dst[row_off + c .. row_off + c + cnt]);
+                            switch (op) {
+                                inline else => |cop| simdFloatBinaryScalar(T, cop, m_chunk[0..cnt], sc_buf[0], swap, dst[row_off + c .. row_off + c + cnt]),
+                            }
                         }
                     } else {
                         var c: usize = 0;
@@ -3063,10 +3284,12 @@ pub fn broadcast2DReuse(
                             const cnt = @min(chunk_len, cols - c);
                             loadChunk(T, mat_hdr, row_off + c, m_chunk[0..cnt]);
                             loadChunk(T, vec_hdr, c, v_chunk[0..cnt]);
-                            if (swap) {
-                                simdFloatBinary(T, op, v_chunk[0..cnt], m_chunk[0..cnt], dst[row_off + c .. row_off + c + cnt]);
-                            } else {
-                                simdFloatBinary(T, op, m_chunk[0..cnt], v_chunk[0..cnt], dst[row_off + c .. row_off + c + cnt]);
+                            switch (op) {
+                                inline else => |cop| if (swap) {
+                                    simdFloatBinary(T, cop, v_chunk[0..cnt], m_chunk[0..cnt], dst[row_off + c .. row_off + c + cnt]);
+                                } else {
+                                    simdFloatBinary(T, cop, m_chunk[0..cnt], v_chunk[0..cnt], dst[row_off + c .. row_off + c + cnt]);
+                                },
                             }
                         }
                     }
@@ -3078,7 +3301,7 @@ pub fn broadcast2DReuse(
     }
 
     // Integer 2D broadcast (widens to i64 on overflow cleanly)
-    const dst_i64_holder = if (target_dt == .i64) out else try heap.allocDense(.i64, total, &out_dims);
+    const dst_i64_holder = if (target_dt == .i64) out else try heap.allocDense(.i64, total, m_dims);
     const using_temp = dst_i64_holder != out;
     errdefer if (using_temp) heap.releaseHeader(&dst_i64_holder.header);
     const dst64 = dst_i64_holder.payloadMut(.i64);

@@ -21,6 +21,13 @@ pub const default_unary_min_len: usize = 4_194_304;
 
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 75;
 const CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 76;
+const HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR: c_int = 23;
+const HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR: c_int = 61;
+
+pub const GpuApiKind = enum(u8) {
+    cuda,
+    rocm,
+};
 
 const CUresult = c_int;
 const CUdevice = c_int;
@@ -34,6 +41,15 @@ const CublasHandle = *anyopaque;
 const CUBLAS_OP_N: c_int = 0;
 const CUBLAS_OP_T: c_int = 1;
 const CUBLAS_TF32_TENSOR_OP_MATH: c_int = 3;
+const HIPBLAS_OP_N: c_int = 111;
+const HIPBLAS_OP_T: c_int = 112;
+const HIPBLAS_GEMM_DEFAULT: c_int = 160;
+const HIPBLAS_R_16F_V1: c_int = 150;
+const HIPBLAS_R_32F_V1: c_int = 151;
+const HIPBLAS_R_16B_V1: c_int = 168;
+const HIPBLAS_COMPUTE_32F: c_int = 2;
+const HIPBLAS_COMPUTE_32F_FAST_16F: c_int = 4;
+const HIPBLAS_COMPUTE_32F_FAST_16BF: c_int = 5;
 
 const NvrtcResult = c_int;
 const NvrtcProgram = *anyopaque;
@@ -47,9 +63,11 @@ const CuDevicePrimaryCtxRetainFn = *const fn (*?CUcontext, CUdevice) callconv(.c
 const CuDevicePrimaryCtxReleaseFn = *const fn (CUdevice) callconv(.c) CUresult;
 const CuCtxSetCurrentFn = *const fn (?CUcontext) callconv(.c) CUresult;
 const CuCtxSynchronizeFn = *const fn () callconv(.c) CUresult;
+const HipSetDeviceFn = *const fn (c_int) callconv(.c) CUresult;
 const CuMemAllocFn = *const fn (*CUdeviceptr, usize) callconv(.c) CUresult;
 const CuMemFreeFn = *const fn (CUdeviceptr) callconv(.c) CUresult;
 const CuMemAllocHostFn = *const fn (*?*anyopaque, usize) callconv(.c) CUresult;
+const HipHostMallocFn = *const fn (*?*anyopaque, usize, u32) callconv(.c) CUresult;
 const CuMemFreeHostFn = *const fn (*anyopaque) callconv(.c) CUresult;
 const CuMemcpyHtoDFn = *const fn (CUdeviceptr, *const anyopaque, usize) callconv(.c) CUresult;
 const CuMemcpyDtoHFn = *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult;
@@ -132,6 +150,71 @@ const CublasGemmExFn = *const fn (
     c_int,
     c_int,
 ) callconv(.c) CublasStatus;
+const CublasSgemmStridedBatchedFn = *const fn (
+    CublasHandle,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *const f32,
+    CUdeviceptr,
+    c_int,
+    c_longlong,
+    CUdeviceptr,
+    c_int,
+    c_longlong,
+    *const f32,
+    CUdeviceptr,
+    c_int,
+    c_longlong,
+    c_int,
+) callconv(.c) CublasStatus;
+const CublasDgemmStridedBatchedFn = *const fn (
+    CublasHandle,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *const f64,
+    CUdeviceptr,
+    c_int,
+    c_longlong,
+    CUdeviceptr,
+    c_int,
+    c_longlong,
+    *const f64,
+    CUdeviceptr,
+    c_int,
+    c_longlong,
+    c_int,
+) callconv(.c) CublasStatus;
+const CublasGemmStridedBatchedExFn = *const fn (
+    CublasHandle,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    c_int,
+    *const anyopaque,
+    CUdeviceptr,
+    c_int,
+    c_int,
+    c_longlong,
+    CUdeviceptr,
+    c_int,
+    c_int,
+    c_longlong,
+    *const anyopaque,
+    CUdeviceptr,
+    c_int,
+    c_int,
+    c_longlong,
+    c_int,
+    c_int,
+    c_int,
+) callconv(.c) CublasStatus;
 
 const CUDA_R_32F: c_int = 0;
 const CUDA_R_16F: c_int = 2;
@@ -148,18 +231,34 @@ const NvrtcGetPTXSizeFn = *const fn (NvrtcProgram, *usize) callconv(.c) NvrtcRes
 const NvrtcGetPTXFn = *const fn (NvrtcProgram, [*]u8) callconv(.c) NvrtcResult;
 
 const CudaRuntime = struct {
+    api: GpuApiKind = .cuda,
+    attr_cc_major: c_int = CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+    attr_cc_minor: c_int = CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+    blas_op_n: c_int = CUBLAS_OP_N,
+    blas_op_t: c_int = CUBLAS_OP_T,
+    blas_r_32f: c_int = CUDA_R_32F,
+    blas_r_16f: c_int = CUDA_R_16F,
+    blas_r_16bf: c_int = CUDA_R_16BF,
+    blas_compute_32f: c_int = CUBLAS_COMPUTE_32F,
+    blas_compute_32f_fast_16f: c_int = CUBLAS_COMPUTE_32F_FAST_16F,
+    blas_compute_32f_fast_16bf: c_int = CUBLAS_COMPUTE_32F_FAST_16BF,
+    blas_gemm_algo: c_int = CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+    blas_has_fast_math_ex: bool = true,
+
     cuInit: CuInitFn,
     cuDeviceGetCount: CuDeviceGetCountFn,
     cuDeviceGet: CuDeviceGetFn,
     cuDeviceGetName: CuDeviceGetNameFn,
     cuDeviceGetAttribute: ?CuDeviceGetAttributeFn,
-    cuDevicePrimaryCtxRetain: CuDevicePrimaryCtxRetainFn,
+    cuDevicePrimaryCtxRetain: ?CuDevicePrimaryCtxRetainFn,
     cuDevicePrimaryCtxRelease: ?CuDevicePrimaryCtxReleaseFn,
-    cuCtxSetCurrent: CuCtxSetCurrentFn,
+    cuCtxSetCurrent: ?CuCtxSetCurrentFn,
     cuCtxSynchronize: CuCtxSynchronizeFn,
+    hipSetDevice: ?HipSetDeviceFn = null,
     cuMemAlloc: CuMemAllocFn,
     cuMemFree: CuMemFreeFn,
     cuMemAllocHost: ?CuMemAllocHostFn,
+    hipHostMalloc: ?HipHostMallocFn = null,
     cuMemFreeHost: ?CuMemFreeHostFn,
     cuMemcpyHtoD: CuMemcpyHtoDFn,
     cuMemcpyDtoH: CuMemcpyDtoHFn,
@@ -180,6 +279,9 @@ const CudaRuntime = struct {
     cublasSgemm: ?CublasSgemmFn,
     cublasDgemm: ?CublasDgemmFn,
     cublasGemmEx: ?CublasGemmExFn,
+    cublasSgemmStridedBatched: ?CublasSgemmStridedBatchedFn = null,
+    cublasDgemmStridedBatched: ?CublasDgemmStridedBatchedFn = null,
+    cublasGemmStridedBatchedEx: ?CublasGemmStridedBatchedExFn = null,
 
     nvrtcCreateProgram: ?NvrtcCreateProgramFn,
     nvrtcDestroyProgram: ?NvrtcDestroyProgramFn,
@@ -224,6 +326,22 @@ fn loadCudaRuntime() ?*const CudaRuntime {
 }
 
 fn initCudaRuntimeInternal() bool {
+    const backend_env = std.c.getenv("KIWI_GPU_BACKEND");
+    const want_only_rocm = if (backend_env) |ev| blk: {
+        const s = std.mem.span(ev);
+        break :blk std.ascii.eqlIgnoreCase(s, "rocm") or std.ascii.eqlIgnoreCase(s, "hip");
+    } else false;
+    const want_only_cuda = if (backend_env) |ev|
+        std.ascii.eqlIgnoreCase(std.mem.span(ev), "cuda")
+    else
+        false;
+
+    if (!want_only_rocm and initNvidiaCudaDriver()) return true;
+    if (!want_only_cuda and initAmdRocmDriver()) return true;
+    return false;
+}
+
+fn initNvidiaCudaDriver() bool {
     const cuda_h = dlopenFirst(&.{
         "libcuda.so.1",
         "/usr/lib/x86_64-linux-gnu/libcuda.so.1",
@@ -264,6 +382,7 @@ fn initCudaRuntimeInternal() bool {
     }) orelse std.c.dlopen(null, .{ .LAZY = true });
 
     rt_cached = .{
+        .api = .cuda,
         .cuInit = cuInit,
         .cuDeviceGetCount = cuDeviceGetCount,
         .cuDeviceGet = cuDeviceGet,
@@ -295,11 +414,144 @@ fn initCudaRuntimeInternal() bool {
         .cublasSgemm = if (cublas_h) |h| lookup(CublasSgemmFn, h, "cublasSgemm_v2") else null,
         .cublasDgemm = if (cublas_h) |h| lookup(CublasDgemmFn, h, "cublasDgemm_v2") else null,
         .cublasGemmEx = if (cublas_h) |h| lookup(CublasGemmExFn, h, "cublasGemmEx") else null,
+        .cublasSgemmStridedBatched = if (cublas_h) |h| lookup(CublasSgemmStridedBatchedFn, h, "cublasSgemmStridedBatched") else null,
+        .cublasDgemmStridedBatched = if (cublas_h) |h| lookup(CublasDgemmStridedBatchedFn, h, "cublasDgemmStridedBatched") else null,
+        .cublasGemmStridedBatchedEx = if (cublas_h) |h| lookup(CublasGemmStridedBatchedExFn, h, "cublasGemmStridedBatchedEx") else null,
         .nvrtcCreateProgram = if (nvrtc_h) |h| lookup(NvrtcCreateProgramFn, h, "nvrtcCreateProgram") else null,
         .nvrtcDestroyProgram = if (nvrtc_h) |h| lookup(NvrtcDestroyProgramFn, h, "nvrtcDestroyProgram") else null,
         .nvrtcCompileProgram = if (nvrtc_h) |h| lookup(NvrtcCompileProgramFn, h, "nvrtcCompileProgram") else null,
         .nvrtcGetPTXSize = if (nvrtc_h) |h| lookup(NvrtcGetPTXSizeFn, h, "nvrtcGetPTXSize") else null,
         .nvrtcGetPTX = if (nvrtc_h) |h| lookup(NvrtcGetPTXFn, h, "nvrtcGetPTX") else null,
+    };
+    return rt_cached.cublasSgemm != null or rt_cached.nvrtcCompileProgram != null;
+}
+
+fn initAmdRocmDriver() bool {
+    const hip_h = dlopenFirst(&.{
+        "libamdhip64.so.7",
+        "/opt/rocm/lib/libamdhip64.so.7",
+        "libamdhip64.so.6",
+        "/opt/rocm/lib/libamdhip64.so.6",
+        "libamdhip64.so.5",
+        "/opt/rocm/lib/libamdhip64.so.5",
+        "libamdhip64.so",
+        "/opt/rocm/lib/libamdhip64.so",
+    }) orelse std.c.dlopen(null, .{ .LAZY = true }) orelse return false;
+
+    const hipInit = lookup(CuInitFn, hip_h, "hipInit") orelse return false;
+    const hipGetDeviceCount = lookup(CuDeviceGetCountFn, hip_h, "hipGetDeviceCount") orelse return false;
+    const hipDeviceGet = lookup(CuDeviceGetFn, hip_h, "hipDeviceGet") orelse return false;
+    const hipDeviceGetName = lookup(CuDeviceGetNameFn, hip_h, "hipDeviceGetName") orelse return false;
+    const hipCtxSynchronize = lookup(CuCtxSynchronizeFn, hip_h, "hipCtxSynchronize") orelse
+        lookup(CuCtxSynchronizeFn, hip_h, "hipDeviceSynchronize") orelse return false;
+    const hipMalloc = lookup(CuMemAllocFn, hip_h, "hipMalloc") orelse return false;
+    const hipFree = lookup(CuMemFreeFn, hip_h, "hipFree") orelse return false;
+    const hipMemcpyHtoD = lookup(CuMemcpyHtoDFn, hip_h, "hipMemcpyHtoD") orelse return false;
+    const hipMemcpyDtoH = lookup(CuMemcpyDtoHFn, hip_h, "hipMemcpyDtoH") orelse return false;
+
+    const hipPrimaryRetain = lookup(CuDevicePrimaryCtxRetainFn, hip_h, "hipDevicePrimaryCtxRetain");
+    const hipCtxSetCurrent = lookup(CuCtxSetCurrentFn, hip_h, "hipCtxSetCurrent");
+    const hipSetDevice = lookup(HipSetDeviceFn, hip_h, "hipSetDevice");
+    if ((hipPrimaryRetain == null or hipCtxSetCurrent == null) and hipSetDevice == null) return false;
+
+    if (hipInit(0) != 0) return false;
+    var count: c_int = 0;
+    if (hipGetDeviceCount(&count) != 0 or count <= 0) return false;
+
+    const hipblas_v3 = dlopenFirst(&.{
+        "libhipblas.so.3",
+        "/opt/rocm/lib/libhipblas.so.3",
+    });
+    const hipblas_h = hipblas_v3 orelse dlopenFirst(&.{
+        "libhipblas.so.2",
+        "/opt/rocm/lib/libhipblas.so.2",
+        "libhipblas.so.1",
+        "/opt/rocm/lib/libhipblas.so.1",
+        "libhipblas.so",
+        "/opt/rocm/lib/libhipblas.so",
+    }) orelse std.c.dlopen(null, .{ .LAZY = true });
+
+    const hiprtc_h = dlopenFirst(&.{
+        "libhiprtc.so.7",
+        "/opt/rocm/lib/libhiprtc.so.7",
+        "libhiprtc.so.6",
+        "/opt/rocm/lib/libhiprtc.so.6",
+        "libhiprtc.so.5",
+        "/opt/rocm/lib/libhiprtc.so.5",
+        "libhiprtc.so",
+        "/opt/rocm/lib/libhiprtc.so",
+    }) orelse std.c.dlopen(null, .{ .LAZY = true });
+
+    // ROCm 6.x exports hipblasGemmEx_v2 (hipDataType + hipblasComputeType_t);
+    // ROCm 7.x (libhipblas.so.3, also exports hipblasGemmEx_64) promotes hipblasGemmEx itself to the v2 ABI;
+    // older ROCm 5.x/early 6.x only has v1 hipblasGemmEx (hipblasDatatype_t).
+    const gemm_ex_v2 = if (hipblas_h) |h| lookup(CublasGemmExFn, h, "hipblasGemmEx_v2") else null;
+    const has_gemm_ex_64 = if (hipblas_h) |h| lookup(*const anyopaque, h, "hipblasGemmEx_64") != null else false;
+    const gemm_ex_v1_or_v3 = if (gemm_ex_v2 == null and hipblas_h != null) lookup(CublasGemmExFn, hipblas_h.?, "hipblasGemmEx") else null;
+    const use_v2_ex = (gemm_ex_v2 != null) or ((hipblas_v3 != null or has_gemm_ex_64) and gemm_ex_v1_or_v3 != null);
+    const gemm_sb_ex = if (hipblas_h) |h|
+        (lookup(CublasGemmStridedBatchedExFn, h, "hipblasGemmStridedBatchedEx_v2") orelse lookup(CublasGemmStridedBatchedExFn, h, "hipblasGemmStridedBatchedEx"))
+    else
+        null;
+
+    rt_cached = .{
+        .api = .rocm,
+        .attr_cc_major = HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR,
+        .attr_cc_minor = HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR,
+        .blas_op_n = HIPBLAS_OP_N,
+        .blas_op_t = HIPBLAS_OP_T,
+        .blas_r_32f = if (use_v2_ex) CUDA_R_32F else HIPBLAS_R_32F_V1,
+        .blas_r_16f = if (use_v2_ex) CUDA_R_16F else HIPBLAS_R_16F_V1,
+        .blas_r_16bf = if (use_v2_ex) CUDA_R_16BF else HIPBLAS_R_16B_V1,
+        .blas_compute_32f = if (use_v2_ex) HIPBLAS_COMPUTE_32F else HIPBLAS_R_32F_V1,
+        .blas_compute_32f_fast_16f = HIPBLAS_COMPUTE_32F_FAST_16F,
+        .blas_compute_32f_fast_16bf = HIPBLAS_COMPUTE_32F_FAST_16BF,
+        .blas_gemm_algo = HIPBLAS_GEMM_DEFAULT,
+        .blas_has_fast_math_ex = use_v2_ex,
+
+        .cuInit = hipInit,
+        .cuDeviceGetCount = hipGetDeviceCount,
+        .cuDeviceGet = hipDeviceGet,
+        .cuDeviceGetName = hipDeviceGetName,
+        .cuDeviceGetAttribute = lookup(CuDeviceGetAttributeFn, hip_h, "hipDeviceGetAttribute"),
+        .cuDevicePrimaryCtxRetain = hipPrimaryRetain,
+        .cuDevicePrimaryCtxRelease = lookup(CuDevicePrimaryCtxReleaseFn, hip_h, "hipDevicePrimaryCtxRelease"),
+        .cuCtxSetCurrent = hipCtxSetCurrent,
+        .cuCtxSynchronize = hipCtxSynchronize,
+        .hipSetDevice = hipSetDevice,
+        .cuMemAlloc = hipMalloc,
+        .cuMemFree = hipFree,
+        .cuMemAllocHost = lookup(CuMemAllocHostFn, hip_h, "hipMemAllocHost"),
+        .hipHostMalloc = lookup(HipHostMallocFn, hip_h, "hipHostMalloc"),
+        .cuMemFreeHost = lookup(CuMemFreeHostFn, hip_h, "hipHostFree"),
+        .cuMemcpyHtoD = hipMemcpyHtoD,
+        .cuMemcpyDtoH = hipMemcpyDtoH,
+        .cuMemcpyHtoDAsync = lookup(CuMemcpyHtoDAsyncFn, hip_h, "hipMemcpyHtoDAsync"),
+        .cuMemcpyDtoHAsync = lookup(CuMemcpyDtoHAsyncFn, hip_h, "hipMemcpyDtoHAsync"),
+        .cuStreamCreate = lookup(CuStreamCreateFn, hip_h, "hipStreamCreateWithFlags"),
+        .cuStreamDestroy = lookup(CuStreamDestroyFn, hip_h, "hipStreamDestroy"),
+        .cuStreamSynchronize = lookup(CuStreamSynchronizeFn, hip_h, "hipStreamSynchronize"),
+        .cuModuleLoadData = lookup(CuModuleLoadDataFn, hip_h, "hipModuleLoadData"),
+        .cuModuleUnload = lookup(CuModuleUnloadFn, hip_h, "hipModuleUnload"),
+        .cuModuleGetFunction = lookup(CuModuleGetFunctionFn, hip_h, "hipModuleGetFunction"),
+        .cuLaunchKernel = lookup(CuLaunchKernelFn, hip_h, "hipModuleLaunchKernel"),
+
+        .cublasCreate = if (hipblas_h) |h| lookup(CublasCreateFn, h, "hipblasCreate") else null,
+        .cublasDestroy = if (hipblas_h) |h| lookup(CublasDestroyFn, h, "hipblasDestroy") else null,
+        .cublasSetStream = if (hipblas_h) |h| lookup(CublasSetStreamFn, h, "hipblasSetStream") else null,
+        .cublasSetMathMode = null,
+        .cublasSgemm = if (hipblas_h) |h| lookup(CublasSgemmFn, h, "hipblasSgemm") else null,
+        .cublasDgemm = if (hipblas_h) |h| lookup(CublasDgemmFn, h, "hipblasDgemm") else null,
+        .cublasGemmEx = gemm_ex_v2 orelse gemm_ex_v1_or_v3,
+        .cublasSgemmStridedBatched = if (hipblas_h) |h| lookup(CublasSgemmStridedBatchedFn, h, "hipblasSgemmStridedBatched") else null,
+        .cublasDgemmStridedBatched = if (hipblas_h) |h| lookup(CublasDgemmStridedBatchedFn, h, "hipblasDgemmStridedBatched") else null,
+        .cublasGemmStridedBatchedEx = gemm_sb_ex,
+
+        .nvrtcCreateProgram = if (hiprtc_h) |h| lookup(NvrtcCreateProgramFn, h, "hiprtcCreateProgram") else null,
+        .nvrtcDestroyProgram = if (hiprtc_h) |h| lookup(NvrtcDestroyProgramFn, h, "hiprtcDestroyProgram") else null,
+        .nvrtcCompileProgram = if (hiprtc_h) |h| lookup(NvrtcCompileProgramFn, h, "hiprtcCompileProgram") else null,
+        .nvrtcGetPTXSize = if (hiprtc_h) |h| lookup(NvrtcGetPTXSizeFn, h, "hiprtcGetCodeSize") else null,
+        .nvrtcGetPTX = if (hiprtc_h) |h| lookup(NvrtcGetPTXFn, h, "hiprtcGetCode") else null,
     };
     return rt_cached.cublasSgemm != null or rt_cached.nvrtcCompileProgram != null;
 }
@@ -389,6 +641,13 @@ const cuda_unary_src: [*:0]const u8 =
     \\    }
     \\    smem[tid] = acc;
     \\    __syncthreads();
+    \\#ifdef __HIP_PLATFORM_AMD__
+    \\    for (unsigned int s = 128; s > 0; s >>= 1) {
+    \\        if (tid < s) smem[tid] = reduce_comb(smem[tid], smem[tid + s], op);
+    \\        __syncthreads();
+    \\    }
+    \\    if (tid == 0) partials[blockIdx.x] = smem[0];
+    \\#else
     \\    for (unsigned int s = 128; s >= 32; s >>= 1) {
     \\        if (tid < s) smem[tid] = reduce_comb(smem[tid], smem[tid + s], op);
     \\        __syncthreads();
@@ -400,6 +659,7 @@ const cuda_unary_src: [*:0]const u8 =
     \\        }
     \\        if (tid == 0) partials[blockIdx.x] = v;
     \\    }
+    \\#endif
     \\}
     \\__global__ void k_reduce_rows_small_f32(const float* a, float* out, unsigned int rows, unsigned int cols, int op) {
     \\    unsigned int r = blockIdx.x * blockDim.x + threadIdx.x;
@@ -419,6 +679,13 @@ const cuda_unary_src: [*:0]const u8 =
     \\    for (unsigned int c = tid; c < cols; c += 256u) acc = reduce_comb(acc, row[c], op);
     \\    smem[tid] = acc;
     \\    __syncthreads();
+    \\#ifdef __HIP_PLATFORM_AMD__
+    \\    for (unsigned int s = 128; s > 0; s >>= 1) {
+    \\        if (tid < s) smem[tid] = reduce_comb(smem[tid], smem[tid + s], op);
+    \\        __syncthreads();
+    \\    }
+    \\    if (tid == 0) out[r] = smem[0];
+    \\#else
     \\    for (unsigned int s = 128; s >= 32; s >>= 1) {
     \\        if (tid < s) smem[tid] = reduce_comb(smem[tid], smem[tid + s], op);
     \\        __syncthreads();
@@ -428,6 +695,7 @@ const cuda_unary_src: [*:0]const u8 =
     \\        for (int off = 16; off > 0; off >>= 1) v = reduce_comb(v, __shfl_down_sync(0xffffffffu, v, off), op);
     \\        if (tid == 0) out[r] = v;
     \\    }
+    \\#endif
     \\}
     \\__device__ __forceinline__ bool arg_better(float v, unsigned int idx, float best, unsigned int best_idx, int desc) {
     \\    if (best_idx == 0xffffffffu) return true;
@@ -520,11 +788,15 @@ const PinnedBuf = struct {
 
     fn ensure(self: *PinnedBuf, rt: *const CudaRuntime, bytes: usize) bool {
         if (bytes <= self.cap and self.ptr != null) return true;
-        const alloc_fn = rt.cuMemAllocHost orelse return false;
+        if (rt.cuMemAllocHost == null and rt.hipHostMalloc == null) return false;
         self.deinit(rt);
         const alloc_bytes = @max(bytes, 4096);
         var raw: ?*anyopaque = null;
-        if (alloc_fn(&raw, alloc_bytes) != 0 or raw == null) return false;
+        const rc = if (rt.cuMemAllocHost) |alloc_fn|
+            alloc_fn(&raw, alloc_bytes)
+        else
+            rt.hipHostMalloc.?(&raw, alloc_bytes, 0);
+        if (rc != 0 or raw == null) return false;
         self.ptr = @ptrCast(raw.?);
         self.cap = alloc_bytes;
         self.in_flight = false;
@@ -655,6 +927,19 @@ fn cudaSyncHook(dense: *const DenseHeader) void {
     @constCast(&dense.header.flags).gpu_dirty = false;
 }
 
+/// Fast read-only scalar peek from VRAM (`M[i;j]` / `v[i]`): downloads only `dst.len` bytes
+/// after syncing the GPU stream, keeping `gpu_dirty = true` so the matrix stays resident in VRAM.
+fn cudaPeekHook(dense: *const DenseHeader, byte_offset: usize, dst: []u8) bool {
+    lockResidency();
+    const entry_opt = g_residency.get(dense);
+    unlockResidency();
+    const entry = entry_opt orelse return false;
+    if (byte_offset + dst.len > entry.bytes) return false;
+    if (!entry.owner.makeCurrent()) return false;
+    if (!entry.owner.syncStream()) return false;
+    return entry.owner.rt.cuMemcpyDtoH(dst.ptr, entry.dptr + @as(u64, @intCast(byte_offset)), dst.len) == 0;
+}
+
 fn cudaDropHook(dense: *const DenseHeader) void {
     lockResidency();
     const removed = g_residency.fetchRemove(dense);
@@ -663,7 +948,7 @@ fn cudaDropHook(dense: *const DenseHeader) void {
     @constCast(&dense.header.flags).gpu_dirty = false;
     if (removed) |kv| {
         const e = kv.value;
-        _ = e.owner.rt.cuCtxSetCurrent(e.owner.ctx);
+        _ = e.owner.makeCurrent();
         e.owner.vram_pool.recycle(e.owner.rt, e.dptr, e.cap);
     }
 }
@@ -672,7 +957,7 @@ pub const CudaContext = struct {
     allocator: std.mem.Allocator,
     rt: *const CudaRuntime,
     dev: CUdevice,
-    ctx: CUcontext,
+    ctx: ?CUcontext,
     stream: ?*anyopaque = null,
     cublas: ?CublasHandle = null,
     module: ?CUmodule = null,
@@ -709,12 +994,34 @@ pub const CudaContext = struct {
     matmul_min_ops: usize = default_matmul_min_ops,
     unary_min_len: usize = default_unary_min_len,
 
-    /// Datacenter GPUs with full-rate (1:2) FP64: P100 (6.0), V100 (7.0), A100 (8.0), H100/H200 (9.0), Blackwell (10.0+).
+    inline fn makeCurrent(self: *const CudaContext) bool {
+        if (self.ctx) |ctx| {
+            if (self.rt.cuCtxSetCurrent) |set_ctx| return set_ctx(ctx) == 0;
+        }
+        if (self.rt.hipSetDevice) |set_dev| return set_dev(self.dev) == 0;
+        return false;
+    }
+
+    /// Datacenter GPUs with full-rate (1:2 or 1:1) FP64:
+    /// - NVIDIA: P100 (6.0), V100 (7.0), A100 (8.0), H100/H200 (9.0), Blackwell (10.0+).
+    /// - AMD ROCm: CDNA family (cc_major == 9: MI100/MI200/MI300/MI325/MI350); RDNA (cc_major >= 10) is low-rate FP64.
     pub fn hasFullRateF64(self: *const CudaContext) bool {
+        if (self.rt.api == .rocm) {
+            return self.cc_major == 9;
+        }
         return (self.cc_major == 6 and self.cc_minor == 0) or
             (self.cc_major == 7 and self.cc_minor == 0) or
             (self.cc_major == 8 and self.cc_minor == 0) or
             (self.cc_major >= 9 and self.cc_minor == 0);
+    }
+
+    pub fn supportsBf16Gemm(self: *const CudaContext) bool {
+        if (self.cc_major == 0) return true;
+        if (self.rt.api == .rocm) {
+            // CDNA (gfx908+ MI100/200/300/325/350) and RDNA3/4 (gfx11+/12+) have native BF16 matrix units.
+            return self.cc_major == 9 or self.cc_major >= 11;
+        }
+        return self.cc_major >= 8;
     }
 
     pub fn matmulMinOps(self: *const CudaContext, comptime T: type) usize {
@@ -731,21 +1038,32 @@ pub const CudaContext = struct {
         if (rt.cuDeviceGet(&dev, 0) != 0) return null;
 
         var ctx: ?CUcontext = null;
-        if (rt.cuDevicePrimaryCtxRetain(&ctx, dev) != 0 or ctx == null) return null;
-        if (rt.cuCtxSetCurrent(ctx) != 0) {
-            if (rt.cuDevicePrimaryCtxRelease) |rel| _ = rel(dev);
-            return null;
+        if (rt.cuDevicePrimaryCtxRetain != null and rt.cuCtxSetCurrent != null) {
+            if (rt.cuDevicePrimaryCtxRetain.?(&ctx, dev) == 0 and ctx != null) {
+                if (rt.cuCtxSetCurrent.?(ctx) != 0) {
+                    if (rt.cuDevicePrimaryCtxRelease) |rel| _ = rel(dev);
+                    ctx = null;
+                }
+            } else {
+                ctx = null;
+            }
+        }
+        if (ctx == null) {
+            const set_dev = rt.hipSetDevice orelse return null;
+            if (set_dev(dev) != 0) return null;
         }
 
         const self = allocator.create(CudaContext) catch {
-            if (rt.cuDevicePrimaryCtxRelease) |rel| _ = rel(dev);
+            if (ctx != null) {
+                if (rt.cuDevicePrimaryCtxRelease) |rel| _ = rel(dev);
+            }
             return null;
         };
         self.* = .{
             .allocator = allocator,
             .rt = rt,
             .dev = dev,
-            .ctx = ctx.?,
+            .ctx = ctx,
         };
 
         @memset(&self.name_buf, 0);
@@ -755,8 +1073,8 @@ pub const CudaContext = struct {
         if (rt.cuDeviceGetAttribute) |get_attr| {
             var maj: c_int = 0;
             var min: c_int = 0;
-            if (get_attr(&maj, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev) == 0 and
-                get_attr(&min, CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev) == 0 and
+            if (get_attr(&maj, rt.attr_cc_major, dev) == 0 and
+                get_attr(&min, rt.attr_cc_minor, dev) == 0 and
                 maj > 0 and min >= 0)
             {
                 self.cc_major = @intCast(maj);
@@ -766,7 +1084,7 @@ pub const CudaContext = struct {
 
         if (rt.cuStreamCreate) |sc| {
             var st: ?*anyopaque = null;
-            if (sc(&st, 1) == 0) self.stream = st; // CU_STREAM_NON_BLOCKING = 1
+            if (sc(&st, 1) == 0) self.stream = st; // CU_STREAM_NON_BLOCKING / hipStreamNonBlocking = 1
         }
 
         if (rt.cublasCreate) |create| {
@@ -776,7 +1094,7 @@ pub const CudaContext = struct {
                 if (self.stream != null) {
                     if (rt.cublasSetStream) |set_st| _ = set_st(handle.?, self.stream);
                 }
-                if (self.cc_major >= 8 and envTruthy("KIWI_CUDA_TF32")) {
+                if (rt.api == .cuda and self.cc_major >= 8 and envTruthy("KIWI_CUDA_TF32")) {
                     if (rt.cublasSetMathMode) |set_mm| {
                         if (set_mm(handle.?, CUBLAS_TF32_TENSOR_OP_MATH) == 0) {
                             self.tf32_enabled = true;
@@ -793,55 +1111,84 @@ pub const CudaContext = struct {
         }
         heap_mod.gpu_sync_fn = &cudaSyncHook;
         heap_mod.gpu_drop_fn = &cudaDropHook;
+        heap_mod.gpu_peek_fn = &cudaPeekHook;
         return self;
     }
 
-    fn initUnaryKernels(self: *CudaContext) void {
+    fn compileRtcToBlob(self: *CudaContext, src: [*:0]const u8, filename: [*:0]const u8) ?[]u8 {
         const rt = self.rt;
-        const create_prog = rt.nvrtcCreateProgram orelse return;
-        const destroy_prog = rt.nvrtcDestroyProgram orelse return;
-        const compile_prog = rt.nvrtcCompileProgram orelse return;
-        const get_ptx_size = rt.nvrtcGetPTXSize orelse return;
-        const get_ptx = rt.nvrtcGetPTX orelse return;
-        const load_mod = rt.cuModuleLoadData orelse return;
-        const get_fn = rt.cuModuleGetFunction orelse return;
-        if (rt.cuLaunchKernel == null) return;
+        const create_prog = rt.nvrtcCreateProgram orelse return null;
+        const destroy_prog = rt.nvrtcDestroyProgram orelse return null;
+        const compile_prog = rt.nvrtcCompileProgram orelse return null;
+        const get_code_size = rt.nvrtcGetPTXSize orelse return null;
+        const get_code = rt.nvrtcGetPTX orelse return null;
 
         var prog: ?NvrtcProgram = null;
-        if (create_prog(&prog, cuda_unary_src, "kiwi_unary.cu", 0, null, null) != 0 or prog == null) return;
+        if (create_prog(&prog, src, filename, 0, null, null) != 0 or prog == null) return null;
         defer if (prog != null) {
             _ = destroy_prog(&prog);
         };
 
         var compiled = false;
-        if (self.cc_major >= 5) {
-            var arch_buf: [48]u8 = undefined;
-            if (std.fmt.bufPrint(arch_buf[0 .. arch_buf.len - 1], "--gpu-architecture=compute_{d}{d}", .{ self.cc_major, self.cc_minor })) |arch_slice| {
+        if (rt.api == .cuda) {
+            if (self.cc_major >= 5) {
+                var arch_buf: [48]u8 = undefined;
+                if (std.fmt.bufPrint(arch_buf[0 .. arch_buf.len - 1], "--gpu-architecture=compute_{d}{d}", .{ self.cc_major, self.cc_minor })) |arch_slice| {
+                    arch_buf[arch_slice.len] = 0;
+                    const arch_z: [*:0]const u8 = @ptrCast(&arch_buf);
+                    var opts = [_][*:0]const u8{arch_z};
+                    if (compile_prog(prog.?, 1, &opts) == 0) compiled = true;
+                } else |_| {}
+                if (!compiled) {
+                    // Retry with NVRTC's default virtual arch if the installed NVRTC is older than the GPU.
+                    _ = destroy_prog(&prog);
+                    prog = null;
+                    if (create_prog(&prog, src, filename, 0, null, null) != 0 or prog == null) return null;
+                }
+            }
+        } else if (std.c.getenv("KIWI_ROCM_ARCH")) |arch_ev| {
+            // On ROCm, hipRTC auto-detects the active GPU ISA (findIsa) when passed 0 options.
+            // Only pass --offload-arch if the user explicitly overrides KIWI_ROCM_ARCH (e.g. gfx942).
+            const arch_str = std.mem.span(arch_ev);
+            var arch_buf: [64]u8 = undefined;
+            if (std.fmt.bufPrint(arch_buf[0 .. arch_buf.len - 1], "--offload-arch={s}", .{arch_str})) |arch_slice| {
                 arch_buf[arch_slice.len] = 0;
                 const arch_z: [*:0]const u8 = @ptrCast(&arch_buf);
                 var opts = [_][*:0]const u8{arch_z};
                 if (compile_prog(prog.?, 1, &opts) == 0) compiled = true;
             } else |_| {}
             if (!compiled) {
-                // Retry with NVRTC's default virtual arch if the installed NVRTC is older than the GPU.
                 _ = destroy_prog(&prog);
                 prog = null;
-                if (create_prog(&prog, cuda_unary_src, "kiwi_unary.cu", 0, null, null) != 0 or prog == null) return;
+                if (create_prog(&prog, src, filename, 0, null, null) != 0 or prog == null) return null;
             }
         }
         if (!compiled) {
-            if (compile_prog(prog.?, 0, null) != 0) return;
+            if (compile_prog(prog.?, 0, null) != 0) return null;
         }
 
-        var ptx_size: usize = 0;
-        if (get_ptx_size(prog.?, &ptx_size) != 0 or ptx_size == 0) return;
-        const ptx = self.allocator.alloc(u8, ptx_size + 1) catch return;
-        defer self.allocator.free(ptx);
-        if (get_ptx(prog.?, ptx.ptr) != 0) return;
-        ptx[ptx_size] = 0;
+        var code_size: usize = 0;
+        if (get_code_size(prog.?, &code_size) != 0 or code_size == 0) return null;
+        const blob = self.allocator.alloc(u8, code_size + 1) catch return null;
+        if (get_code(prog.?, blob.ptr) != 0) {
+            self.allocator.free(blob);
+            return null;
+        }
+        blob[code_size] = 0;
+        return blob;
+    }
+
+    fn initUnaryKernels(self: *CudaContext) void {
+        const rt = self.rt;
+        const load_mod = rt.cuModuleLoadData orelse return;
+        const get_fn = rt.cuModuleGetFunction orelse return;
+        if (rt.cuLaunchKernel == null) return;
+
+        const blob = self.compileRtcToBlob(cuda_unary_src, if (rt.api == .rocm) "kiwi_unary.hip" else "kiwi_unary.cu") orelse return;
+        defer self.allocator.free(blob);
 
         var mod: ?CUmodule = null;
-        if (load_mod(&mod, ptx.ptr) != 0 or mod == null) return;
+        if (load_mod(&mod, blob.ptr) != 0 or mod == null) return;
 
         const names = [6][*:0]const u8{ "k_exp", "k_log", "k_sin", "k_cos", "k_tanh", "k_sqrt" };
         for (names, 0..) |nm, idx| {
@@ -874,7 +1221,7 @@ pub const CudaContext = struct {
 
     pub fn deinit(self: *CudaContext) void {
         const rt = self.rt;
-        _ = rt.cuCtxSetCurrent(self.ctx);
+        _ = self.makeCurrent();
         _ = self.syncStream();
         // Cleanly detach & free any resident entries still owned by this context
         var to_free: std.ArrayListUnmanaged(ResidentEntry) = .empty;
@@ -928,7 +1275,9 @@ pub const CudaContext = struct {
         if (self.stream) |st| {
             if (rt.cuStreamDestroy) |sd| _ = sd(st);
         }
-        if (rt.cuDevicePrimaryCtxRelease) |rel| _ = rel(self.dev);
+        if (self.ctx != null) {
+            if (rt.cuDevicePrimaryCtxRelease) |rel| _ = rel(self.dev);
+        }
         self.allocator.destroy(self);
     }
 
@@ -941,7 +1290,7 @@ pub const CudaContext = struct {
 
     fn downloadResidentToHost(self: *CudaContext, dense: *const DenseHeader, dptr: CUdeviceptr, bytes: usize) void {
         const rt = self.rt;
-        if (rt.cuCtxSetCurrent(self.ctx) != 0) return;
+        if (!self.makeCurrent()) return;
         const dst_ptr: [*]u8 = @constCast(dense.rawBytesConst() + heap_mod.dense_payload_offset);
         if (self.useAsyncPinned() and self.ensurePinnedReady(&self.pin_out, bytes)) {
             if (rt.cuMemcpyDtoHAsync.?(self.pin_out.ptr.?, dptr, bytes, self.stream) == 0 and
@@ -1048,7 +1397,7 @@ pub const CudaContext = struct {
         if (!self.has_unary or n == 0 or n > std.math.maxInt(u32)) return false;
         const func = self.unary_fns[@intFromEnum(op)] orelse return false;
         const launch = self.rt.cuLaunchKernel orelse return false;
-        if (self.rt.cuCtxSetCurrent(self.ctx) != 0) return false;
+        if (!self.makeCurrent()) return false;
 
         const bytes = n * @sizeOf(f32);
         var d_a = self.ensureResident(a_dense, &self.pin_a, bytes) orelse return false;
@@ -1081,7 +1430,7 @@ pub const CudaContext = struct {
         const func = self.bin_fn orelse return false;
         const launch = self.rt.cuLaunchKernel orelse return false;
         if (n == 0 or n > std.math.maxInt(u32)) return false;
-        if (self.rt.cuCtxSetCurrent(self.ctx) != 0) return false;
+        if (!self.makeCurrent()) return false;
 
         const bytes = n * @sizeOf(f32);
         var d_a = self.ensureResident(a_dense, &self.pin_a, bytes) orelse return false;
@@ -1120,7 +1469,7 @@ pub const CudaContext = struct {
         const func = self.bin_scalar_fn orelse return false;
         const launch = self.rt.cuLaunchKernel orelse return false;
         if (n == 0 or n > std.math.maxInt(u32)) return false;
-        if (self.rt.cuCtxSetCurrent(self.ctx) != 0) return false;
+        if (!self.makeCurrent()) return false;
 
         const bytes = n * @sizeOf(f32);
         var d_a = self.ensureResident(a_dense, &self.pin_a, bytes) orelse return false;
@@ -1149,7 +1498,7 @@ pub const CudaContext = struct {
         const func = self.reduce_fn orelse return null;
         const launch = self.rt.cuLaunchKernel orelse return null;
         if (n == 0 or n > std.math.maxInt(u32)) return null;
-        if (self.rt.cuCtxSetCurrent(self.ctx) != 0) return null;
+        if (!self.makeCurrent()) return null;
 
         const bytes = n * @sizeOf(f32);
         var d_a = self.ensureResident(a_dense, &self.pin_a, bytes) orelse return null;
@@ -1204,7 +1553,7 @@ pub const CudaContext = struct {
     ) bool {
         const launch = self.rt.cuLaunchKernel orelse return false;
         if (rows == 0 or cols == 0 or rows > std.math.maxInt(u32) or cols > std.math.maxInt(u32)) return false;
-        if (self.rt.cuCtxSetCurrent(self.ctx) != 0) return false;
+        if (!self.makeCurrent()) return false;
         var d_a = self.ensureResident(a_dense, &self.pin_a, rows * cols * @sizeOf(f32)) orelse return false;
         var d_o = self.allocResidentOutput(out_dense, rows * @sizeOf(f32)) orelse return false;
         var rows_u32: u32 = @intCast(rows);
@@ -1234,7 +1583,7 @@ pub const CudaContext = struct {
     ) bool {
         const launch = self.rt.cuLaunchKernel orelse return false;
         if (rows == 0 or cols == 0 or rows > std.math.maxInt(u32) or cols > std.math.maxInt(i32)) return false;
-        if (self.rt.cuCtxSetCurrent(self.ctx) != 0) return false;
+        if (!self.makeCurrent()) return false;
         var d_a = self.ensureResident(a_dense, &self.pin_a, rows * cols * @sizeOf(f32)) orelse return false;
         var d_o = self.allocResidentOutput(out_dense, rows * @sizeOf(i32)) orelse return false;
         var rows_u32: u32 = @intCast(rows);
@@ -1269,7 +1618,7 @@ pub const CudaContext = struct {
         const launch = self.rt.cuLaunchKernel orelse return false;
         const n = rows * cols;
         if (n == 0 or n > std.math.maxInt(u32) or cols > std.math.maxInt(u32)) return false;
-        if (self.rt.cuCtxSetCurrent(self.ctx) != 0) return false;
+        if (!self.makeCurrent()) return false;
         const v_len = if (by_row) cols else rows;
         var d_a = self.ensureResident(a_dense, &self.pin_a, n * @sizeOf(f32)) orelse return false;
         var d_v = self.ensureResident(v_dense, &self.pin_b, v_len * @sizeOf(f32)) orelse return false;
@@ -1306,7 +1655,7 @@ pub const CudaContext = struct {
     ) fusion_mod.FusedGpuResult {
         if (!self.has_unary or n == 0 or n > std.math.maxInt(u32) or cols > std.math.maxInt(u32)) return .none;
         const launch = self.rt.cuLaunchKernel orelse return .none;
-        if (self.rt.cuCtxSetCurrent(self.ctx) != 0) return .none;
+        if (!self.makeCurrent()) return .none;
 
         const func = self.getOrCompileFusedFn(plan, scalar_mask, bcast_axis0_mask) orelse return .none;
 
@@ -1413,51 +1762,17 @@ pub const CudaContext = struct {
         }
 
         const rt = self.rt;
-        const create_prog = rt.nvrtcCreateProgram orelse return null;
-        const destroy_prog = rt.nvrtcDestroyProgram orelse return null;
-        const compile_prog = rt.nvrtcCompileProgram orelse return null;
-        const get_ptx_size = rt.nvrtcGetPTXSize orelse return null;
-        const get_ptx = rt.nvrtcGetPTX orelse return null;
         const load_mod = rt.cuModuleLoadData orelse return null;
         const get_fn = rt.cuModuleGetFunction orelse return null;
 
         var src_buf: [8192]u8 = undefined;
         const src_z = buildFusedCuda(&src_buf, plan, scalar_mask, bcast_axis0_mask) orelse return null;
 
-        var prog: ?NvrtcProgram = null;
-        if (create_prog(&prog, src_z.ptr, "kiwi_fused.cu", 0, null, null) != 0 or prog == null) return null;
-        defer if (prog != null) {
-            _ = destroy_prog(&prog);
-        };
-
-        var compiled = false;
-        if (self.cc_major >= 5) {
-            var arch_buf: [48]u8 = undefined;
-            if (std.fmt.bufPrint(arch_buf[0 .. arch_buf.len - 1], "--gpu-architecture=compute_{d}{d}", .{ self.cc_major, self.cc_minor })) |arch_slice| {
-                arch_buf[arch_slice.len] = 0;
-                const arch_z: [*:0]const u8 = @ptrCast(&arch_buf);
-                var opts = [_][*:0]const u8{arch_z};
-                if (compile_prog(prog.?, 1, &opts) == 0) compiled = true;
-            } else |_| {}
-            if (!compiled) {
-                _ = destroy_prog(&prog);
-                prog = null;
-                if (create_prog(&prog, src_z.ptr, "kiwi_fused.cu", 0, null, null) != 0 or prog == null) return null;
-            }
-        }
-        if (!compiled) {
-            if (compile_prog(prog.?, 0, null) != 0) return null;
-        }
-
-        var ptx_size: usize = 0;
-        if (get_ptx_size(prog.?, &ptx_size) != 0 or ptx_size == 0) return null;
-        const ptx = self.allocator.alloc(u8, ptx_size + 1) catch return null;
-        defer self.allocator.free(ptx);
-        if (get_ptx(prog.?, ptx.ptr) != 0) return null;
-        ptx[ptx_size] = 0;
+        const blob = self.compileRtcToBlob(src_z.ptr, if (rt.api == .rocm) "kiwi_fused.hip" else "kiwi_fused.cu") orelse return null;
+        defer self.allocator.free(blob);
 
         var mod: ?CUmodule = null;
-        if (load_mod(&mod, ptx.ptr) != 0 or mod == null) return null;
+        if (load_mod(&mod, blob.ptr) != 0 or mod == null) return null;
         var f: ?CUfunction = null;
         if (get_fn(&f, mod.?, "k_fused_f32") != 0 or f == null) {
             if (rt.cuModuleUnload) |unload| _ = unload(mod.?);
@@ -1490,7 +1805,7 @@ pub const CudaContext = struct {
         if (m == 0 or n == 0 or k == 0) return false;
         const max_ci: usize = std.math.maxInt(c_int);
         if (m > max_ci or n > max_ci or k > max_ci) return false;
-        if (self.rt.cuCtxSetCurrent(self.ctx) != 0) return false;
+        if (!self.makeCurrent()) return false;
 
         const a_rows = if (trans_a) k else m;
         const a_cols = if (trans_a) m else k;
@@ -1505,15 +1820,15 @@ pub const CudaContext = struct {
         const d_b = self.ensureResident(b_dense, &self.pin_b, b_bytes) orelse return false;
         const d_c = self.allocResidentOutput(out_dense, c_bytes) orelse return false;
 
-        const op_a = if (trans_a) CUBLAS_OP_T else CUBLAS_OP_N;
-        const op_b = if (trans_b) CUBLAS_OP_T else CUBLAS_OP_N;
+        const op_a = if (trans_a) self.rt.blas_op_t else self.rt.blas_op_n;
+        const op_b = if (trans_b) self.rt.blas_op_t else self.rt.blas_op_n;
 
         if (comptime T == f16 or T == u16) {
             if (comptime T == u16) {
-                if (self.cc_major != 0 and self.cc_major < 8) return false; // BF16 Tensor Cores require Ampere+ (sm_80+)
+                if (!self.supportsBf16Gemm()) return false;
             }
             const gemm_ex = self.rt.cublasGemmEx orelse return false;
-            const dtype_c: c_int = if (comptime T == f16) CUDA_R_16F else CUDA_R_16BF;
+            const dtype_c: c_int = if (comptime T == f16) self.rt.blas_r_16f else self.rt.blas_r_16bf;
             const alpha_f32: f32 = 1.0;
             const beta_f32: f32 = 0.0;
             if (gemm_ex(
@@ -1534,18 +1849,21 @@ pub const CudaContext = struct {
                 d_c,
                 dtype_c,
                 @intCast(n),
-                CUBLAS_COMPUTE_32F,
-                CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                self.rt.blas_compute_32f,
+                self.rt.blas_gemm_algo,
             ) != 0) return false;
         } else if (comptime T == f32) {
             const alpha: f32 = 1.0;
             const beta: f32 = 0.0;
-            const math_env = std.c.getenv("KIWI_CUDA_MATH");
-            const fast_compute: ?c_int = if (math_env) |ev| blk: {
+            const math_env = std.c.getenv("KIWI_GPU_MATH") orelse std.c.getenv("KIWI_CUDA_MATH");
+            const fast_compute: ?c_int = if (self.rt.blas_has_fast_math_ex) blk_env: {
+                const ev = math_env orelse break :blk_env null;
                 const s = std.mem.span(ev);
-                if (std.mem.eql(u8, s, "fp16") and self.cc_major >= 7) break :blk CUBLAS_COMPUTE_32F_FAST_16F;
-                if (std.mem.eql(u8, s, "bf16") and self.cc_major >= 8) break :blk CUBLAS_COMPUTE_32F_FAST_16BF;
-                break :blk null;
+                if (std.mem.eql(u8, s, "fp16") and (self.rt.api == .rocm or self.cc_major >= 7))
+                    break :blk_env self.rt.blas_compute_32f_fast_16f;
+                if (std.mem.eql(u8, s, "bf16") and self.supportsBf16Gemm())
+                    break :blk_env self.rt.blas_compute_32f_fast_16bf;
+                break :blk_env null;
             } else null;
             if (fast_compute) |ctype| {
                 if (self.rt.cublasGemmEx) |gemm_ex| {
@@ -1558,17 +1876,17 @@ pub const CudaContext = struct {
                         @intCast(k),
                         &alpha,
                         d_b,
-                        CUDA_R_32F,
+                        self.rt.blas_r_32f,
                         @intCast(b_cols),
                         d_a,
-                        CUDA_R_32F,
+                        self.rt.blas_r_32f,
                         @intCast(a_cols),
                         &beta,
                         d_c,
-                        CUDA_R_32F,
+                        self.rt.blas_r_32f,
                         @intCast(n),
                         ctype,
-                        CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+                        self.rt.blas_gemm_algo,
                     ) == 0) {
                         self.dispatches_matmul += 1;
                         return true;
@@ -1618,8 +1936,139 @@ pub const CudaContext = struct {
         return true;
     }
 
-    pub fn backendLabel(_: *const CudaContext) []const u8 {
-        return "cuda";
+    /// VRAM-resident strided-batched GEMM (`C[b, m, n] = op(A[b]) * op(B[b])` for `b in 0..batch`).
+    pub fn matmulBatchedResident(
+        self: *CudaContext,
+        comptime T: type,
+        a_dense: *const DenseHeader,
+        b_dense: *const DenseHeader,
+        out_dense: *DenseHeader,
+        batch: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+    ) bool {
+        if (batch == 1) return self.matmulResident(T, a_dense, b_dense, out_dense, m, n, k, trans_a, trans_b);
+        const handle = self.cublas orelse return false;
+        if (batch == 0 or m == 0 or n == 0 or k == 0) return false;
+        const max_ci: usize = std.math.maxInt(c_int);
+        if (batch > max_ci or m > max_ci or n > max_ci or k > max_ci) return false;
+        if (!self.makeCurrent()) return false;
+
+        const a_rows = if (trans_a) k else m;
+        const a_cols = if (trans_a) m else k;
+        const b_rows = if (trans_b) n else k;
+        const b_cols = if (trans_b) k else n;
+
+        const stride_a: c_longlong = @intCast(a_rows * a_cols);
+        const stride_b: c_longlong = @intCast(b_rows * b_cols);
+        const stride_c: c_longlong = @intCast(m * n);
+
+        const a_bytes = batch * a_rows * a_cols * @sizeOf(T);
+        const b_bytes = batch * b_rows * b_cols * @sizeOf(T);
+        const c_bytes = batch * m * n * @sizeOf(T);
+
+        const d_a = self.ensureResident(a_dense, &self.pin_a, a_bytes) orelse return false;
+        const d_b = self.ensureResident(b_dense, &self.pin_b, b_bytes) orelse return false;
+        const d_c = self.allocResidentOutput(out_dense, c_bytes) orelse return false;
+
+        const op_a = if (trans_a) self.rt.blas_op_t else self.rt.blas_op_n;
+        const op_b = if (trans_b) self.rt.blas_op_t else self.rt.blas_op_n;
+
+        if (comptime T == f16 or T == u16) {
+            if (comptime T == u16) {
+                if (!self.supportsBf16Gemm()) return false;
+            }
+            const gemm_ex = self.rt.cublasGemmStridedBatchedEx orelse return false;
+            const dtype_c: c_int = if (comptime T == f16) self.rt.blas_r_16f else self.rt.blas_r_16bf;
+            const alpha_f32: f32 = 1.0;
+            const beta_f32: f32 = 0.0;
+            if (gemm_ex(
+                handle,
+                op_b,
+                op_a,
+                @intCast(n),
+                @intCast(m),
+                @intCast(k),
+                &alpha_f32,
+                d_b,
+                dtype_c,
+                @intCast(b_cols),
+                stride_b,
+                d_a,
+                dtype_c,
+                @intCast(a_cols),
+                stride_a,
+                &beta_f32,
+                d_c,
+                dtype_c,
+                @intCast(n),
+                stride_c,
+                @intCast(batch),
+                self.rt.blas_compute_32f,
+                self.rt.blas_gemm_algo,
+            ) != 0) return false;
+        } else if (comptime T == f32) {
+            const alpha: f32 = 1.0;
+            const beta: f32 = 0.0;
+            const sgemm = self.rt.cublasSgemmStridedBatched orelse return false;
+            if (sgemm(
+                handle,
+                op_b,
+                op_a,
+                @intCast(n),
+                @intCast(m),
+                @intCast(k),
+                &alpha,
+                d_b,
+                @intCast(b_cols),
+                stride_b,
+                d_a,
+                @intCast(a_cols),
+                stride_a,
+                &beta,
+                d_c,
+                @intCast(n),
+                stride_c,
+                @intCast(batch),
+            ) != 0) return false;
+        } else {
+            const alpha: f64 = 1.0;
+            const beta: f64 = 0.0;
+            const dgemm = self.rt.cublasDgemmStridedBatched orelse return false;
+            if (dgemm(
+                handle,
+                op_b,
+                op_a,
+                @intCast(n),
+                @intCast(m),
+                @intCast(k),
+                &alpha,
+                d_b,
+                @intCast(b_cols),
+                stride_b,
+                d_a,
+                @intCast(a_cols),
+                stride_a,
+                &beta,
+                d_c,
+                @intCast(n),
+                stride_c,
+                @intCast(batch),
+            ) != 0) return false;
+        }
+
+        self.dispatches_matmul += 1;
+        return true;
+    }
+
+    pub fn backendLabel(self: *const CudaContext) []const u8 {
+        return switch (self.rt.api) {
+            .cuda => "cuda",
+            .rocm => "rocm",
+        };
     }
 
     pub fn deviceName(self: *const CudaContext) []const u8 {
@@ -1628,7 +2077,7 @@ pub const CudaContext = struct {
 
     inline fn useAsyncPinned(self: *const CudaContext) bool {
         return self.stream != null and
-            self.rt.cuMemAllocHost != null and
+            (self.rt.cuMemAllocHost != null or self.rt.hipHostMalloc != null) and
             self.rt.cuMemcpyHtoDAsync != null and
             self.rt.cuMemcpyDtoHAsync != null and
             self.rt.cuStreamSynchronize != null;
@@ -1649,7 +2098,7 @@ pub const CudaContext = struct {
         const launch = self.rt.cuLaunchKernel orelse return false;
 
         const rt = self.rt;
-        if (rt.cuCtxSetCurrent(self.ctx) != 0) return false;
+        if (!self.makeCurrent()) return false;
 
         const bytes = n * @sizeOf(f32);
         if (!self.buf_a.ensure(rt, bytes)) return false;
@@ -1772,7 +2221,7 @@ pub const CudaContext = struct {
         if (m > max_ci or n > max_ci or k > max_ci) return false;
 
         const rt = self.rt;
-        if (rt.cuCtxSetCurrent(self.ctx) != 0) return false;
+        if (!self.makeCurrent()) return false;
 
         const a_rows = if (trans_a) k else m;
         const a_cols = if (trans_a) m else k;
@@ -1787,8 +2236,8 @@ pub const CudaContext = struct {
 
         // Row-major C[m x n] = op(A)[m x k] * op(B)[k x n]
         // <=> Col-major C^T[n x m] = op(B)^T[n x k] * op(A)^T[k x m].
-        const op_a = if (trans_a) CUBLAS_OP_T else CUBLAS_OP_N;
-        const op_b = if (trans_b) CUBLAS_OP_T else CUBLAS_OP_N;
+        const op_a = if (trans_a) rt.blas_op_t else rt.blas_op_n;
+        const op_b = if (trans_b) rt.blas_op_t else rt.blas_op_n;
         const alpha: T = 1.0;
         const beta: T = 0.0;
 
@@ -2062,7 +2511,11 @@ fn buildFusedCudaInner(
     try w.writeAll("v");
     try w.writeUsize(root_ni);
     try w.writeAll(");\n  }\n  smem[tid] = acc;\n  __syncthreads();\n");
-    try w.writeAll("  for (unsigned int s = 128; s >= 32; s >>= 1) {\n    if (tid < s) smem[tid] = ");
+    try w.writeAll("#ifdef __HIP_PLATFORM_AMD__\n  for (unsigned int s = 128; s > 0; s >>= 1) {\n    if (tid < s) smem[tid] = ");
+    try w.writeAll(comb_a);
+    try w.writeAll("smem[tid]");
+    try w.writeAll(comb_mid);
+    try w.writeAll("smem[tid + s]);\n    __syncthreads();\n  }\n  if (tid == 0) out[blockIdx.x] = smem[0];\n#else\n  for (unsigned int s = 128; s >= 32; s >>= 1) {\n    if (tid < s) smem[tid] = ");
     try w.writeAll(comb_a);
     try w.writeAll("smem[tid]");
     try w.writeAll(comb_mid);
@@ -2070,36 +2523,78 @@ fn buildFusedCudaInner(
     try w.writeAll(comb_a);
     try w.writeAll("v");
     try w.writeAll(comb_mid);
-    try w.writeAll("__shfl_down_sync(0xffffffffu, v, off));\n    if (tid == 0) out[blockIdx.x] = v;\n  }\n}\n}\n");
+    try w.writeAll("__shfl_down_sync(0xffffffffu, v, off));\n    if (tid == 0) out[blockIdx.x] = v;\n  }\n#endif\n}\n}\n");
 }
 
-test "cuda cc fp64 rate and vec4Grid helpers" {
+test "cuda and rocm cc fp64 rate, bf16 support, and fused kernel portability" {
+    var cuda_rt: CudaRuntime = undefined;
+    cuda_rt.api = .cuda;
+    var rocm_rt: CudaRuntime = undefined;
+    rocm_rt.api = .rocm;
+
     var ctx: CudaContext = undefined;
     ctx.matmul_min_ops = default_matmul_min_ops;
+    ctx.rt = &cuda_rt;
+    try std.testing.expectEqualStrings("cuda", ctx.backendLabel());
 
-    // P100 (6.0), V100 (7.0), A100 (8.0), H100 (9.0), Blackwell (10.0) => full-rate FP64
+    // NVIDIA: P100 (6.0), V100 (7.0), A100 (8.0), H100 (9.0), Blackwell (10.0) => full-rate FP64
     for ([_][2]u32{ .{ 6, 0 }, .{ 7, 0 }, .{ 8, 0 }, .{ 9, 0 }, .{ 10, 0 } }) |cc| {
         ctx.cc_major = cc[0];
         ctx.cc_minor = cc[1];
         try std.testing.expect(ctx.hasFullRateF64());
         try std.testing.expectEqual(default_matmul_min_ops, ctx.matmulMinOps(f64));
         try std.testing.expectEqual(default_matmul_min_ops, ctx.matmulMinOps(f32));
+        try std.testing.expectEqual(cc[0] >= 8, ctx.supportsBf16Gemm());
     }
-    // T4 (7.5), RTX 30xx (8.6), L4 (8.9) => low-rate FP64 gets higher f64 threshold
+    // NVIDIA: T4 (7.5), RTX 30xx (8.6), L4 (8.9) => low-rate FP64 gets higher f64 threshold
     for ([_][2]u32{ .{ 7, 5 }, .{ 8, 6 }, .{ 8, 9 } }) |cc| {
         ctx.cc_major = cc[0];
         ctx.cc_minor = cc[1];
         try std.testing.expect(!ctx.hasFullRateF64());
         try std.testing.expectEqual(default_matmul_f64_low_rate_min_ops, ctx.matmulMinOps(f64));
         try std.testing.expectEqual(default_matmul_min_ops, ctx.matmulMinOps(f32));
+        try std.testing.expectEqual(cc[0] >= 8, ctx.supportsBf16Gemm());
     }
+
+    // AMD ROCm: CDNA (9.0/9.4: MI100/250/300X/325X) => full-rate FP64 + BF16; RDNA2 (10.3) => no BF16/low FP64; RDNA3/4 (11.0/12.0) => BF16/low FP64
+    ctx.rt = &rocm_rt;
+    try std.testing.expectEqualStrings("rocm", ctx.backendLabel());
+    for ([_][2]u32{ .{ 9, 0 }, .{ 9, 4 } }) |cc| {
+        ctx.cc_major = cc[0];
+        ctx.cc_minor = cc[1];
+        try std.testing.expect(ctx.hasFullRateF64());
+        try std.testing.expect(ctx.supportsBf16Gemm());
+        try std.testing.expectEqual(default_matmul_min_ops, ctx.matmulMinOps(f64));
+    }
+    ctx.cc_major = 10;
+    ctx.cc_minor = 3;
+    try std.testing.expect(!ctx.hasFullRateF64());
+    try std.testing.expect(!ctx.supportsBf16Gemm());
+    try std.testing.expectEqual(default_matmul_f64_low_rate_min_ops, ctx.matmulMinOps(f64));
+    for ([_][2]u32{ .{ 11, 0 }, .{ 12, 0 } }) |cc| {
+        ctx.cc_major = cc[0];
+        ctx.cc_minor = cc[1];
+        try std.testing.expect(!ctx.hasFullRateF64());
+        try std.testing.expect(ctx.supportsBf16Gemm());
+    }
+
+    // Verify authoritative ROCm hipBLAS / HIP attribute constants
+    try std.testing.expectEqual(@as(c_int, 23), HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR);
+    try std.testing.expectEqual(@as(c_int, 61), HIP_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR);
+    try std.testing.expectEqual(@as(c_int, 111), HIPBLAS_OP_N);
+    try std.testing.expectEqual(@as(c_int, 112), HIPBLAS_OP_T);
+    try std.testing.expectEqual(@as(c_int, 160), HIPBLAS_GEMM_DEFAULT);
+    try std.testing.expectEqual(@as(c_int, 2), HIPBLAS_COMPUTE_32F);
 
     try std.testing.expectEqual(@as(u32, 1), CudaContext.vec4Grid(1, 256));
     try std.testing.expectEqual(@as(u32, 1), CudaContext.vec4Grid(1024, 256));
     try std.testing.expectEqual(@as(u32, 2), CudaContext.vec4Grid(1025, 256));
     try std.testing.expectEqual(@as(u32, 9766), CudaContext.vec4Grid(10_000_000, 256));
 
-    // Verify fused CUDA kernel codegen (reduction + 2D col broadcast)
+    // Verify both static and fused kernel sources include AMD wave-agnostic __HIP_PLATFORM_AMD__ paths
+    const static_src = std.mem.span(cuda_unary_src);
+    try std.testing.expect(std.mem.indexOf(u8, static_src, "#ifdef __HIP_PLATFORM_AMD__") != null);
+
     var fplan = fusion_mod.FusedPlan{ .node_count = 4, .num_inputs = 2, .num_consts = 0, .reduce = .sum };
     fplan.nodes[0] = .{ .op = .input, .a = 0, .b = 0 };
     fplan.nodes[1] = .{ .op = .input, .a = 1, .b = 0 };
@@ -2109,5 +2604,6 @@ test "cuda cc fp64 rate and vec4Grid helpers" {
     const cu_src = buildFusedCuda(&cu_buf, &fplan, 0, 1).?;
     try std.testing.expect(std.mem.indexOf(u8, cu_src, "in0[i / cols]") != null);
     try std.testing.expect(std.mem.indexOf(u8, cu_src, "expf(v2)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, cu_src, "#ifdef __HIP_PLATFORM_AMD__") != null);
     try std.testing.expect(std.mem.indexOf(u8, cu_src, "__shfl_down_sync") != null);
 }

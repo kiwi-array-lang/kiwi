@@ -1967,7 +1967,7 @@ fn scalarKeepsF32(v: Value) ?f32 {
     return null;
 }
 
-fn tryCudaBinaryArrays(vm: *Vm, comptime op: kernels.BinaryOp, lh: *const ObjHeader, rh: *const ObjHeader, reuse: ?*DenseHeader) KError!?Value {
+fn tryCudaBinaryArrays(vm: *Vm, op: kernels.BinaryOp, lh: *const ObjHeader, rh: *const ObjHeader, reuse: ?*DenseHeader) KError!?Value {
     if (comptime !gpu_mod.is_gpu_host) return null;
     if (lh.kind != .dense_array or rh.kind != .dense_array or lh.dtype != .f32 or rh.dtype != .f32) return null;
     const ld: *const DenseHeader = @fieldParentPtr("header", lh);
@@ -2003,7 +2003,7 @@ fn tryCudaBinaryArrays(vm: *Vm, comptime op: kernels.BinaryOp, lh: *const ObjHea
     return null;
 }
 
-fn tryCudaBinaryScalar(vm: *Vm, comptime op: kernels.BinaryOp, ah: *const ObjHeader, scalar: Value, swap: bool, reuse: ?*DenseHeader) KError!?Value {
+fn tryCudaBinaryScalar(vm: *Vm, op: kernels.BinaryOp, ah: *const ObjHeader, scalar: Value, swap: bool, reuse: ?*DenseHeader) KError!?Value {
     if (comptime !gpu_mod.is_gpu_host) return null;
     if (ah.kind != .dense_array or ah.dtype != .f32) return null;
     const s = scalarKeepsF32(scalar) orelse return null;
@@ -2037,7 +2037,7 @@ fn tryCudaBinaryScalar(vm: *Vm, comptime op: kernels.BinaryOp, ah: *const ObjHea
 
 fn tryGpuBroadcast2DCol(
     vm: *Vm,
-    comptime op: kernels.BinaryOp,
+    op: kernels.BinaryOp,
     mat_hdr: *const ObjHeader,
     vec_hdr: *const ObjHeader,
     swap: bool,
@@ -2045,14 +2045,16 @@ fn tryGpuBroadcast2DCol(
 ) KError!?Value {
     if (comptime !gpu_mod.is_gpu_host) return null;
     if (mat_hdr.kind != .dense_array or vec_hdr.kind != .dense_array or mat_hdr.dtype != .f32 or vec_hdr.dtype != .f32) return null;
-    if (mat_hdr.rank != 2 or vec_hdr.rank != 1) return null;
+    if (mat_hdr.rank < 2 or vec_hdr.rank != mat_hdr.rank - 1) return null;
     const md: *const DenseHeader = @fieldParentPtr("header", mat_hdr);
     const vd: *const DenseHeader = @fieldParentPtr("header", vec_hdr);
     var m_buf: [1]usize = undefined;
+    var v_buf: [1]usize = undefined;
     const mdims = md.dimsSlice(&m_buf);
-    const rows = mdims[0];
-    const cols = mdims[1];
-    if (vd.len != rows or md.len == 0) return null;
+    const vdims = vd.dimsSlice(&v_buf);
+    const cols = mdims[mdims.len - 1];
+    if (cols == 0 or md.len == 0 or !std.mem.eql(usize, mdims[0 .. mdims.len - 1], vdims)) return null;
+    const rows = vd.len;
     const any_cached = mat_hdr.flags.gpu_cached or vec_hdr.flags.gpu_cached;
     const eager_ok = if (comptime gpu_mod.is_metal)
         (vm.gpu_mode == .metal and md.len >= 65_536)
@@ -2061,14 +2063,14 @@ fn tryGpuBroadcast2DCol(
     if (!any_cached and !eager_ok) return null;
 
     const g = vm.ensureGpu() orelse return null;
-    const out_dims = [_]usize{ rows, cols };
     const out: *DenseHeader = if (reuse) |r| blk: {
-        if (r.header.dtype == .f32 and r.header.rank == 2 and r.len == md.len) {
+        var r_buf: [1]usize = undefined;
+        if (r.header.dtype == .f32 and r.header.rank == mat_hdr.rank and r.len == md.len and std.mem.eql(usize, r.dimsSlice(&r_buf), mdims)) {
             vm.heap.retainHeader(&r.header);
             break :blk r;
         }
-        break :blk try vm.heap.allocDense(.f32, md.len, &out_dims);
-    } else try vm.heap.allocDense(.f32, md.len, &out_dims);
+        break :blk try vm.heap.allocDense(.f32, md.len, mdims);
+    } else try vm.heap.allocDense(.f32, md.len, mdims);
     errdefer vm.heap.releaseHeader(&out.header);
 
     if (g.broadcast2DF32Resident(@intFromEnum(op), md, vd, out, rows, cols, false, swap)) {
@@ -2078,7 +2080,7 @@ fn tryGpuBroadcast2DCol(
     return null;
 }
 
-fn dyadArithmetic(vm: *Vm, comptime op: kernels.BinaryOp, lhs: Value, rhs: Value, reuse_lhs: bool, reuse_rhs: bool) KError!Value {
+fn dyadArithmetic(vm: *Vm, op: kernels.BinaryOp, lhs: Value, rhs: Value, reuse_lhs: bool, reuse_rhs: bool) KError!Value {
     const heap = vm.heap;
     const l_arr = isArray(lhs);
     const r_arr = isArray(rhs);
@@ -2103,18 +2105,24 @@ fn dyadArithmetic(vm: *Vm, comptime op: kernels.BinaryOp, lhs: Value, rhs: Value
             }
         }
         if (lh.dtype.isNumeric() and rh.dtype.isNumeric()) {
-            // Leading-axis (column) broadcast matching K list-of-rows conformability:
-            // `(M, N) op (M,)` (e.g. `z - |/ 'z`, `e % +/ 'e`) and `(M,) op (M, N)`.
-            if (lh.rank == 2 and rh.rank == 1) {
+            // Leading-axes broadcast matching K list-of-rows conformability:
+            // `(..., M, N) op (..., M)` (e.g. `z - |/ 'z`, `s - (|/')'s`, `e % (+/')'e`) and symmetric.
+            if (lh.rank >= 2 and rh.rank == lh.rank - 1) {
                 var l_buf: [1]usize = undefined;
-                if (array_mod.arrayDims(lh, &l_buf)[0] == array_mod.arrayLen(rh)) {
+                var r_buf: [1]usize = undefined;
+                const ldims = array_mod.arrayDims(lh, &l_buf);
+                const rdims = array_mod.arrayDims(rh, &r_buf);
+                if (std.mem.eql(usize, ldims[0 .. ldims.len - 1], rdims)) {
                     const reuse = pickReusableDense(lhs, reuse_lhs);
                     if (try tryGpuBroadcast2DCol(vm, op, lh, rh, false, reuse)) |gpu_val| return gpu_val;
                     return kernels.broadcast2DReuse(heap, vm.pool, op, lh, rh, false, false, reuse);
                 }
-            } else if (lh.rank == 1 and rh.rank == 2) {
+            } else if (rh.rank >= 2 and lh.rank == rh.rank - 1) {
+                var l_buf: [1]usize = undefined;
                 var r_buf: [1]usize = undefined;
-                if (array_mod.arrayDims(rh, &r_buf)[0] == array_mod.arrayLen(lh)) {
+                const ldims = array_mod.arrayDims(lh, &l_buf);
+                const rdims = array_mod.arrayDims(rh, &r_buf);
+                if (std.mem.eql(usize, rdims[0 .. rdims.len - 1], ldims)) {
                     const reuse = pickReusableDense(rhs, reuse_rhs);
                     if (try tryGpuBroadcast2DCol(vm, op, rh, lh, true, reuse)) |gpu_val| return gpu_val;
                     return kernels.broadcast2DReuse(heap, vm.pool, op, rh, lh, false, true, reuse);
@@ -2194,7 +2202,7 @@ fn dyadArithmetic(vm: *Vm, comptime op: kernels.BinaryOp, lhs: Value, rhs: Value
     return heap.intValue(res);
 }
 
-fn dyadCompare(vm: *Vm, comptime op: kernels.CompareOp, lhs: Value, rhs: Value) KError!Value {
+fn dyadCompare(vm: *Vm, op: kernels.CompareOp, lhs: Value, rhs: Value) KError!Value {
     const heap = vm.heap;
     const l_arr = isArray(lhs);
     const r_arr = isArray(rhs);
@@ -4401,7 +4409,7 @@ fn writeJsonRec(vm: *Vm, out: *std.ArrayListUnmanaged(u8), val: Value) KError!vo
 
 fn tryRangeScalarOp(
     heap: *Heap,
-    comptime op: kernels.BinaryOp,
+    op: kernels.BinaryOp,
     r: *const heap_mod.RangeArray,
     sc: i64,
     sc_on_left: bool,
@@ -4514,7 +4522,7 @@ fn canonicalValueKey(v: Value) ?u64 {
     };
 }
 
-fn binaryToVerb(comptime op: kernels.BinaryOp) VerbKind {
+fn binaryToVerb(op: kernels.BinaryOp) VerbKind {
     return switch (op) {
         .add => .plus,
         .sub => .minus,
@@ -4525,7 +4533,7 @@ fn binaryToVerb(comptime op: kernels.BinaryOp) VerbKind {
     };
 }
 
-fn compareToVerb(comptime op: kernels.CompareOp) VerbKind {
+fn compareToVerb(op: kernels.CompareOp) VerbKind {
     return switch (op) {
         .less => .lt,
         .more => .gt,

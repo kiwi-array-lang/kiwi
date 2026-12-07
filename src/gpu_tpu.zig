@@ -356,6 +356,7 @@ pub const ExecKind = enum(u8) {
     reduce_rows = 5,
     argmax_rows = 6,
     broadcast2d = 7,
+    matmul_batched = 8,
 };
 
 pub const ExecKey = struct {
@@ -365,6 +366,7 @@ pub const ExecKey = struct {
     d0: usize, // unary/bin/red: dim0 (or n for 1D); matmul: m
     d1: usize, // unary/bin/red: dim1 (0 => 1D); matmul: n
     d2: usize, // matmul: k; else 0
+    d3: usize = 0, // matmul_batched: batch; else 0
 };
 
 pub const FusedTpuKey = struct {
@@ -416,6 +418,18 @@ fn writeShapeTypeElem(w: *BufWriter, d0: usize, d1: usize, elem_str: []const u8)
         try w.writeByte('x');
         try w.writeUsize(d1);
     }
+    try w.writeByte('x');
+    try w.writeAll(elem_str);
+    try w.writeByte('>');
+}
+
+fn writeShapeTypeElem3D(w: *BufWriter, b: usize, d0: usize, d1: usize, elem_str: []const u8) !void {
+    try w.writeAll("tensor<");
+    try w.writeUsize(b);
+    try w.writeByte('x');
+    try w.writeUsize(d0);
+    try w.writeByte('x');
+    try w.writeUsize(d1);
     try w.writeByte('x');
     try w.writeAll(elem_str);
     try w.writeByte('>');
@@ -632,6 +646,59 @@ pub fn emitStableHlo(buf: []u8, key: ExecKey) ![]u8 {
             try writeShapeType(w, key.d0, key.d1);
             try w.writeAll("\n    return %0 : ");
             try writeShapeType(w, key.d0, key.d1);
+            try w.writeAll("\n  }\n}\n");
+        },
+        .matmul_batched => {
+            const batch = key.d3;
+            const m = key.d0;
+            const n = key.d1;
+            const k = key.d2;
+            const trans_a = (key.flags & 1) != 0;
+            const trans_b = (key.flags & 2) != 0;
+            const a_r = if (trans_a) k else m;
+            const a_c = if (trans_a) m else k;
+            const b_r = if (trans_b) n else k;
+            const b_c = if (trans_b) k else n;
+            const elem_str: []const u8 = switch (key.op) {
+                1 => "f16",
+                2 => "bf16",
+                else => "f32",
+            };
+            // Accept 2D-flattened (batch*r, c) inputs & produce (batch*m, n) output so chained row/fused ops hit the resident TPU buffer directly!
+            try w.writeAll("module @kiwi {\n  func.func public @main(%a: ");
+            try writeShapeTypeElem(w, batch * a_r, a_c, elem_str);
+            try w.writeAll(", %b: ");
+            try writeShapeTypeElem(w, batch * b_r, b_c, elem_str);
+            try w.writeAll(") -> ");
+            try writeShapeTypeElem(w, batch * m, n, elem_str);
+            try w.writeAll(" {\n    %a3 = stablehlo.reshape %a : (");
+            try writeShapeTypeElem(w, batch * a_r, a_c, elem_str);
+            try w.writeAll(") -> ");
+            try writeShapeTypeElem3D(w, batch, a_r, a_c, elem_str);
+            try w.writeAll("\n    %b3 = stablehlo.reshape %b : (");
+            try writeShapeTypeElem(w, batch * b_r, b_c, elem_str);
+            try w.writeAll(") -> ");
+            try writeShapeTypeElem3D(w, batch, b_r, b_c, elem_str);
+            try w.writeAll("\n    %c3 = stablehlo.dot_general %a3, %b3, batching_dims = [0] x [0], contracting_dims = [");
+            try w.writeByte(if (trans_a) '1' else '2');
+            try w.writeAll("] x [");
+            try w.writeByte(if (trans_b) '2' else '1');
+            if (key.op == 0) {
+                try w.writeAll("], precision = [HIGH, HIGH] : (");
+            } else {
+                try w.writeAll("] : (");
+            }
+            try writeShapeTypeElem3D(w, batch, a_r, a_c, elem_str);
+            try w.writeAll(", ");
+            try writeShapeTypeElem3D(w, batch, b_r, b_c, elem_str);
+            try w.writeAll(") -> ");
+            try writeShapeTypeElem3D(w, batch, m, n, elem_str);
+            try w.writeAll("\n    %0 = stablehlo.reshape %c3 : (");
+            try writeShapeTypeElem3D(w, batch, m, n, elem_str);
+            try w.writeAll(") -> ");
+            try writeShapeTypeElem(w, batch * m, n, elem_str);
+            try w.writeAll("\n    return %0 : ");
+            try writeShapeTypeElem(w, batch * m, n, elem_str);
             try w.writeAll("\n  }\n}\n");
         },
     }
@@ -1367,6 +1434,35 @@ pub const TpuContext = struct {
         return self.attachResidentOutput(out_dense, out_buf, m * n * @sizeOf(T), m, n);
     }
 
+    pub fn matmulBatchedResident(
+        self: *TpuContext,
+        comptime T: type,
+        a_dense: *const DenseHeader,
+        b_dense: *const DenseHeader,
+        out_dense: *DenseHeader,
+        batch: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+    ) bool {
+        if (batch == 1) return self.matmulResident(T, a_dense, b_dense, out_dense, m, n, k, trans_a, trans_b);
+        if (comptime !is_tpu_host or (T != f32 and T != f16 and T != u16)) return false;
+        const op_code: u8 = if (comptime T == f16) 1 else if (comptime T == u16) 2 else 0;
+        const buf_type: c_int = if (comptime T == f16) PJRT_Buffer_Type_F16 else if (comptime T == u16) PJRT_Buffer_Type_BF16 else PJRT_Buffer_Type_F32;
+        const a_r = if (trans_a) k else m;
+        const a_c = if (trans_a) m else k;
+        const b_r = if (trans_b) n else k;
+        const b_c = if (trans_b) k else n;
+        const flags: u8 = @as(u8, @intFromBool(trans_a)) | (@as(u8, @intFromBool(trans_b)) << 1);
+        const exec = self.getOrCompile(.{ .kind = .matmul_batched, .op = op_code, .flags = flags, .d0 = m, .d1 = n, .d2 = k, .d3 = batch }) orelse return false;
+        const a_buf = self.ensureResidentTyped(buf_type, @sizeOf(T), a_dense, batch * a_r, a_c) orelse return false;
+        const b_buf = self.ensureResidentTyped(buf_type, @sizeOf(T), b_dense, batch * b_r, b_c) orelse return false;
+        const out_buf = self.executeOne(exec, &.{ a_buf, b_buf }) orelse return false;
+        return self.attachResidentOutput(out_dense, out_buf, batch * m * n * @sizeOf(T), batch * m, n);
+    }
+
     pub fn reduceRowsF32Resident(
         self: *TpuContext,
         rop: ReduceOp,
@@ -1612,6 +1708,12 @@ test "PJRT ABI layout and StableHLO emitter" {
     const mm_bf16 = try emitStableHlo(&big_buf, .{ .kind = .matmul, .op = 2, .flags = 0, .d0 = 4096, .d1 = 1024, .d2 = 1024 });
     try std.testing.expect(std.mem.indexOf(u8, mm_bf16, "tensor<4096x1024xbf16>") != null);
     try std.testing.expect(std.mem.indexOf(u8, mm_bf16, "precision = [HIGH, HIGH]") == null);
+
+    // Verify batched 3D StableHLO dot_general (trans_b=true, e.g. Q @ K^T in attention).
+    const mm_b3d = try emitStableHlo(&big_buf, .{ .kind = .matmul_batched, .op = 0, .flags = 2, .d0 = 128, .d1 = 128, .d2 = 64, .d3 = 8 });
+    try std.testing.expect(std.mem.indexOf(u8, mm_b3d, "batching_dims = [0] x [0], contracting_dims = [2] x [2]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mm_b3d, "tensor<8x128x128xf32>") != null);
+    try std.testing.expect(std.mem.indexOf(u8, mm_b3d, ") -> tensor<1024x128xf32>") != null);
 
     // Verify fused StableHLO DAG emission for `+/tanh exp (0.5*x)+y` and 2D `exp z - |/ 'z`.
     var fplan = fusion_mod.FusedPlan{

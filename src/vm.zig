@@ -378,7 +378,7 @@ pub const Vm = struct {
                 const inst = insts[pc];
                 const plan = &code.fused_plans[inst.b];
                 const inputs = frame[inst.a .. inst.a + plan.num_inputs];
-                const res = try self.evalFastFused(plan, inputs);
+                const res = try @call(.never_inline, Vm.evalFastFused, .{ self, plan, inputs });
                 self.writeReg(frame, inst.dst, res);
                 pc += 1;
                 try self.tick();
@@ -1090,8 +1090,7 @@ pub const Vm = struct {
                     if (self.ensureGpu()) |g| {
                         var out_dense: ?*heap_mod.DenseHeader = null;
                         if (plan.reduce == .none) {
-                            const out_dims: ?[]const usize = if (info.is_2d) &[_]usize{ info.rows, info.cols } else null;
-                            out_dense = try self.heap.allocDense(.f32, info.len, out_dims);
+                            out_dense = try self.heap.allocDense(.f32, info.len, info.outDimsSlice());
                         }
                         errdefer if (out_dense) |od| self.heap.releaseHeader(&od.header);
 

@@ -96,8 +96,10 @@ const ObjcRuntime = struct {
     sel_waitUntilCompleted: Sel,
     sel_maxTotalThreadsPerThreadgroup: Sel,
     sel_matrixDescriptor: Sel,
+    sel_matrixDescriptorBatched: Sel,
     sel_initWithBufferOffsetDesc: Sel,
     sel_initMatmul: Sel,
+    sel_setBatchSize: Sel,
     sel_encodeMatmul: Sel,
 
     cls_NSString: Class,
@@ -183,8 +185,10 @@ fn initObjcRuntimeInternal() bool {
         .sel_waitUntilCompleted = reg_sel("waitUntilCompleted"),
         .sel_maxTotalThreadsPerThreadgroup = reg_sel("maxTotalThreadsPerThreadgroup"),
         .sel_matrixDescriptor = reg_sel("matrixDescriptorWithRows:columns:rowBytes:dataType:"),
+        .sel_matrixDescriptorBatched = reg_sel("matrixDescriptorWithRows:columns:matrices:rowBytes:matrixBytes:dataType:"),
         .sel_initWithBufferOffsetDesc = reg_sel("initWithBuffer:offset:descriptor:"),
         .sel_initMatmul = reg_sel("initWithDevice:transposeLeft:transposeRight:resultRows:resultColumns:interiorColumns:alpha:beta:"),
+        .sel_setBatchSize = reg_sel("setBatchSize:"),
         .sel_encodeMatmul = reg_sel("encodeToCommandBuffer:leftMatrix:rightMatrix:resultMatrix:"),
         .cls_NSString = cls_ns,
         .cls_MPSMatrixDescriptor = cls_mps_desc,
@@ -1461,9 +1465,25 @@ pub const MetalContext = struct {
         trans_a: bool,
         trans_b: bool,
     ) bool {
+        return self.matmulBatchedResident(T, a_dense, b_dense, out_dense, 1, m, n, k, trans_a, trans_b);
+    }
+
+    pub fn matmulBatchedResident(
+        self: *MetalContext,
+        comptime T: type,
+        a_dense: *const DenseHeader,
+        b_dense: *const DenseHeader,
+        out_dense: *DenseHeader,
+        batch: usize,
+        m: usize,
+        n: usize,
+        k: usize,
+        trans_a: bool,
+        trans_b: bool,
+    ) bool {
         if (comptime T != f32 and T != f16) return false;
         const rt = self.rt;
-        if (!rt.has_mps or m == 0 or n == 0 or k == 0) return false;
+        if (!rt.has_mps or batch == 0 or m == 0 or n == 0 or k == 0) return false;
         if (!canWrapDenseNoCopy(a_dense) or !canWrapDenseNoCopy(b_dense) or !canWrapDenseNoCopy(out_dense)) return false;
 
         const a_rows = if (trans_a) k else m;
@@ -1483,10 +1503,27 @@ pub const MetalContext = struct {
         const b_buf = self.bindDenseNoCopy(b_dense) orelse return false;
         const c_buf = self.bindDenseNoCopy(out_dense) orelse return false;
 
-        const f_desc = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, u32) callconv(.c) ?Id);
-        const desc_a = f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, a_rows, a_cols, a_cols * elem_bytes, mps_dtype) orelse return false;
-        const desc_b = f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, b_rows, b_cols, b_cols * elem_bytes, mps_dtype) orelse return false;
-        const desc_c = f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, m, n, n * elem_bytes, mps_dtype) orelse return false;
+        const desc_a = (if (batch == 1) blk: {
+            const f_desc = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, u32) callconv(.c) ?Id);
+            break :blk f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, a_rows, a_cols, a_cols * elem_bytes, mps_dtype);
+        } else blk: {
+            const f_desc_b = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, usize, usize, u32) callconv(.c) ?Id);
+            break :blk f_desc_b(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptorBatched, a_rows, a_cols, batch, a_cols * elem_bytes, a_rows * a_cols * elem_bytes, mps_dtype);
+        }) orelse return false;
+        const desc_b = (if (batch == 1) blk: {
+            const f_desc = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, u32) callconv(.c) ?Id);
+            break :blk f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, b_rows, b_cols, b_cols * elem_bytes, mps_dtype);
+        } else blk: {
+            const f_desc_b = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, usize, usize, u32) callconv(.c) ?Id);
+            break :blk f_desc_b(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptorBatched, b_rows, b_cols, batch, b_cols * elem_bytes, b_rows * b_cols * elem_bytes, mps_dtype);
+        }) orelse return false;
+        const desc_c = (if (batch == 1) blk: {
+            const f_desc = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, u32) callconv(.c) ?Id);
+            break :blk f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, m, n, n * elem_bytes, mps_dtype);
+        } else blk: {
+            const f_desc_b = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, usize, usize, u32) callconv(.c) ?Id);
+            break :blk f_desc_b(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptorBatched, m, n, batch, n * elem_bytes, m * n * elem_bytes, mps_dtype);
+        }) orelse return false;
 
         const f_alloc = msgSend(rt, *const fn (Class, Sel) callconv(.c) ?Id);
         const f_init_mat_off = msgSend(rt, *const fn (Id, Sel, Id, usize, Id) callconv(.c) ?Id);
@@ -1505,6 +1542,9 @@ pub const MetalContext = struct {
             .trans_b = trans_b,
             .is_f16 = (comptime T == f16),
         }) orelse return false;
+
+        const f_set_bs = msgSend(rt, *const fn (Id, Sel, usize) callconv(.c) void);
+        f_set_bs(mm_kernel, rt.sel_setBatchSize, batch);
 
         const f_encode = msgSend(rt, *const fn (Id, Sel, Id, Id, Id, Id) callconv(.c) void);
         f_encode(mm_kernel, rt.sel_encodeMatmul, cmd, mat_a, mat_b, mat_c);

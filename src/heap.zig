@@ -153,9 +153,11 @@ pub const is_gpu_host: bool = is_cuda_host or is_metal_host;
 pub const GpuSyncFn = *const fn (*const DenseHeader) void;
 pub const GpuDropFn = *const fn (*const DenseHeader) void;
 pub const GpuUnmapFn = *const fn ([*]u8) void;
+pub const GpuPeekFn = *const fn (*const DenseHeader, usize, []u8) bool;
 pub var gpu_sync_fn: ?GpuSyncFn = null;
 pub var gpu_drop_fn: ?GpuDropFn = null;
 pub var gpu_unmap_fn: ?GpuUnmapFn = null;
+pub var gpu_peek_fn: ?GpuPeekFn = null;
 
 pub const ArrayFlags = packed struct(u8) {
     asc: bool = false,
