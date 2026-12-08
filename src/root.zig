@@ -24,6 +24,7 @@ pub const session = @import("session.zig");
 pub const arrow = @import("arrow.zig");
 pub const ipc = @import("ipc.zig");
 pub const parquet = @import("parquet.zig");
+pub const join = @import("join.zig");
 pub const repl_eval = @import("repl_eval.zig");
 
 pub const AccountingAllocator = accounting_allocator.AccountingAllocator;

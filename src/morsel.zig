@@ -178,15 +178,13 @@ pub const MorselPool = if (supported) struct {
         return self.bg_count + 1;
     }
 
-    /// Execute `kernel(ctx, worker_idx, range)` across `[0, len)`.
-    /// `worker_idx` is guaranteed in `0 ..< effective_workers` (0 = caller).
-    pub fn run(
+    noinline fn runErased(
         self: *MorselPool,
         len: usize,
         grain_in: usize,
         max_job_workers: usize,
-        ctx: anytype,
-        comptime kernel: fn (@TypeOf(ctx), usize, Range) void,
+        ctx_ptr: *anyopaque,
+        func: KernelFn,
     ) usize {
         if (len == 0) return 0;
         const grain = if (grain_in == 0) default_grain else @min(grain_in, len);
@@ -195,22 +193,13 @@ pub const MorselPool = if (supported) struct {
         const effective = @min(cap_workers, total_morsels);
 
         if (effective <= 1 or self.bg_count == 0) {
-            kernel(ctx, 0, .{ .start = 0, .end = len });
+            func(ctx_ptr, 0, .{ .start = 0, .end = len });
             return 1;
         }
 
-        const Ctx = @TypeOf(ctx);
-        const Adapter = struct {
-            fn call(raw: *anyopaque, worker_idx: usize, range: Range) void {
-                const ptr: *Ctx = @ptrCast(@alignCast(raw));
-                kernel(ptr.*, worker_idx, range);
-            }
-        };
-
-        var ctx_copy = ctx;
         const active_bg = effective - 1;
-        self.job_ctx = @ptrCast(&ctx_copy);
-        self.job_fn = Adapter.call;
+        self.job_ctx = ctx_ptr;
+        self.job_fn = func;
         self.job_len = len;
         self.job_grain = grain;
         self.job_total_morsels = total_morsels;
@@ -231,6 +220,27 @@ pub const MorselPool = if (supported) struct {
             futexWait(&self.remaining_bg, rem);
         }
         return effective;
+    }
+
+    /// Execute `kernel(ctx, worker_idx, range)` across `[0, len)`.
+    /// `worker_idx` is guaranteed in `0 ..< effective_workers` (0 = caller).
+    pub inline fn run(
+        self: *MorselPool,
+        len: usize,
+        grain_in: usize,
+        max_job_workers: usize,
+        ctx: anytype,
+        comptime kernel: fn (@TypeOf(ctx), usize, Range) void,
+    ) usize {
+        const Ctx = @TypeOf(ctx);
+        const Adapter = struct {
+            fn call(raw: *anyopaque, worker_idx: usize, range: Range) void {
+                const ptr: *Ctx = @ptrCast(@alignCast(raw));
+                kernel(ptr.*, worker_idx, range);
+            }
+        };
+        var ctx_copy = ctx;
+        return self.runErased(len, grain_in, max_job_workers, @ptrCast(&ctx_copy), Adapter.call);
     }
 
     fn stealLoop(self: *MorselPool, worker_idx: usize) void {

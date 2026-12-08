@@ -305,7 +305,7 @@ fn execCpuTyped(
         errdefer heap.releaseHeader(&out.header);
         const dst = out.payloadMut(dt);
 
-        if (pool) |p| {
+        if (if (comptime morsel_mod.supported) pool else null) |p| {
             if (n >= kernels.parallel_min_len) {
                 const Ctx = struct {
                     plan: *const FusedPlan,
@@ -343,7 +343,7 @@ fn execCpuTyped(
         .none => unreachable,
     };
 
-    if (pool) |p| {
+    if (if (comptime morsel_mod.supported) pool else null) |p| {
         if (n >= kernels.parallel_min_len) {
             var partials: [morsel_mod.max_workers]T = @splat(init_acc);
             const Ctx = struct {

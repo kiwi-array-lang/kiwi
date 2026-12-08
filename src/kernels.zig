@@ -552,7 +552,7 @@ fn binaryFloatImpl(
     // Direct zero-copy contiguous SIMD fast path (+ MorselPool fan-out for >= 128k elements)
     if (array_mod.contiguousSlice(dt, left_hdr)) |ls| {
         if (array_mod.contiguousSlice(dt, right_hdr)) |rs| {
-            if (pool) |p| {
+            if (if (comptime morsel_mod.supported) pool else null) |p| {
                 if (len >= parallel_min_len) {
                     const Ctx = struct { op: BinaryOp, a: []const T, b: []const T, d: []T };
                     const worker = struct {
@@ -1054,8 +1054,29 @@ fn binaryIntScalarWithPromotion(
     };
 }
 
+noinline fn compareScalarWordRange(
+    comptime T: type,
+    op: CompareOp,
+    src: []const T,
+    sc: T,
+    dst_words: []u64,
+    w_start: usize,
+    w_end: usize,
+    total_len: usize,
+) void {
+    var wi = w_start;
+    while (wi < w_end) : (wi += 1) {
+        const b = wi << 6;
+        const cnt = @min(@as(usize, 64), total_len - b);
+        dst_words[wi] = switch (op) {
+            inline else => |cop| simdCompareScalarWord(T, cop, src[b .. b + cnt], sc),
+        };
+    }
+}
+
 pub fn compareArrayScalar(
     heap: *Heap,
+    pool: ?*MorselPool,
     op: CompareOp,
     arr_hdr: *const ObjHeader,
     scalar: Value,
@@ -1063,9 +1084,9 @@ pub fn compareArrayScalar(
 ) KError!Value {
     if (scalar_on_left) {
         return switch (op) {
-            .less => compareArrayScalar(heap, .more, arr_hdr, scalar, false),
-            .more => compareArrayScalar(heap, .less, arr_hdr, scalar, false),
-            .equal => compareArrayScalar(heap, .equal, arr_hdr, scalar, false),
+            .less => compareArrayScalar(heap, pool, .more, arr_hdr, scalar, false),
+            .more => compareArrayScalar(heap, pool, .less, arr_hdr, scalar, false),
+            .equal => compareArrayScalar(heap, pool, .equal, arr_hdr, scalar, false),
         };
     }
 
@@ -1126,22 +1147,34 @@ pub fn compareArrayScalar(
         inline .i8, .i16, .i32, .i64, .f32, .f64 => |dt| {
             const T = dt.ElemType();
             const sc = scalarAs(T, scalar);
-            const fast_arr = array_mod.contiguousSlice(dt, arr_hdr);
-            var buf: [64]T = undefined;
-            var base: usize = 0;
-            var w_idx: usize = 0;
-            while (base < len) : ({
-                base += 64;
-                w_idx += 1;
-            }) {
-                const count = @min(@as(usize, 64), len - base);
-                const slice = if (fast_arr) |s| s[base .. base + count] else b: {
+            if (array_mod.contiguousSlice(dt, arr_hdr)) |s| {
+                if (comptime (morsel_mod.supported and (dt == .i32 or dt == .i64 or dt == .f32 or dt == .f64))) {
+                    if (pool) |p| {
+                        if (len >= parallel_min_len) {
+                            const Ctx = struct { op: CompareOp, src: []const T, sc: T, dst: []u64, total_len: usize };
+                            const worker = struct {
+                                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                                    compareScalarWordRange(T, ctx.op, ctx.src, ctx.sc, ctx.dst, r.start, r.end, ctx.total_len);
+                                }
+                            }.run;
+                            _ = p.run(dst_words.len, 1024, 8, Ctx{ .op = op, .src = s, .sc = sc, .dst = dst_words, .total_len = len }, worker);
+                            return Value.obj(&out.header);
+                        }
+                    }
+                }
+                compareScalarWordRange(T, op, s, sc, dst_words, 0, dst_words.len, len);
+            } else {
+                var buf: [64]T = undefined;
+                var base: usize = 0;
+                var w_idx: usize = 0;
+                while (base < len) : ({
+                    base += 64;
+                    w_idx += 1;
+                }) {
+                    const count = @min(@as(usize, 64), len - base);
                     loadChunk(T, arr_hdr, base, buf[0..count]);
-                    break :b buf[0..count];
-                };
-                dst_words[w_idx] = switch (op) {
-                    inline else => |cop| simdCompareScalarWord(T, cop, slice, sc),
-                };
+                    compareScalarWordRange(T, op, buf[0..count], sc, dst_words[w_idx .. w_idx + 1], 0, 1, count);
+                }
             }
         },
         else => unreachable,
@@ -1447,7 +1480,7 @@ fn reduceFloatSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) T
 
 fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op: ReduceOp, hdr: *const ObjHeader, len: usize) T {
     if (array_mod.contiguousSlice(dt, hdr)) |slice| {
-        if (pool) |p| {
+        if (if (comptime morsel_mod.supported) pool else null) |p| {
             if (len >= parallel_min_len) {
                 var partials: [morsel_mod.max_workers]T = @splat(switch (op) {
                     .sum => 0,
@@ -1585,7 +1618,7 @@ fn reduceIntSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) i64
 
 fn reduceIntImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op: ReduceOp, hdr: *const ObjHeader, len: usize) KError!i64 {
     if (array_mod.contiguousSlice(dt, hdr)) |slice| {
-        if (pool) |p| {
+        if (if (comptime morsel_mod.supported) pool else null) |p| {
             if (len >= parallel_min_len) {
                 var partials: [morsel_mod.max_workers]i64 = @splat(switch (op) {
                     .sum => 0,
@@ -1875,6 +1908,385 @@ pub fn gradeVector(heap: *Heap, hdr: *const ObjHeader, ascending: bool) KError!V
         else => return error.Type,
     }
     return Value.obj(&out.header);
+}
+
+const TopEntry = struct {
+    key: u64,
+    idx: i32,
+};
+
+inline fn entryWorse(a: TopEntry, b: TopEntry) bool {
+    return a.key > b.key or (a.key == b.key and a.idx > b.idx);
+}
+
+noinline fn siftDownMaxHeap(buf: []TopEntry, start_pos: usize) void {
+    var pos = start_pos;
+    const n = buf.len;
+    const item = buf[pos];
+    while (true) {
+        const left = pos * 2 + 1;
+        if (left >= n) break;
+        const right = left + 1;
+        var largest = left;
+        if (right < n and entryWorse(buf[right], buf[left])) largest = right;
+        if (!entryWorse(buf[largest], item)) break;
+        buf[pos] = buf[largest];
+        pos = largest;
+    }
+    buf[pos] = item;
+}
+
+noinline fn buildMaxHeap(buf: []TopEntry) void {
+    var i = buf.len / 2;
+    while (i > 0) {
+        i -= 1;
+        siftDownMaxHeap(buf, i);
+    }
+}
+
+noinline fn pushTopK(buf: []TopEntry, count: *usize, k: usize, e: TopEntry) void {
+    if (count.* < k) {
+        buf[count.*] = e;
+        count.* += 1;
+        if (count.* == k) buildMaxHeap(buf[0..k]);
+    } else if (entryWorse(buf[0], e)) {
+        buf[0] = e;
+        siftDownMaxHeap(buf[0..k], 0);
+    }
+}
+
+noinline fn sortTopKHeap(buf: []TopEntry) void {
+    var end = buf.len;
+    while (end > 1) {
+        end -= 1;
+        const tmp = buf[0];
+        buf[0] = buf[end];
+        buf[end] = tmp;
+        siftDownMaxHeap(buf[0..end], 0);
+    }
+}
+
+inline fn topRadixKey(x: anytype, ascending: bool) u64 {
+    const T = @TypeOf(x);
+    return switch (T) {
+        i32, f32 => @as(u64, toRadixKey(u32, x, ascending)),
+        i64, f64 => toRadixKey(u64, x, ascending),
+        else => @compileError("unsupported topK type"),
+    };
+}
+
+noinline fn scanTopKRange(
+    comptime T: type,
+    all_items: []const T,
+    start: usize,
+    end: usize,
+    k: usize,
+    ascending: bool,
+    buf: []TopEntry,
+    count: *usize,
+) void {
+    const is_float = (@typeInfo(T) == .float);
+    var i = start;
+    while (i < end and count.* < k) : (i += 1) {
+        pushTopK(buf, count, k, .{ .key = topRadixKey(all_items[i], ascending), .idx = @intCast(i) });
+    }
+    if (i >= end) return;
+
+    var worst_val: T = all_items[@intCast(buf[0].idx)];
+    var worst_valid: bool = if (is_float) !std.math.isNan(worst_val) else true;
+    const V4 = @Vector(4, T);
+
+    while (i + 4 <= end) : (i += 4) {
+        if (worst_valid) {
+            const v: V4 = all_items[i..][0..4].*;
+            const thr: V4 = @splat(worst_val);
+            const hit = if (!ascending)
+                @reduce(.Or, v >= thr)
+            else if (is_float)
+                !@reduce(.And, v > thr)
+            else
+                @reduce(.Or, v <= thr);
+            if (!hit) continue;
+        }
+        var lane: usize = 0;
+        while (lane < 4) : (lane += 1) {
+            const pos = i + lane;
+            const e = TopEntry{ .key = topRadixKey(all_items[pos], ascending), .idx = @intCast(pos) };
+            if (entryWorse(buf[0], e)) {
+                buf[0] = e;
+                siftDownMaxHeap(buf[0..k], 0);
+                worst_val = all_items[@intCast(buf[0].idx)];
+                worst_valid = if (is_float) !std.math.isNan(worst_val) else true;
+            }
+        }
+    }
+    while (i < end) : (i += 1) {
+        const e = TopEntry{ .key = topRadixKey(all_items[i], ascending), .idx = @intCast(i) };
+        if (entryWorse(buf[0], e)) {
+            buf[0] = e;
+            siftDownMaxHeap(buf[0..k], 0);
+        }
+    }
+}
+
+/// O(N) exact top-k grade indices for `k#>x` / `k#<x` on contiguous 1D numeric vectors.
+/// Returns `null` when ineligible (falls back cleanly to `gradeVector` + `take`).
+/// Preserves exact K stability (tie-break by smaller index) and NaN/null ordering.
+pub noinline fn topKIndices(
+    heap: *Heap,
+    pool: ?*MorselPool,
+    hdr: *const ObjHeader,
+    k: usize,
+    ascending: bool,
+) KError!?Value {
+    if (hdr.rank != 1) return null;
+    const len = array_mod.arrayLen(hdr);
+    if (k == 0 or k > 4096 or k * 8 > len or len > std.math.maxInt(i32)) return null;
+
+    switch (hdr.dtype) {
+        inline .i32, .i64, .f32, .f64 => |dt| {
+            const T = dt.ElemType();
+            const items = array_mod.contiguousSlice(dt, hdr) orelse return null;
+
+            const final_buf = heap.backing.alloc(TopEntry, k) catch return error.OutOfMemory;
+            defer heap.backing.free(final_buf);
+            var final_count: usize = 0;
+
+            if ((comptime morsel_mod.supported) and pool != null and len >= parallel_min_len and k <= 256) {
+                const p = pool.?;
+                const worker_bufs = heap.backing.alloc(TopEntry, morsel_mod.max_workers * k) catch return error.OutOfMemory;
+                defer heap.backing.free(worker_bufs);
+                var worker_counts: [morsel_mod.max_workers]usize = @splat(0);
+                const Ctx = struct {
+                    items: []const T,
+                    k: usize,
+                    asc: bool,
+                    bufs: []TopEntry,
+                    counts: *[morsel_mod.max_workers]usize,
+                };
+                const worker = struct {
+                    fn run(ctx: Ctx, w: usize, r: morsel_mod.Range) void {
+                        const wb = ctx.bufs[w * ctx.k .. (w + 1) * ctx.k];
+                        scanTopKRange(T, ctx.items, r.start, r.end, ctx.k, ctx.asc, wb, &ctx.counts[w]);
+                    }
+                }.run;
+                const used = p.run(len, morsel_mod.default_grain, 8, Ctx{
+                    .items = items,
+                    .k = k,
+                    .asc = ascending,
+                    .bufs = worker_bufs,
+                    .counts = &worker_counts,
+                }, worker);
+                for (0..used) |w| {
+                    const cnt = worker_counts[w];
+                    const wb = worker_bufs[w * k .. w * k + cnt];
+                    for (wb) |e| pushTopK(final_buf, &final_count, k, e);
+                }
+            } else {
+                scanTopKRange(T, items, 0, len, k, ascending, final_buf, &final_count);
+            }
+
+            sortTopKHeap(final_buf[0..final_count]);
+            const out = try heap.allocDense(.i32, final_count, null);
+            const dst = out.payloadMut(.i32);
+            for (final_buf[0..final_count], dst) |e, *d| d.* = e.idx;
+            return Value.obj(&out.header);
+        },
+        else => return null,
+    }
+}
+
+noinline fn maskedFloatSumRange(comptime T: type, src: []const T, words: []const u64, w_start: usize, w_end: usize, total_len: usize) T {
+    const V4 = @Vector(4, T);
+    const zero_v: V4 = @splat(0);
+    var acc_v: V4 = @splat(0);
+    var acc_s: T = 0;
+    const last_word = (total_len - 1) >> 6;
+    const rem = total_len & 63;
+    const tail_mask: u64 = if (rem == 0) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
+
+    var wi = w_start;
+    while (wi < w_end) : (wi += 1) {
+        var w = words[wi];
+        if (wi == last_word) w &= tail_mask;
+        if (w == 0) continue;
+        const base = wi << 6;
+        if (comptime T == f64) {
+            if (@popCount(w) < 16 or base + 64 > total_len) {
+                while (w != 0) {
+                    const bit: usize = @ctz(w);
+                    acc_s += src[base + bit];
+                    w &= w - 1;
+                }
+            } else {
+                var k: usize = 0;
+                while (k < 64) : (k += 4) {
+                    const bits: @Vector(4, bool) = @bitCast(@as(u4, @truncate(w >> @intCast(k))));
+                    const v: V4 = src[base + k ..][0..4].*;
+                    acc_v += @select(T, bits, v, zero_v);
+                }
+            }
+        } else {
+            while (w != 0) {
+                const bit: usize = @ctz(w);
+                acc_s += src[base + bit];
+                w &= w - 1;
+            }
+        }
+    }
+    return acc_s + @reduce(.Add, acc_v);
+}
+
+noinline fn maskedFloatDotRange(comptime T: type, a: []const T, b: []const T, words: []const u64, w_start: usize, w_end: usize, total_len: usize) T {
+    const V4 = @Vector(4, T);
+    const zero_v: V4 = @splat(0);
+    var acc_v: V4 = @splat(0);
+    var acc_s: T = 0;
+    const last_word = (total_len - 1) >> 6;
+    const rem = total_len & 63;
+    const tail_mask: u64 = if (rem == 0) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
+
+    var wi = w_start;
+    while (wi < w_end) : (wi += 1) {
+        var w = words[wi];
+        if (wi == last_word) w &= tail_mask;
+        if (w == 0) continue;
+        const base = wi << 6;
+        if (comptime T == f64) {
+            if (@popCount(w) < 16 or base + 64 > total_len) {
+                while (w != 0) {
+                    const bit: usize = @ctz(w);
+                    acc_s += a[base + bit] * b[base + bit];
+                    w &= w - 1;
+                }
+            } else {
+                var k: usize = 0;
+                while (k < 64) : (k += 4) {
+                    const bits: @Vector(4, bool) = @bitCast(@as(u4, @truncate(w >> @intCast(k))));
+                    const va: V4 = a[base + k ..][0..4].*;
+                    const vb: V4 = b[base + k ..][0..4].*;
+                    acc_v += @select(T, bits, va * vb, zero_v);
+                }
+            }
+        } else {
+            while (w != 0) {
+                const bit: usize = @ctz(w);
+                acc_s += a[base + bit] * b[base + bit];
+                w &= w - 1;
+            }
+        }
+    }
+    return acc_s + @reduce(.Add, acc_v);
+}
+
+/// Zero-allocation fused `+/x[&m]` over packed `.bit` mask `m`. Returns `null` to fall back.
+pub noinline fn maskedSum(
+    heap: *Heap,
+    pool: ?*MorselPool,
+    x_hdr: *const ObjHeader,
+    m_hdr: *const ObjHeader,
+) KError!?Value {
+    if (x_hdr.rank != 1 or m_hdr.rank != 1 or m_hdr.dtype != .bit) return null;
+    const len = array_mod.arrayLen(x_hdr);
+    if (len != array_mod.arrayLen(m_hdr)) return null;
+    const words = array_mod.contiguousSlice(.bit, m_hdr) orelse return null;
+    if (len == 0) {
+        return switch (x_hdr.dtype) {
+            .f32 => Value.float32(0.0),
+            .f64 => Value.float(0.0),
+            .i32, .i64 => try heap.intValue(0),
+            else => null,
+        };
+    }
+
+    switch (x_hdr.dtype) {
+        inline .f32, .f64 => |dt| {
+            const T = dt.ElemType();
+            const src = array_mod.contiguousSlice(dt, x_hdr) orelse return null;
+            if (if (comptime morsel_mod.supported) pool else null) |p| {
+                if (len >= parallel_min_len) {
+                    var partials: [morsel_mod.max_workers]T = @splat(0);
+                    const Ctx = struct { src: []const T, words: []const u64, len: usize, partials: *[morsel_mod.max_workers]T };
+                    const worker = struct {
+                        fn run(ctx: Ctx, w: usize, r: morsel_mod.Range) void {
+                            ctx.partials[w] += maskedFloatSumRange(T, ctx.src, ctx.words, r.start, r.end, ctx.len);
+                        }
+                    }.run;
+                    const used = p.run(words.len, 1024, 8, Ctx{ .src = src, .words = words, .len = len, .partials = &partials }, worker);
+                    var total: T = 0;
+                    for (partials[0..used]) |v| total += v;
+                    return if (dt == .f32) Value.float32(total) else Value.float(total);
+                }
+            }
+            const total = maskedFloatSumRange(T, src, words, 0, words.len, len);
+            return if (dt == .f32) Value.float32(total) else Value.float(total);
+        },
+        .i32 => {
+            const src = array_mod.contiguousSlice(.i32, x_hdr) orelse return null;
+            var total: i64 = 0;
+            const last_word = (len - 1) >> 6;
+            const rem = len & 63;
+            const tail_mask: u64 = if (rem == 0) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
+            for (words, 0..) |raw_w, wi| {
+                var w = if (wi == last_word) (raw_w & tail_mask) else raw_w;
+                const base = wi << 6;
+                while (w != 0) {
+                    const bit: usize = @ctz(w);
+                    total += src[base + bit];
+                    w &= w - 1;
+                }
+            }
+            return try heap.intValue(total);
+        },
+        else => return null,
+    }
+}
+
+/// Zero-allocation fused `+/(x[&m])*y[&m]` over packed `.bit` mask `m`. Returns `null` to fall back.
+pub noinline fn maskedDot(
+    pool: ?*MorselPool,
+    x_hdr: *const ObjHeader,
+    y_hdr: *const ObjHeader,
+    m_hdr: *const ObjHeader,
+) ?Value {
+    if (x_hdr.rank != 1 or y_hdr.rank != 1 or m_hdr.rank != 1 or m_hdr.dtype != .bit) return null;
+    if (x_hdr.dtype != y_hdr.dtype) return null;
+    const len = array_mod.arrayLen(x_hdr);
+    if (len != array_mod.arrayLen(y_hdr) or len != array_mod.arrayLen(m_hdr)) return null;
+    const words = array_mod.contiguousSlice(.bit, m_hdr) orelse return null;
+    if (len == 0) {
+        return switch (x_hdr.dtype) {
+            .f32 => Value.float32(0.0),
+            .f64 => Value.float(0.0),
+            else => null,
+        };
+    }
+
+    switch (x_hdr.dtype) {
+        inline .f32, .f64 => |dt| {
+            const T = dt.ElemType();
+            const a = array_mod.contiguousSlice(dt, x_hdr) orelse return null;
+            const b = array_mod.contiguousSlice(dt, y_hdr) orelse return null;
+            if (if (comptime morsel_mod.supported) pool else null) |p| {
+                if (len >= parallel_min_len) {
+                    var partials: [morsel_mod.max_workers]T = @splat(0);
+                    const Ctx = struct { a: []const T, b: []const T, words: []const u64, len: usize, partials: *[morsel_mod.max_workers]T };
+                    const worker = struct {
+                        fn run(ctx: Ctx, w: usize, r: morsel_mod.Range) void {
+                            ctx.partials[w] += maskedFloatDotRange(T, ctx.a, ctx.b, ctx.words, r.start, r.end, ctx.len);
+                        }
+                    }.run;
+                    const used = p.run(words.len, 1024, 8, Ctx{ .a = a, .b = b, .words = words, .len = len, .partials = &partials }, worker);
+                    var total: T = 0;
+                    for (partials[0..used]) |v| total += v;
+                    return if (dt == .f32) Value.float32(total) else Value.float(total);
+                }
+            }
+            const total = maskedFloatDotRange(T, a, b, words, 0, words.len, len);
+            return if (dt == .f32) Value.float32(total) else Value.float(total);
+        },
+        else => return null,
+    }
 }
 
 fn gradeSignedIntFast(comptime T: type, comptime K: type, heap: *Heap, items: []const T, dst: []i32, ascending: bool) KError!void {
@@ -2452,7 +2864,7 @@ pub fn matmul2DWithGpu(heap: *Heap, gpu: ?*gpu_mod.GpuContext, pool: ?*MorselPoo
                     }
                 }
                 blas_mod.matmulWithPool(T, pool, eff_m, n_dim, k_dim, a_slice, la.ld, la.trans, b_slice, rb.ld, rb.trans, c_slice, n_dim);
-            } else if (pool != null and eff_batch >= 2 and eff_batch * eff_m * n_dim * k_dim >= 262_144) {
+            } else if ((comptime morsel_mod.supported) and pool != null and eff_batch >= 2 and eff_batch * eff_m * n_dim * k_dim >= 262_144) {
                 const Ctx = struct {
                     a: []const T,
                     b: []const T,
@@ -2960,7 +3372,7 @@ pub fn reduceRows2D(
                 const dst = out.payloadMut(dt);
 
                 if (array_mod.contiguousSlice(dt, hdr)) |src| {
-                    if (pool != null and rows * cols >= parallel_min_len and rows >= 8) {
+                    if ((comptime morsel_mod.supported) and pool != null and rows * cols >= parallel_min_len and rows >= 8) {
                         const Ctx = struct { src: []const T, dst: []T, cols: usize };
                         const worker = struct {
                             fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
@@ -3118,7 +3530,7 @@ pub fn argmaxRows2D(
         inline .f32, .f64, .i8, .i16, .i32, .i64, .u8 => |dt| {
             const T = dt.ElemType();
             if (array_mod.contiguousSlice(dt, hdr)) |src| {
-                if (pool != null and rows * cols >= parallel_min_len and rows >= 8) {
+                if ((comptime morsel_mod.supported) and pool != null and rows * cols >= parallel_min_len and rows >= 8) {
                     const Ctx = struct { src: []const T, dst: []i32, cols: usize, desc: bool };
                     const worker = struct {
                         fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
@@ -3247,7 +3659,7 @@ pub fn broadcast2DReuse(
                 const dst = out.payloadMut(dt);
                 if (array_mod.contiguousSlice(dt, mat_hdr)) |ms| {
                     if (array_mod.contiguousSlice(dt, vec_hdr)) |vs| {
-                        if (pool != null and total >= parallel_min_len and rows >= 8) {
+                        if ((comptime morsel_mod.supported) and pool != null and total >= parallel_min_len and rows >= 8) {
                             const Ctx = struct { op: BinaryOp, m: []const T, v: []const T, d: []T, cols: usize, by_row: bool, swap: bool };
                             const worker = struct {
                                 fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
@@ -3547,7 +3959,7 @@ test "binaryArrayScalar, compareArrayScalar, and scanFlat match oracle across ed
             }
 
             // Compare scalar < array (swapped to array > scalar)
-            const cmp = try compareArrayScalar(&heap, .less, v.asObj(), Value.inlineInt(5), true);
+            const cmp = try compareArrayScalar(&heap, null, .less, v.asObj(), Value.inlineInt(5), true);
             defer heap.release(cmp);
             try std.testing.expectEqual(DType.bit, cmp.asObj().dtype);
             for (0..n) |i| {
@@ -3610,7 +4022,7 @@ test "binaryArrayScalar, compareArrayScalar, and scanFlat match oracle across ed
         // u8 string char compare
         const s = try array_mod.fromSlice(&heap, .u8, "banana");
         defer heap.release(s);
-        const eq_a = try compareArrayScalar(&heap, .equal, s.asObj(), Value.char('a'), false);
+        const eq_a = try compareArrayScalar(&heap, null, .equal, s.asObj(), Value.char('a'), false);
         defer heap.release(eq_a);
         const w_a = try whereBitMask(&heap, eq_a.asObj());
         defer heap.release(w_a);
@@ -3633,7 +4045,7 @@ fn kernelOomScenario(allocator: std.mem.Allocator) !void {
     defer heap.release(sc_sum);
     const cmp = try compareArrays(&heap, .less, a.asObj(), b.asObj());
     defer heap.release(cmp);
-    const sc_cmp = try compareArrayScalar(&heap, .less, a.asObj(), Value.inlineInt(50), false);
+    const sc_cmp = try compareArrayScalar(&heap, null, .less, a.asObj(), Value.inlineInt(50), false);
     defer heap.release(sc_cmp);
     const scan = try scanFlat(&heap, .add, a.asObj());
     defer heap.release(scan);

@@ -6,7 +6,7 @@
 
 `kiwi` is a tiny k dialect using simd, metal, cuda, rocm, tpu, wasm.
 
-All-Zig runtime with zero external build dependencies: native SIMD (NEON/AVX2), Accelerate/Metal on macOS, dynamic OpenBLAS/AOCL, NVIDIA CUDA/cuBLAS, AMD ROCm/HIP, and Cloud TPU (PJRT `libtpu.so`) on Linux, native FreeBSD and OpenBSD support, Wasm (SIMD128 + baseline), zero-dep Apache Arrow C Data Interface, and built-in Parquet (`readparquet`/`fromparquet`), Arrow IPC (`fromipc`/`toipc`), CSV, and JSON codecs.
+All-Zig runtime with zero external build dependencies: native SIMD (NEON/AVX2), Accelerate/Metal on macOS, dynamic OpenBLAS/AOCL, NVIDIA CUDA/cuBLAS, AMD ROCm/HIP, and Cloud TPU (PJRT `libtpu.so`) on Linux, native FreeBSD and OpenBSD support, Wasm (SIMD128 + baseline), zero-dep Apache Arrow C Data Interface, built-in Parquet (`readparquet`/`fromparquet`/`pqmeta` with projection, row-group predicate pushdown, and multi-file globs), table joins (`lj`/`ij`/`aj`/`wj`/`wj1`), multi-aggregate parallel group-by (`gb`), Arrow IPC (`fromipc`/`toipc`), CSV, and JSON codecs.
 
 ## Get Kiwi
 

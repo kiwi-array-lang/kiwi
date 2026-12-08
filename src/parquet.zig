@@ -279,6 +279,18 @@ const ColMeta = struct {
     data_page_offset: i64 = 0,
     dict_page_offset: i64 = 0,
     has_dict_offset: bool = false,
+    null_count: i64 = -1,
+    min_bytes: []const u8 = &.{},
+    max_bytes: []const u8 = &.{},
+    has_modern_minmax: bool = false,
+};
+
+pub const PredOp = enum(u8) { eq, lt, le, gt, ge };
+
+pub const Predicate = struct {
+    col: []const u8,
+    op: PredOp,
+    val: Value,
 };
 
 const RowGroupMeta = struct {
@@ -349,6 +361,31 @@ noinline fn parseColMeta(r: *ThriftReader) KError!ColMeta {
             11 => {
                 cm.dict_page_offset = try r.readI64();
                 cm.has_dict_offset = true;
+            },
+            12 => { // Statistics
+                var legacy_min: []const u8 = &.{};
+                var legacy_max: []const u8 = &.{};
+                var slast: i16 = 0;
+                while (try r.nextField(&slast)) |sf| {
+                    switch (sf.id) {
+                        1 => legacy_max = try r.readBytes(),
+                        2 => legacy_min = try r.readBytes(),
+                        3 => cm.null_count = try r.readI64(),
+                        5 => {
+                            cm.max_bytes = try r.readBytes();
+                            cm.has_modern_minmax = true;
+                        },
+                        6 => {
+                            cm.min_bytes = try r.readBytes();
+                            cm.has_modern_minmax = true;
+                        },
+                        else => try r.skipValue(sf.wire_type),
+                    }
+                }
+                if (!cm.has_modern_minmax and cm.phys_type >= 0 and cm.phys_type <= 5) {
+                    cm.min_bytes = legacy_min;
+                    cm.max_bytes = legacy_max;
+                }
             },
             else => try r.skipValue(f.wire_type),
         }
@@ -862,7 +899,7 @@ fn decodeColumnChunk(
                 try @call(.never_inline, decodeRleBitPacked, .{ val_bytes[1..], bw, idxs });
             }
             if (def_levels_opt == null or non_null == nv) {
-                try @call(.never_inline, writeDictPageAllValid, .{ heap, dst_dense, se, &dict, base_r, idxs });
+                try @call(.never_inline, writeDictPageAllValid, .{ alloc, heap, dst_dense, se, &dict, base_r, idxs });
             } else {
                 const def_levels = def_levels_opt.?;
                 var ni: usize = 0;
@@ -1020,6 +1057,7 @@ fn writeNullCell(heap: ?*Heap, dst: *DenseHeader, r_idx: usize) void {
 }
 
 fn writeDictPageAllValid(
+    alloc: std.mem.Allocator,
     heap: ?*Heap,
     dst: *DenseHeader,
     se: SchemaElem,
@@ -1031,6 +1069,23 @@ fn writeDictPageAllValid(
         .str_vals => |vs| {
             const h = heap orelse return error.Internal;
             const out = dst.payloadMut(.val)[base_r .. base_r + idxs.len];
+            if (vs.len <= 65_536 and idxs.len >= 256) {
+                const hits = try alloc.alloc(u32, vs.len);
+                defer alloc.free(hits);
+                @memset(hits, 0);
+                for (idxs, out) |di, *slot| {
+                    if (di >= vs.len) return error.Index;
+                    slot.* = vs[di];
+                    hits[di] += 1;
+                }
+                for (vs, hits) |v, cnt| {
+                    if (cnt > 0 and v.isHeap()) {
+                        const hdr = v.asHeapHeader();
+                        if (hdr.ref_count != std.math.maxInt(u32)) hdr.ref_count += cnt;
+                    }
+                }
+                return;
+            }
             for (idxs, 0..) |di, i| {
                 if (di >= vs.len) return error.Index;
                 out[i] = h.retain(vs[di]);
@@ -1384,37 +1439,38 @@ fn decodeChunkFromInput(
     }
 }
 
-/// Decodes a flat columnar Apache Parquet buffer (`PAR1...PAR1`) into a Kiwi `TableObj`.
-/// Optional `cols_filter` projects only the requested column names in requested order.
-pub fn decodeParquet(session: *Session, bytes: []const u8, cols_filter: ?[]const []const u8) KError!Value {
-    return decodeParquetImpl(session, .{ .mem = bytes }, cols_filter);
-}
+const ParsedParquet = struct {
+    input: ParquetInput,
+    owned_footer: ?[]u8 = null,
+    leaf_cols: []SchemaElem = &.{},
+    row_groups: []RowGroupMeta = &.{},
+    selected_cols: []usize = &.{},
+    surviving_rgs: []usize = &.{},
+    owns_fd: bool = false,
 
-/// Decodes a flat columnar Apache Parquet file on disk using thread-safe POSIX `pread`:
-/// reads only the Parquet footer and the exact byte ranges of requested column chunks!
-pub fn decodeParquetFile(session: *Session, path: []const u8, cols_filter: ?[]const []const u8) KError!Value {
-    if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return error.Unsupported;
-    const alloc = session.allocator;
-    const path_z = try alloc.alloc(u8, path.len + 1);
-    defer alloc.free(path_z);
-    @memcpy(path_z[0..path.len], path);
-    path_z[path.len] = 0;
-    const fd = std.c.open(@ptrCast(path_z.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.Domain;
-    defer _ = std.c.close(fd);
-    const sz_i = std.c.lseek(fd, 0, std.c.SEEK.END);
-    if (sz_i < 12) return error.Parse;
-    return decodeParquetImpl(session, .{ .file = .{ .fd = fd, .size = @intCast(sz_i) } }, cols_filter);
-}
+    fn deinit(self: *ParsedParquet, alloc: std.mem.Allocator) void {
+        if (self.surviving_rgs.len != 0) alloc.free(self.surviving_rgs);
+        if (self.selected_cols.len != 0) alloc.free(self.selected_cols);
+        for (self.row_groups) |rg| alloc.free(rg.columns);
+        if (self.row_groups.len != 0) alloc.free(self.row_groups);
+        if (self.leaf_cols.len != 0) alloc.free(self.leaf_cols);
+        if (self.owned_footer) |b| alloc.free(b);
+        if (comptime builtin.os.tag != .freestanding and builtin.os.tag != .windows) {
+            if (self.owns_fd) {
+                switch (self.input) {
+                    .file => |fi| _ = std.c.close(fi.fd),
+                    .mem => {},
+                }
+            }
+        }
+    }
+};
 
-fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]const []const u8) KError!Value {
-    const alloc = session.allocator;
-    const heap = &session.heap;
+noinline fn parseParquetHeader(alloc: std.mem.Allocator, input: ParquetInput, owns_fd: bool) KError!ParsedParquet {
+    var plan = ParsedParquet{ .input = input, .owns_fd = owns_fd };
+    errdefer plan.deinit(alloc);
 
-    var owned_footer: ?[]u8 = null;
-    defer if (owned_footer) |b| alloc.free(b);
     var footer_bytes: []const u8 = &.{};
-
     switch (input) {
         .mem => |bytes| {
             if (bytes.len < 12) return error.Parse;
@@ -1426,6 +1482,7 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
             footer_bytes = bytes[bytes.len - 8 - footer_len .. bytes.len - 8];
         },
         .file => |fi| {
+            if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return error.Unsupported;
             var magic_head: [4]u8 = undefined;
             var tail8: [8]u8 = undefined;
             try preadAll(fi.fd, &magic_head, 0);
@@ -1436,7 +1493,7 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
             const footer_len: usize = std.mem.readInt(u32, tail8[0..4], .little);
             if (footer_len + 12 > fi.size) return error.Parse;
             const fb = try alloc.alloc(u8, footer_len);
-            owned_footer = fb;
+            plan.owned_footer = fb;
             try preadAll(fi.fd, fb, fi.size - 8 - footer_len);
             footer_bytes = fb;
         },
@@ -1446,11 +1503,10 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
     var schema_elems: std.ArrayListUnmanaged(SchemaElem) = .empty;
     defer schema_elems.deinit(alloc);
     var row_groups: std.ArrayListUnmanaged(RowGroupMeta) = .empty;
-    defer {
+    errdefer {
         for (row_groups.items) |rg| alloc.free(rg.columns);
         row_groups.deinit(alloc);
     }
-    var total_rows_i: i64 = 0;
 
     var flast: i16 = 0;
     while (try fr.nextField(&flast)) |f| {
@@ -1460,7 +1516,6 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
                 try schema_elems.ensureTotalCapacity(alloc, lh.len);
                 for (0..lh.len) |_| schema_elems.appendAssumeCapacity(try parseSchemaElement(&fr));
             },
-            3 => total_rows_i = try fr.readI64(),
             4 => {
                 const lh = try fr.readListHdr();
                 try row_groups.ensureTotalCapacity(alloc, lh.len);
@@ -1470,39 +1525,415 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
         }
     }
 
-    if (schema_elems.items.len < 1 or total_rows_i < 0) return error.Parse;
-    const total_rows: usize = @intCast(total_rows_i);
-
-    // Collect leaf columns (flat schema: reject REPEATED / nested groups cleanly with error.Unsupported)
+    if (schema_elems.items.len < 1) return error.Parse;
     var leaf_cols: std.ArrayListUnmanaged(SchemaElem) = .empty;
-    defer leaf_cols.deinit(alloc);
+    errdefer leaf_cols.deinit(alloc);
     for (schema_elems.items[1..]) |se| {
         if (se.repetition == 2 or se.num_children > 0) return error.Unsupported;
         try leaf_cols.append(alloc, se);
     }
-    const file_ncols = leaf_cols.items.len;
+    for (row_groups.items) |rg| {
+        if (rg.columns.len != leaf_cols.items.len or rg.num_rows < 0) return error.Parse;
+    }
 
-    // Resolve projected column indices (all columns if cols_filter == null)
-    var selected_cols: std.ArrayListUnmanaged(usize) = .empty;
-    defer selected_cols.deinit(alloc);
-    if (cols_filter) |wants| {
-        try selected_cols.ensureTotalCapacity(alloc, wants.len);
-        for (wants) |wname| {
+    plan.leaf_cols = try leaf_cols.toOwnedSlice(alloc);
+    plan.row_groups = try row_groups.toOwnedSlice(alloc);
+    return plan;
+}
+
+noinline fn decodeStatValue(heap: *Heap, se: SchemaElem, raw: []const u8) KError!Value {
+    if (raw.len == 0) return Value.nil();
+    return switch (se.phys_type) {
+        0 => if (raw.len >= 1) Value.fromBool(raw[0] != 0) else Value.nil(),
+        1 => if (raw.len == 4) blk: {
+            const v: i32 = @bitCast(std.mem.readInt(u32, raw[0..4], .little));
+            if (se.is_decimal and se.scale > 0) break :blk Value.float(@as(f64, @floatFromInt(v)) * decimalInvScale(se.scale));
+            const iv: i64 = if (se.is_date) @as(i64, v) - arrow_mod.unix_to_k2000_days else @as(i64, v);
+            break :blk try heap.intValue(iv);
+        } else Value.nil(),
+        2 => if (raw.len == 8) blk: {
+            const v: i64 = @bitCast(std.mem.readInt(u64, raw[0..8], .little));
+            break :blk if (se.is_decimal and se.scale > 0) Value.float(@as(f64, @floatFromInt(v)) * decimalInvScale(se.scale)) else try heap.intValue(v);
+        } else Value.nil(),
+        4 => if (raw.len == 4) Value.float(@floatCast(@as(f32, @bitCast(std.mem.readInt(u32, raw[0..4], .little))))) else Value.nil(),
+        5 => if (raw.len == 8) Value.float(@bitCast(std.mem.readInt(u64, raw[0..8], .little))) else Value.nil(),
+        6 => try array_mod.fromSlice(heap, .u8, raw),
+        7 => if (se.is_decimal and se.type_length > 0 and se.type_length <= 16 and raw.len == @as(usize, @intCast(se.type_length)))
+            Value.float(readBeSignedDecimal(raw) * decimalInvScale(se.scale))
+        else
+            try array_mod.fromSlice(heap, .u8, raw),
+        else => Value.nil(),
+    };
+}
+
+fn statAsI64(se: SchemaElem, raw: []const u8) ?i64 {
+    return switch (se.phys_type) {
+        0 => if (raw.len >= 1) @intFromBool(raw[0] != 0) else null,
+        1 => if (raw.len == 4 and !(se.is_decimal and se.scale > 0)) blk: {
+            const v: i64 = @as(i32, @bitCast(std.mem.readInt(u32, raw[0..4], .little)));
+            break :blk if (se.is_date) v - arrow_mod.unix_to_k2000_days else v;
+        } else null,
+        2 => if (raw.len == 8 and !(se.is_decimal and se.scale > 0)) @bitCast(std.mem.readInt(u64, raw[0..8], .little)) else null,
+        else => null,
+    };
+}
+
+fn statAsF64(se: SchemaElem, raw: []const u8) ?f64 {
+    return switch (se.phys_type) {
+        1 => if (raw.len == 4) blk: {
+            const raw_v: i64 = @as(i32, @bitCast(std.mem.readInt(u32, raw[0..4], .little)));
+            const v: i64 = if (se.is_date) raw_v - arrow_mod.unix_to_k2000_days else raw_v;
+            break :blk @as(f64, @floatFromInt(v)) * (if (se.is_decimal and se.scale > 0) decimalInvScale(se.scale) else 1.0);
+        } else null,
+        2 => if (raw.len == 8) @as(f64, @floatFromInt(@as(i64, @bitCast(std.mem.readInt(u64, raw[0..8], .little))))) * (if (se.is_decimal and se.scale > 0) decimalInvScale(se.scale) else 1.0) else null,
+        4 => if (raw.len == 4) @as(f64, @floatCast(@as(f32, @bitCast(std.mem.readInt(u32, raw[0..4], .little))))) else null,
+        5 => if (raw.len == 8) @bitCast(std.mem.readInt(u64, raw[0..8], .little)) else null,
+        7 => if (se.is_decimal and se.type_length > 0 and se.type_length <= 16 and raw.len == @as(usize, @intCast(se.type_length)))
+            readBeSignedDecimal(raw) * decimalInvScale(se.scale)
+        else
+            null,
+        else => null,
+    };
+}
+
+inline fn pruneRange(comptime T: type, op: PredOp, lo: T, hi: T, v: T) bool {
+    return switch (op) {
+        .eq => v < lo or v > hi,
+        .lt => lo >= v,
+        .le => lo > v,
+        .gt => hi <= v,
+        .ge => hi < v,
+    };
+}
+
+noinline fn rowGroupMatches(leaf_cols: []const SchemaElem, rg: RowGroupMeta, pred_cols: []const usize, preds: []const Predicate) bool {
+    for (preds, pred_cols) |p, ci| {
+        const se = leaf_cols[ci];
+        const cm = rg.columns[ci];
+        // All-null row group cannot match any non-null comparison
+        if (cm.null_count >= 0 and cm.null_count == rg.num_rows and !p.val.isNil()) {
+            const is_null_sc = (p.val.isInt() and p.val.asInt() == value_mod.int_null) or (p.val.isFloat() and std.math.isNan(p.val.asFloat()));
+            if (!is_null_sc) return false;
+        }
+        if (cm.min_bytes.len == 0 or cm.max_bytes.len == 0) continue;
+
+        if (statAsI64(se, cm.min_bytes)) |lo_i| {
+            if (statAsI64(se, cm.max_bytes)) |hi_i| {
+                if (p.val.isInt()) {
+                    const v = p.val.asInt();
+                    if (v != value_mod.int_null and pruneRange(i64, p.op, lo_i, hi_i, v)) return false;
+                    continue;
+                }
+                if (p.val.isBool()) {
+                    if (pruneRange(i64, p.op, lo_i, hi_i, @intFromBool(p.val.asBool()))) return false;
+                    continue;
+                }
+            }
+        }
+        if (statAsF64(se, cm.min_bytes)) |lo_f| {
+            if (statAsF64(se, cm.max_bytes)) |hi_f| {
+                if (!std.math.isNan(lo_f) and !std.math.isNan(hi_f)) {
+                    const vf: ?f64 = if (p.val.isFloat()) p.val.asFloat() else if (p.val.isInt() and p.val.asInt() != value_mod.int_null) @floatFromInt(p.val.asInt()) else null;
+                    if (vf) |v| {
+                        if (!std.math.isNan(v) and pruneRange(f64, p.op, lo_f, hi_f, v)) return false;
+                        continue;
+                    }
+                }
+            }
+        }
+        if (se.phys_type == 6 and cm.has_modern_minmax and p.val.isObj() and p.val.asObj().kind == .dense_array and p.val.asObj().dtype == .u8) {
+            const pv = @as(*const DenseHeader, @fieldParentPtr("header", p.val.asObj())).payloadConst(.u8);
+            const cmin = std.mem.order(u8, cm.min_bytes, pv);
+            const cmax = std.mem.order(u8, cm.max_bytes, pv);
+            const pruned = switch (p.op) {
+                .eq => cmin == .gt or cmax == .lt,
+                .lt => cmin != .lt,
+                .le => cmin == .gt,
+                .gt => cmax != .gt,
+                .ge => cmax == .lt,
+            };
+            if (pruned) return false;
+        }
+    }
+    return true;
+}
+
+noinline fn schemaToKiwiDType(se: SchemaElem) KError!DType {
+    return switch (se.phys_type) {
+        0 => .bit,
+        1 => if (se.is_decimal and se.scale > 0) .f64 else .i32,
+        2 => if (se.is_decimal and se.scale > 0) .f64 else .i64,
+        3 => .i64,
+        4 => .f32,
+        5 => .f64,
+        6 => .val,
+        7 => if (se.is_float16) .f16 else if (se.is_decimal and se.type_length > 0 and se.type_length <= 16) .f64 else .val,
+        else => error.Unsupported,
+    };
+}
+
+noinline fn globMatch(pat: []const u8, name: []const u8) bool {
+    var pi: usize = 0;
+    var ni: usize = 0;
+    var star_p: ?usize = null;
+    var star_n: usize = 0;
+    while (ni < name.len) {
+        if (pi < pat.len and (pat[pi] == '?' or pat[pi] == name[ni])) {
+            pi += 1;
+            ni += 1;
+        } else if (pi < pat.len and pat[pi] == '*') {
+            star_p = pi;
+            star_n = ni;
+            pi += 1;
+        } else if (star_p) |sp| {
+            pi = sp + 1;
+            star_n += 1;
+            ni = star_n;
+        } else {
+            return false;
+        }
+    }
+    while (pi < pat.len and pat[pi] == '*') pi += 1;
+    return pi == pat.len;
+}
+
+noinline fn expandGlobPath(alloc: std.mem.Allocator, pattern: []const u8, out: *std.ArrayListUnmanaged([]u8)) KError!void {
+    if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return error.Unsupported;
+    if (std.mem.indexOfAny(u8, pattern, "*?") == null) {
+        try out.append(alloc, try alloc.dupe(u8, pattern));
+        return;
+    }
+    const slash = std.mem.lastIndexOfScalar(u8, pattern, '/');
+    const dir_slice: []const u8 = if (slash) |s| (if (s == 0) "/" else pattern[0..s]) else ".";
+    const file_pat: []const u8 = if (slash) |s| pattern[s + 1 ..] else pattern;
+
+    const dir_z = try alloc.alloc(u8, dir_slice.len + 1);
+    defer alloc.free(dir_z);
+    @memcpy(dir_z[0..dir_slice.len], dir_slice);
+    dir_z[dir_slice.len] = 0;
+
+    const dp = std.c.opendir(@ptrCast(dir_z.ptr)) orelse return error.Domain;
+    defer _ = std.c.closedir(dp);
+
+    const start_len = out.items.len;
+    while (std.c.readdir(dp)) |ent| {
+        const ename = std.mem.sliceTo(&ent.name, 0);
+        if (std.mem.eql(u8, ename, ".") or std.mem.eql(u8, ename, "..")) continue;
+        if (!globMatch(file_pat, ename)) continue;
+        const full = if (slash) |s| blk: {
+            const prefix = pattern[0 .. s + 1];
+            const buf = try alloc.alloc(u8, prefix.len + ename.len);
+            @memcpy(buf[0..prefix.len], prefix);
+            @memcpy(buf[prefix.len..], ename);
+            break :blk buf;
+        } else try alloc.dupe(u8, ename);
+        try out.append(alloc, full);
+    }
+    if (out.items.len == start_len) return error.Domain;
+    // Sort matched paths lexicographically (deterministic multi-file order)
+    var i: usize = start_len + 1;
+    while (i < out.items.len) : (i += 1) {
+        const key = out.items[i];
+        var j = i;
+        while (j > start_len and std.mem.order(u8, out.items[j - 1], key) == .gt) : (j -= 1) {
+            out.items[j] = out.items[j - 1];
+        }
+        out.items[j] = key;
+    }
+}
+
+/// Reads ONLY the Parquet footer (`pread`) and returns a metadata Table with columns
+/// `` `rg `col `rows `nulls `min `max `` for every (row group, column) chunk.
+pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KError!Value {
+    if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return error.Unsupported;
+    const alloc = session.allocator;
+    const heap = &session.heap;
+    const path_z = try alloc.alloc(u8, path.len + 1);
+    defer alloc.free(path_z);
+    @memcpy(path_z[0..path.len], path);
+    path_z[path.len] = 0;
+    const fd = std.c.open(@ptrCast(path_z.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+    if (fd < 0) return error.Domain;
+    const sz_i = std.c.lseek(fd, 0, std.c.SEEK.END);
+    if (sz_i < 12) {
+        _ = std.c.close(fd);
+        return error.Parse;
+    }
+    var plan = try parseParquetHeader(alloc, .{ .file = .{ .fd = fd, .size = @intCast(sz_i) } }, true);
+    defer plan.deinit(alloc);
+
+    const n_rg = plan.row_groups.len;
+    const n_col = plan.leaf_cols.len;
+    const total = n_rg * n_col;
+
+    const keys = try array_mod.initDense(heap, .sym, 6);
+    defer heap.release(keys);
+    const kslots = @as(*DenseHeader, @fieldParentPtr("header", keys.asObj())).payloadMut(.sym);
+    const col_names = [_][]const u8{ "rg", "col", "rows", "nulls", "min", "max" };
+    for (col_names, 0..) |cn, i| kslots[i] = try session.symbols.intern(cn);
+
+    const vals = try array_mod.initDense(heap, .val, 6);
+    defer heap.release(vals);
+    const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals.asObj())).payloadMut(.val);
+    @memset(vslots, Value.nil());
+
+    vslots[0] = try array_mod.initDense(heap, .i32, total);
+    vslots[1] = try array_mod.initDense(heap, .sym, total);
+    vslots[2] = try array_mod.initDense(heap, .i64, total);
+    vslots[3] = try array_mod.initDense(heap, .i64, total);
+    vslots[4] = try array_mod.initDense(heap, .val, total);
+    vslots[5] = try array_mod.initDense(heap, .val, total);
+
+    const rg_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[0].asObj())).payloadMut(.i32);
+    const col_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[1].asObj())).payloadMut(.sym);
+    const rows_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[2].asObj())).payloadMut(.i64);
+    const nulls_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[3].asObj())).payloadMut(.i64);
+    const min_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[4].asObj())).payloadMut(.val);
+    const max_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[5].asObj())).payloadMut(.val);
+    @memset(min_dst, Value.nil());
+    @memset(max_dst, Value.nil());
+
+    const col_syms = try alloc.alloc(u32, n_col);
+    defer alloc.free(col_syms);
+    for (plan.leaf_cols, 0..) |se, ci| col_syms[ci] = try session.symbols.intern(se.name);
+
+    var idx: usize = 0;
+    for (plan.row_groups, 0..) |rg, rgi| {
+        for (plan.leaf_cols, 0..) |se, ci| {
+            const cm = rg.columns[ci];
+            rg_dst[idx] = @intCast(rgi);
+            col_dst[idx] = col_syms[ci];
+            rows_dst[idx] = rg.num_rows;
+            nulls_dst[idx] = if (cm.null_count >= 0) cm.null_count else value_mod.int_null;
+            min_dst[idx] = try decodeStatValue(heap, se, cm.min_bytes);
+            max_dst[idx] = try decodeStatValue(heap, se, cm.max_bytes);
+            idx += 1;
+        }
+    }
+
+    const tbl = try heap.allocTable(keys, vals);
+    return Value.obj(&tbl.header);
+}
+
+/// Decodes a flat columnar Apache Parquet buffer (`PAR1...PAR1`) into a Kiwi `TableObj`.
+/// Optional `cols_filter` projects only the requested column names in requested order.
+/// Optional `preds` prunes non-matching row groups before decoding.
+pub fn decodeParquet(session: *Session, bytes: []const u8, cols_filter: ?[]const []const u8, preds: []const Predicate) KError!Value {
+    const alloc = session.allocator;
+    var plan = try parseParquetHeader(alloc, .{ .mem = bytes }, false);
+    defer plan.deinit(alloc);
+    return decodeParquetPlans(session, (&plan)[0..1], cols_filter, preds);
+}
+
+/// Decodes one or more Apache Parquet files (supporting glob wildcards `*`/`?`) using thread-safe POSIX `pread`:
+/// reads only footers, prunes non-matching row groups via column statistics before `pread`, pre-allocates one
+/// flat table across all surviving row groups of all files, and decodes all `(file, rg, col)` tasks in parallel.
+pub noinline fn decodeParquetFiles(session: *Session, raw_paths: []const []const u8, cols_filter: ?[]const []const u8, preds: []const Predicate) KError!Value {
+    if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return error.Unsupported;
+    if (raw_paths.len == 0) return error.Domain;
+    const alloc = session.allocator;
+
+    var resolved: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (resolved.items) |p| alloc.free(p);
+        resolved.deinit(alloc);
+    }
+    for (raw_paths) |rp| try expandGlobPath(alloc, rp, &resolved);
+    if (resolved.items.len == 0) return error.Domain;
+
+    var plans: std.ArrayListUnmanaged(ParsedParquet) = .empty;
+    defer {
+        for (plans.items) |*pl| pl.deinit(alloc);
+        plans.deinit(alloc);
+    }
+    try plans.ensureTotalCapacity(alloc, resolved.items.len);
+
+    for (resolved.items) |path| {
+        const path_z = try alloc.alloc(u8, path.len + 1);
+        defer alloc.free(path_z);
+        @memcpy(path_z[0..path.len], path);
+        path_z[path.len] = 0;
+        const fd = std.c.open(@ptrCast(path_z.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.Domain;
+        const sz_i = std.c.lseek(fd, 0, std.c.SEEK.END);
+        if (sz_i < 12) {
+            _ = std.c.close(fd);
+            return error.Parse;
+        }
+        plans.appendAssumeCapacity(try parseParquetHeader(alloc, .{ .file = .{ .fd = fd, .size = @intCast(sz_i) } }, true));
+    }
+
+    return decodeParquetPlans(session, plans.items, cols_filter, preds);
+}
+
+noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_filter: ?[]const []const u8, preds: []const Predicate) KError!Value {
+    const alloc = session.allocator;
+    const heap = &session.heap;
+    if (plans.len == 0) return error.Domain;
+
+    // Resolve projected column indices and surviving (unpruned) row groups per file
+    const first_leaf = plans[0].leaf_cols;
+    const ncols: usize = if (cols_filter) |wants| wants.len else first_leaf.len;
+    var total_rows: usize = 0;
+    var total_rgs: usize = 0;
+
+    for (plans, 0..) |*pl, fi| {
+        const sel = try alloc.alloc(usize, ncols);
+        pl.selected_cols = sel;
+        if (cols_filter) |wants| {
+            for (wants, 0..) |wname, oi| {
+                var found: ?usize = null;
+                for (pl.leaf_cols, 0..) |se, ci| {
+                    if (std.mem.eql(u8, se.name, wname)) {
+                        found = ci;
+                        break;
+                    }
+                }
+                sel[oi] = found orelse return error.Domain;
+            }
+        } else {
+            if (fi == 0) {
+                for (0..ncols) |ci| sel[ci] = ci;
+            } else {
+                for (0..ncols) |oi| {
+                    const target_name = first_leaf[oi].name;
+                    var found: ?usize = null;
+                    for (pl.leaf_cols, 0..) |se, ci| {
+                        if (std.mem.eql(u8, se.name, target_name)) {
+                            found = ci;
+                            break;
+                        }
+                    }
+                    sel[oi] = found orelse return error.Domain;
+                }
+            }
+        }
+
+        // Resolve predicate column indices for this file
+        const pred_cols = try alloc.alloc(usize, preds.len);
+        defer alloc.free(pred_cols);
+        for (preds, 0..) |p, pi| {
             var found: ?usize = null;
-            for (leaf_cols.items, 0..) |se, ci| {
-                if (std.mem.eql(u8, se.name, wname)) {
+            for (pl.leaf_cols, 0..) |se, ci| {
+                if (std.mem.eql(u8, se.name, p.col)) {
                     found = ci;
                     break;
                 }
             }
-            const ci = found orelse return error.Domain;
-            selected_cols.appendAssumeCapacity(ci);
+            pred_cols[pi] = found orelse return error.Domain;
         }
-    } else {
-        try selected_cols.ensureTotalCapacity(alloc, file_ncols);
-        for (0..file_ncols) |ci| selected_cols.appendAssumeCapacity(ci);
+
+        var surv: std.ArrayListUnmanaged(usize) = .empty;
+        errdefer surv.deinit(alloc);
+        for (pl.row_groups, 0..) |rg, rgi| {
+            if (preds.len == 0 or rowGroupMatches(pl.leaf_cols, rg, pred_cols, preds)) {
+                try surv.append(alloc, rgi);
+                total_rows += @intCast(rg.num_rows);
+            }
+        }
+        total_rgs += surv.items.len;
+        pl.surviving_rgs = try surv.toOwnedSlice(alloc);
     }
-    const ncols = selected_cols.items.len;
 
     const keys = try array_mod.initDense(heap, .sym, ncols);
     defer heap.release(keys);
@@ -1512,20 +1943,15 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
     const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals.asObj())).payloadMut(.val);
     @memset(vslots, Value.nil());
 
-    for (selected_cols.items, 0..) |file_c, out_c| {
-        const se = leaf_cols.items[file_c];
-        kslots[out_c] = try session.symbols.intern(se.name);
-        const dt: DType = switch (se.phys_type) {
-            0 => .bit,
-            1 => if (se.is_decimal and se.scale > 0) .f64 else .i32,
-            2 => if (se.is_decimal and se.scale > 0) .f64 else .i64,
-            3 => .i64, // INT96 legacy timestamp
-            4 => .f32,
-            5 => .f64,
-            6 => .val,
-            7 => if (se.is_float16) .f16 else if (se.is_decimal and se.type_length > 0 and se.type_length <= 16) .f64 else .val,
-            else => return error.Unsupported,
-        };
+    for (0..ncols) |out_c| {
+        const se0 = plans[0].leaf_cols[plans[0].selected_cols[out_c]];
+        kslots[out_c] = try session.symbols.intern(se0.name);
+        const dt = try schemaToKiwiDType(se0);
+        // Verify compatible output dtype across multi-file inputs
+        for (plans[1..]) |pl| {
+            const sei = pl.leaf_cols[pl.selected_cols[out_c]];
+            if (try schemaToKiwiDType(sei) != dt) return error.Type;
+        }
         const col = try array_mod.initDense(heap, dt, total_rows);
         if (dt == .val) {
             @memset(@as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.val), Value.nil());
@@ -1535,22 +1961,21 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
         vslots[out_c] = col;
     }
 
-    for (row_groups.items) |rg| {
-        if (rg.columns.len != file_ncols) return error.Parse;
+    if (total_rows == 0) {
+        const tbl = try heap.allocTable(keys, vals);
+        return Value.obj(&tbl.header);
     }
 
     if (comptime builtin.os.tag != .freestanding and builtin.os.tag != .windows) {
-        if (total_rows >= 32_768 and (ncols >= 2 or row_groups.items.len >= 2)) {
+        if (total_rows >= 32_768 and (ncols >= 2 or total_rgs >= 2)) {
             const ParTask = struct {
                 out_c: usize,
-                file_c: usize,
-                rg_idx: usize, // std.math.maxInt(usize) => whole column across all RGs (used for bit-packed bools)
+                file_idx: usize, // std.math.maxInt(usize) => whole column across all files & RGs (for .bit)
+                rg_idx: usize,
                 row_offset: usize,
             };
             const SharedPool = struct {
-                input: ParquetInput,
-                leaf_cols: []const SchemaElem,
-                row_groups: []const RowGroupMeta,
+                plans: []const ParsedParquet,
                 vslots: []Value,
                 tasks: []const ParTask,
                 retries: []std.atomic.Value(u8),
@@ -1572,29 +1997,31 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
                         const t = self.tasks[idx];
                         if (self.retries[t.out_c].load(.acquire) != 0) continue;
                         var local_retry = false;
-                        const whole = t.rg_idx == std.math.maxInt(usize);
-                        const rg_start: usize = if (whole) 0 else t.rg_idx;
-                        const rg_end: usize = if (whole) self.row_groups.len else t.rg_idx + 1;
-                        var off: usize = t.row_offset;
-                        for (rg_start..rg_end) |rgi| {
-                            decodeChunkFromInput(
-                                std.heap.c_allocator,
-                                null,
-                                self.input,
-                                self.leaf_cols[t.file_c],
-                                self.row_groups[rgi].columns[t.file_c],
-                                &self.vslots[t.out_c],
-                                off,
-                                &local_retry,
-                            ) catch |e| {
+                        if (t.file_idx == std.math.maxInt(usize)) {
+                            var off: usize = 0;
+                            for (self.plans) |pl| {
+                                const fc = pl.selected_cols[t.out_c];
+                                for (pl.surviving_rgs) |rgi| {
+                                    decodeChunkFromInput(std.heap.c_allocator, null, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &self.vslots[t.out_c], off, &local_retry) catch |e| {
+                                        if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
+                                        return;
+                                    };
+                                    if (local_retry) {
+                                        self.retries[t.out_c].store(1, .release);
+                                        break;
+                                    }
+                                    off += @intCast(pl.row_groups[rgi].num_rows);
+                                }
+                                if (local_retry) break;
+                            }
+                        } else {
+                            const pl = self.plans[t.file_idx];
+                            const fc = pl.selected_cols[t.out_c];
+                            decodeChunkFromInput(std.heap.c_allocator, null, pl.input, pl.leaf_cols[fc], pl.row_groups[t.rg_idx].columns[fc], &self.vslots[t.out_c], t.row_offset, &local_retry) catch |e| {
                                 if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
                                 return;
                             };
-                            if (local_retry) {
-                                self.retries[t.out_c].store(1, .release);
-                                break;
-                            }
-                            off += @intCast(self.row_groups[rgi].num_rows);
+                            if (local_retry) self.retries[t.out_c].store(1, .release);
                         }
                     }
                 }
@@ -1605,17 +2032,19 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
             var main_cols: std.ArrayListUnmanaged(usize) = .empty;
             defer main_cols.deinit(alloc);
 
-            for (selected_cols.items, 0..) |file_c, out_c| {
+            for (0..ncols) |out_c| {
                 const dt = vslots[out_c].asObj().dtype;
                 if (dt == .val) {
                     try main_cols.append(alloc, out_c);
                 } else if (dt == .bit) {
-                    try tasks.append(alloc, .{ .out_c = out_c, .file_c = file_c, .rg_idx = std.math.maxInt(usize), .row_offset = 0 });
+                    try tasks.append(alloc, .{ .out_c = out_c, .file_idx = std.math.maxInt(usize), .rg_idx = 0, .row_offset = 0 });
                 } else {
                     var off: usize = 0;
-                    for (row_groups.items, 0..) |rg, rgi| {
-                        try tasks.append(alloc, .{ .out_c = out_c, .file_c = file_c, .rg_idx = rgi, .row_offset = off });
-                        off += @intCast(rg.num_rows);
+                    for (plans, 0..) |pl, fi| {
+                        for (pl.surviving_rgs) |rgi| {
+                            try tasks.append(alloc, .{ .out_c = out_c, .file_idx = fi, .rg_idx = rgi, .row_offset = off });
+                            off += @intCast(pl.row_groups[rgi].num_rows);
+                        }
                     }
                 }
             }
@@ -1626,9 +2055,7 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
                 for (retries) |*r| r.* = .init(0);
 
                 var pool = SharedPool{
-                    .input = input,
-                    .leaf_cols = leaf_cols.items,
-                    .row_groups = row_groups.items,
+                    .plans = plans,
                     .vslots = vslots,
                     .tasks = tasks.items,
                     .retries = retries,
@@ -1648,14 +2075,17 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
 
                 var main_err: ?KError = null;
                 for (main_cols.items) |out_c| {
-                    const file_c = selected_cols.items[out_c];
                     var off: usize = 0;
-                    for (row_groups.items) |rg| {
-                        decodeChunkFromInput(alloc, heap, input, leaf_cols.items[file_c], rg.columns[file_c], &vslots[out_c], off, null) catch |e| {
-                            if (main_err == null) main_err = e;
-                            break;
-                        };
-                        off += @intCast(rg.num_rows);
+                    for (plans) |pl| {
+                        const fc = pl.selected_cols[out_c];
+                        for (pl.surviving_rgs) |rgi| {
+                            decodeChunkFromInput(alloc, heap, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &vslots[out_c], off, null) catch |e| {
+                                if (main_err == null) main_err = e;
+                                break;
+                            };
+                            off += @intCast(pl.row_groups[rgi].num_rows);
+                        }
+                        if (main_err != null) break;
                     }
                 }
                 if (main_err == null) pool.drain();
@@ -1667,16 +2097,19 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
                 if (pool.first_err.load(.acquire) != 0) return pool.err_val;
 
                 // Retry any optional INT32 column that encountered a null and needs heap widening to i64
-                for (selected_cols.items, 0..) |file_c, out_c| {
+                for (0..ncols) |out_c| {
                     if (retries[out_c].load(.acquire) != 0) {
                         const old_d: *DenseHeader = @fieldParentPtr("header", vslots[out_c].asObj());
                         const widened = try array_mod.initDense(heap, .i64, old_d.len);
                         heap.release(vslots[out_c]);
                         vslots[out_c] = widened;
                         var off: usize = 0;
-                        for (row_groups.items) |rg| {
-                            try decodeChunkFromInput(alloc, heap, input, leaf_cols.items[file_c], rg.columns[file_c], &vslots[out_c], off, null);
-                            off += @intCast(rg.num_rows);
+                        for (plans) |pl| {
+                            const fc = pl.selected_cols[out_c];
+                            for (pl.surviving_rgs) |rgi| {
+                                try decodeChunkFromInput(alloc, heap, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &vslots[out_c], off, null);
+                                off += @intCast(pl.row_groups[rgi].num_rows);
+                            }
                         }
                     }
                 }
@@ -1688,11 +2121,15 @@ fn decodeParquetImpl(session: *Session, input: ParquetInput, cols_filter: ?[]con
     }
 
     var row_offset: usize = 0;
-    for (row_groups.items) |rg| {
-        for (selected_cols.items, 0..) |file_c, out_c| {
-            try decodeChunkFromInput(alloc, heap, input, leaf_cols.items[file_c], rg.columns[file_c], &vslots[out_c], row_offset, null);
+    for (plans) |pl| {
+        for (pl.surviving_rgs) |rgi| {
+            const rg = pl.row_groups[rgi];
+            for (0..ncols) |out_c| {
+                const fc = pl.selected_cols[out_c];
+                try decodeChunkFromInput(alloc, heap, pl.input, pl.leaf_cols[fc], rg.columns[fc], &vslots[out_c], row_offset, null);
+            }
+            row_offset += @intCast(rg.num_rows);
         }
-        row_offset += @intCast(rg.num_rows);
     }
 
     const tbl = try heap.allocTable(keys, vals);

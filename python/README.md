@@ -43,10 +43,10 @@ with kiwi.Session() as k:
 summary: (+/trades[`px]*trades[`qty]) % +/trades[`qty]
 ```
 
-## CLI File I/O, Parquet & Arrow IPC Pipes
+## CLI File I/O, Parquet Pushdown, Joins & Arrow IPC Pipes
 
 ```sh
-kiwi -e 't: readparquet["trades.parquet"; `px`qty]; (+/t[`px]*t[`qty]) % +/t[`qty]'
+kiwi -e 't: readparquet["trades_*.parquet"; `sym`px`qty; (`qty; `gt; 100)]; gb[`sym; t; ((`n; #; `px); (`vwap; `wavg; `qty; `px))]'
 kiwi -e 't: fromcsv read "trades.csv"; (+/t[`px]*t[`qty]) % +/t[`qty]'
 cat batch.arrows | kiwi -e 't: fromipc read "-"; write["-"; toipc t]'
 ```

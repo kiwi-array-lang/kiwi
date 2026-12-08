@@ -374,6 +374,38 @@ pub const Vm = struct {
                 try self.tick();
                 continue :dispatch insts[pc].op;
             },
+            .fast_topk_asc => {
+                const inst = insts[pc];
+                const res = try self.evalFastTopK(frame[inst.a], frame[inst.b], true);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_topk_desc => {
+                const inst = insts[pc];
+                const res = try self.evalFastTopK(frame[inst.a], frame[inst.b], false);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_masked_sum => {
+                const inst = insts[pc];
+                const res = try self.evalFastMaskedSum(frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_masked_dot => {
+                const inst = insts[pc];
+                const res = try self.evalFastMaskedDot(frame[inst.a], frame[inst.a + 1], frame[inst.a + 2]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
             .fast_fused => {
                 const inst = insts[pc];
                 const plan = &code.fused_plans[inst.b];
@@ -1039,7 +1071,7 @@ pub const Vm = struct {
         return adverbs_mod.evalAdverb(self, Value.builtin(.count), .each, &.{grouped});
     }
 
-    fn evalFastGroupAgg(self: *Vm, comptime op: verbs_mod.GroupAggOp, v_val: Value, k_val: Value) KError!Value {
+    noinline fn evalFastGroupAgg(self: *Vm, op: verbs_mod.GroupAggOp, v_val: Value, k_val: Value) KError!Value {
         if (try verbs_mod.tryGroupedAgg(self, op, v_val, k_val)) |res| return res;
         const grouped = try verbs_mod.evalMonad(self, .eq, k_val);
         defer self.heap.release(grouped);
@@ -1054,6 +1086,61 @@ pub const Vm = struct {
         const dval = Value.closurePtr(&derived.header);
         defer self.heap.release(dval);
         return adverbs_mod.evalAdverb(self, dval, .each, &.{indexed});
+    }
+
+    noinline fn evalFastTopK(self: *Vm, k_val: Value, x_val: Value, ascending: bool) KError!Value {
+        if (k_val.isInt() and x_val.isObj()) {
+            const ki = k_val.asInt();
+            const xh = x_val.asObj();
+            if (ki > 0 and (xh.kind == .dense_array or xh.kind == .strided_view)) {
+                if (try kernels.topKIndices(self.heap, self.pool, xh, @intCast(ki), ascending)) |res| {
+                    return res;
+                }
+            }
+        }
+        const grade = try verbs_mod.evalMonad(self, if (ascending) .lt else .gt, x_val);
+        defer self.heap.release(grade);
+        return verbs_mod.evalDyad(self, .hash, k_val, grade);
+    }
+
+    noinline fn evalFastMaskedSum(self: *Vm, x_val: Value, m_val: Value) KError!Value {
+        if (x_val.isObj() and m_val.isObj()) {
+            const xh = x_val.asObj();
+            const mh = m_val.asObj();
+            if ((xh.kind == .dense_array or xh.kind == .strided_view) and mh.kind == .dense_array) {
+                if (try kernels.maskedSum(self.heap, self.pool, xh, mh)) |res| {
+                    return res;
+                }
+            }
+        }
+        const w = try verbs_mod.evalMonad(self, .amp, m_val);
+        defer self.heap.release(w);
+        const sub = try verbs_mod.evalIndex(self, x_val, &.{w});
+        defer self.heap.release(sub);
+        return self.evalFastAdverb1(.sum_over, sub);
+    }
+
+    noinline fn evalFastMaskedDot(self: *Vm, x_val: Value, y_val: Value, m_val: Value) KError!Value {
+        if (x_val.isObj() and y_val.isObj() and m_val.isObj()) {
+            const xh = x_val.asObj();
+            const yh = y_val.asObj();
+            const mh = m_val.asObj();
+            if ((xh.kind == .dense_array or xh.kind == .strided_view) and
+                (yh.kind == .dense_array or yh.kind == .strided_view) and
+                mh.kind == .dense_array)
+            {
+                if (kernels.maskedDot(self.pool, xh, yh, mh)) |res| {
+                    return res;
+                }
+            }
+        }
+        const w = try verbs_mod.evalMonad(self, .amp, m_val);
+        defer self.heap.release(w);
+        const sy = try verbs_mod.evalIndex(self, y_val, &.{w});
+        defer self.heap.release(sy);
+        const sx = try verbs_mod.evalIndex(self, x_val, &.{w});
+        defer self.heap.release(sx);
+        return self.evalFastDot(sx, sy);
     }
 
     fn isDefaultMathGlobal(self: *const Vm, sym_id: u32, math_idx: usize) bool {

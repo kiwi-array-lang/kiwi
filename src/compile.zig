@@ -79,6 +79,10 @@ pub const Opcode = enum(u8) {
     fast_group_sum,
     fast_group_min,
     fast_group_max,
+    fast_topk_asc,
+    fast_topk_desc,
+    fast_masked_sum,
+    fast_masked_dot,
     fast_fused,
     jmp,
     jmp_if_false,
@@ -622,6 +626,25 @@ const Compiler = struct {
                 _ = try self.emit(.{ .op = .monad_verb, .dst = dst, .a = rhs_reg, .b = @backingInt(m.verb) });
             },
             .dyad => |d| {
+                if (d.verb == .hash) {
+                    const rhs_node = self.ast.nodes.items[d.rhs];
+                    if (rhs_node == .monad and (rhs_node.monad.verb == .lt or rhs_node.monad.verb == .gt)) {
+                        const mark = self.next_reg;
+                        defer self.freeRegTo(mark);
+                        // K evaluates RHS before LHS!
+                        const x_reg = try self.allocReg();
+                        const k_reg = try self.allocReg();
+                        try self.compileExpr(rhs_node.monad.rhs, x_reg);
+                        try self.compileExpr(d.lhs, k_reg);
+                        _ = try self.emit(.{
+                            .op = if (rhs_node.monad.verb == .lt) .fast_topk_asc else .fast_topk_desc,
+                            .dst = dst,
+                            .a = k_reg,
+                            .b = x_reg,
+                        });
+                        return;
+                    }
+                }
                 if (verbToFusedOp(d.verb) != null) {
                     if (try self.tryCompileFused(idx, dst)) return;
                 }
@@ -668,11 +691,44 @@ const Compiler = struct {
                         if (fast_op == .sum_over) {
                             const arg_node = self.ast.nodes.items[args[0]];
                             if (arg_node == .dyad and arg_node.dyad.verb == .star) {
+                                // Fused `+/(x[&m])*y[&m]` when both sides share the same plain mask ident `m`
+                                if (self.matchIndexedWhere(arg_node.dyad.lhs)) |lm| {
+                                    if (self.matchIndexedWhere(arg_node.dyad.rhs)) |rm| {
+                                        const lm_node = self.ast.nodes.items[lm.mask];
+                                        const rm_node = self.ast.nodes.items[rm.mask];
+                                        if (lm_node == .ident and rm_node == .ident) {
+                                            const lname = lm_node.ident.slice(self.ast.src);
+                                            const rname = rm_node.ident.slice(self.ast.src);
+                                            if (std.mem.eql(u8, lname, rname) and
+                                                std.mem.indexOfScalar(u8, lname, '.') == null and
+                                                !nodeHasSideEffect(self.ast, lm.arr) and
+                                                !nodeHasSideEffect(self.ast, rm.arr))
+                                            {
+                                                const base = try self.allocReg();
+                                                _ = try self.allocReg();
+                                                _ = try self.allocReg();
+                                                try self.compileExpr(rm.mask, @intCast(base + 2));
+                                                try self.compileExpr(rm.arr, @intCast(base + 1));
+                                                try self.compileExpr(lm.arr, base);
+                                                _ = try self.emit(.{ .op = .fast_masked_dot, .dst = dst, .a = base, .b = 0 });
+                                                return;
+                                            }
+                                        }
+                                    }
+                                }
                                 const r_reg = try self.allocReg();
                                 const l_reg = try self.allocReg();
                                 try self.compileExpr(arg_node.dyad.rhs, r_reg);
                                 try self.compileExpr(arg_node.dyad.lhs, l_reg);
                                 _ = try self.emit(.{ .op = .fast_dot, .dst = dst, .a = l_reg, .b = r_reg });
+                                return;
+                            }
+                            if (self.matchIndexedWhere(args[0])) |wm| {
+                                const m_reg = try self.allocReg();
+                                const x_reg = try self.allocReg();
+                                try self.compileExpr(wm.mask, m_reg);
+                                try self.compileExpr(wm.arr, x_reg);
+                                _ = try self.emit(.{ .op = .fast_masked_sum, .dst = dst, .a = x_reg, .b = m_reg });
                                 return;
                             }
                         }
@@ -960,6 +1016,30 @@ const Compiler = struct {
             },
             else => null,
         };
+    }
+
+    const IndexedWhereMatch = struct {
+        arr: NodeIdx,
+        mask: NodeIdx,
+    };
+
+    fn matchIndexedWhere(self: *const Compiler, idx: NodeIdx) ?IndexedWhereMatch {
+        const node = self.ast.nodes.items[idx];
+        if (node == .dyad and node.dyad.verb == .at) {
+            const rhs = self.ast.nodes.items[node.dyad.rhs];
+            if (rhs == .monad and rhs.monad.verb == .amp) {
+                return .{ .arr = node.dyad.lhs, .mask = rhs.monad.rhs };
+            }
+        } else if (node == .apply) {
+            const sub_args = self.ast.extraSlice(node.apply.args_start, node.apply.args_len);
+            if (sub_args.len == 1) {
+                const idx_node = self.ast.nodes.items[sub_args[0]];
+                if (idx_node == .monad and idx_node.monad.verb == .amp) {
+                    return .{ .arr = node.apply.callee, .mask = idx_node.monad.rhs };
+                }
+            }
+        }
+        return null;
     }
 
     const FastGroupMatch = struct {
@@ -1412,7 +1492,7 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
                 if (inst.a >= num_locals and !live[inst.a]) f |= MoveFlags.move_a;
                 live[inst.a] = true;
             },
-            .add, .sub, .mul, .div, .min, .max, .less, .more, .equal, .concat, .take, .drop, .cast, .find, .at, .dot, .match, .bang, .caret, .make_left_proj, .make_compose, .fast_dot, .fast_group_sum, .fast_group_min, .fast_group_max => {
+            .add, .sub, .mul, .div, .min, .max, .less, .more, .equal, .concat, .take, .drop, .cast, .find, .at, .dot, .match, .bang, .caret, .make_left_proj, .make_compose, .fast_dot, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_topk_asc, .fast_topk_desc, .fast_masked_sum => {
                 if (inst.a != inst.b) {
                     if (inst.a >= num_locals and !live[inst.a]) f |= MoveFlags.move_a;
                     if (inst.b >= num_locals and !live[inst.b]) f |= MoveFlags.move_b;
@@ -1435,7 +1515,7 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
             .make_list => {
                 for (0..inst.b) |k| live[inst.a + k] = true;
             },
-            .index_assign => {
+            .index_assign, .fast_masked_dot => {
                 live[inst.a] = true;
                 live[inst.a + 1] = true;
                 live[inst.a + 2] = true;

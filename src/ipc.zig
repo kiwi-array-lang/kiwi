@@ -1159,10 +1159,14 @@ const FbWriter = struct {
         return pos;
     }
 
-    fn appendInt(self: *FbWriter, comptime T: type, v: T) KError!usize {
+    noinline fn appendInt(self: *FbWriter, comptime T: type, v: T) KError!usize {
         var raw: [@sizeOf(T)]u8 = undefined;
         std.mem.writeInt(T, &raw, v, .little);
         return self.appendBytes(@alignOf(T), &raw);
+    }
+
+    noinline fn appendByte(self: *FbWriter, b: u8) KError!void {
+        try self.buf.append(self.alloc, b);
     }
 
     fn writeIntAt(self: *FbWriter, comptime T: type, pos: usize, v: T) void {
@@ -1249,8 +1253,271 @@ noinline fn writeTypeTable(w: *FbWriter, dt: DType) KError!struct { type_id: u8,
     }
 }
 
+noinline fn writeIpcSchemaMsg(
+    alloc: std.mem.Allocator,
+    cols: []const *DenseHeader,
+    col_names: []const []const u8,
+    out: *std.ArrayListUnmanaged(u8),
+) KError!void {
+    const ncols = cols.len;
+    var w = FbWriter{ .alloc = alloc };
+    defer w.deinit();
+
+    _ = try w.appendInt(u32, 0); // root offset placeholder
+
+    const msg1_vt = try w.writeVTable(24, &.{ 4, 6, 8, 16 });
+    try w.alignTo(8);
+    const msg1_pos = w.buf.items.len;
+    _ = try w.appendInt(i32, @intCast(@as(i64, @intCast(msg1_pos)) - @as(i64, @intCast(msg1_vt))));
+    _ = try w.appendInt(i16, 4); // MetadataVersion.V5
+    try w.appendByte(1); // MessageHeader.Schema
+    try w.appendByte(0);
+    const msg1_hdr_slot = try w.appendInt(u32, 0);
+    _ = try w.appendInt(u32, 0);
+    _ = try w.appendInt(i64, 0); // bodyLength = 0
+
+    const sch_vt = try w.writeVTable(12, &.{ 4, 8 });
+    try w.alignTo(4);
+    const sch_pos = w.buf.items.len;
+    w.writeIntAt(u32, msg1_hdr_slot, @intCast(sch_pos - msg1_hdr_slot));
+    _ = try w.appendInt(i32, @intCast(@as(i64, @intCast(sch_pos)) - @as(i64, @intCast(sch_vt))));
+    _ = try w.appendInt(i16, 0); // endianness = Little
+    try w.alignTo(4);
+    const sch_fvec_slot = try w.appendInt(u32, 0);
+
+    try w.alignTo(4);
+    const fvec_pos = w.buf.items.len;
+    w.writeIntAt(u32, sch_fvec_slot, @intCast(fvec_pos - sch_fvec_slot));
+    _ = try w.appendInt(u32, @intCast(ncols));
+    var fvec_slots = try alloc.alloc(usize, ncols);
+    defer alloc.free(fvec_slots);
+    for (0..ncols) |c| fvec_slots[c] = try w.appendInt(u32, 0);
+
+    const field_vt = try w.writeVTable(20, &.{ 4, 8, 9, 12, 0, 16 });
+    for (0..ncols) |c| {
+        try w.alignTo(4);
+        const fpos = w.buf.items.len;
+        w.writeIntAt(u32, fvec_slots[c], @intCast(fpos - fvec_slots[c]));
+        _ = try w.appendInt(i32, @intCast(@as(i64, @intCast(fpos)) - @as(i64, @intCast(field_vt))));
+        const name_slot = try w.appendInt(u32, 0);
+        try w.appendByte(1); // nullable = true
+        const type_id_pos = w.buf.items.len;
+        try w.appendByte(0); // type_id placeholder
+        try w.alignTo(4);
+        const type_slot = try w.appendInt(u32, 0);
+        const child_slot = try w.appendInt(u32, 0);
+
+        const name_off = try w.writeString(col_names[c]);
+        w.writeIntAt(u32, name_slot, @intCast(name_off - name_slot));
+
+        const tt = try writeTypeTable(&w, cols[c].header.dtype);
+        w.buf.items[type_id_pos] = tt.type_id;
+        w.writeIntAt(u32, type_slot, @intCast(tt.off - type_slot));
+
+        const empty_children_off = try w.appendInt(u32, 0);
+        w.writeIntAt(u32, child_slot, @intCast(empty_children_off - child_slot));
+    }
+    try w.finishMessage(msg1_pos, out);
+}
+
+noinline fn countIpcColNulls(dense: *const DenseHeader, nrows_n: usize) usize {
+    var nc: usize = 0;
+    switch (dense.header.dtype) {
+        .i64 => {
+            for (dense.payloadConst(.i64)[0..nrows_n]) |v| {
+                if (v == value_mod.int_null) nc += 1;
+            }
+        },
+        .f16 => {
+            for (dense.payloadConst(.f16)[0..nrows_n]) |v| {
+                if (std.math.isNan(v)) nc += 1;
+            }
+        },
+        .f32 => {
+            for (dense.payloadConst(.f32)[0..nrows_n]) |v| {
+                if (std.math.isNan(v)) nc += 1;
+            }
+        },
+        .f64 => {
+            for (dense.payloadConst(.f64)[0..nrows_n]) |v| {
+                if (std.math.isNan(v)) nc += 1;
+            }
+        },
+        else => {},
+    }
+    return nc;
+}
+
+noinline fn fillIpcValidityBitmap(dense: *const DenseHeader, nrows_n: usize, vslice: []u8) void {
+    @branchHint(.cold);
+    @memset(vslice, 0);
+    const dt = dense.header.dtype;
+    for (0..nrows_n) |i| {
+        const is_n = switch (dt) {
+            .i64 => dense.payloadConst(.i64)[i] == value_mod.int_null,
+            .f16 => std.math.isNan(dense.payloadConst(.f16)[i]),
+            .f32 => std.math.isNan(dense.payloadConst(.f32)[i]),
+            .f64 => std.math.isNan(dense.payloadConst(.f64)[i]),
+            else => false,
+        };
+        if (!is_n) vslice[i >> 3] |= (@as(u8, 1) << @intCast(i & 7));
+    }
+}
+
+noinline fn buildIpcVarBody(
+    session: *Session,
+    cols: []const *DenseHeader,
+    nrows: usize,
+    node_descs: []IpcNodeDesc,
+    buf_descs: *std.ArrayListUnmanaged(IpcBufferDesc),
+    body: *std.ArrayListUnmanaged(u8),
+) KError!void {
+    const alloc = session.allocator;
+    const heap = &session.heap;
+    var est_body: usize = 0;
+    for (cols) |dense| {
+        const dt = dense.header.dtype;
+        if (dt == .sym or dt == .val) {
+            est_body += (nrows + 1) * 4 + nrows * 8 + 64;
+        } else {
+            const d_bytes = if (dt == .bit) (nrows + 7) / 8 else nrows * dt.elemBytes();
+            est_body += d_bytes + 32;
+        }
+    }
+    try body.ensureTotalCapacity(alloc, est_body);
+
+    const padBody8 = struct {
+        noinline fn run(a: std.mem.Allocator, b: *std.ArrayListUnmanaged(u8)) KError!void {
+            while (b.items.len % 8 != 0) try b.append(a, 0);
+        }
+    }.run;
+
+    for (cols, 0..) |dense, c| {
+        const dt = dense.header.dtype;
+        if (dense.header.flags.gpu_dirty) _ = dense.payloadConst(.u8);
+
+        if (dt == .sym or dt == .val) {
+            try buf_descs.append(alloc, .{ .offset = body.items.len, .length = 0 });
+            var str_bytes: std.ArrayListUnmanaged(u8) = .empty;
+            defer str_bytes.deinit(alloc);
+            try padBody8(alloc, body);
+            const off_start = body.items.len;
+            var cur_off: i32 = 0;
+            var raw4: [4]u8 = undefined;
+            std.mem.writeInt(i32, &raw4, 0, .little);
+            try body.appendSlice(alloc, &raw4);
+
+            for (0..nrows) |r| {
+                if (dt == .sym) {
+                    const s = session.symbols.nameOf(dense.payloadConst(.sym)[r]);
+                    try str_bytes.appendSlice(alloc, s);
+                    cur_off += @intCast(s.len);
+                } else {
+                    const v = dense.payloadConst(.val)[r];
+                    if (v.isChar()) {
+                        try str_bytes.append(alloc, v.asChar());
+                        cur_off += 1;
+                    } else if (!v.isNil() and table_mod.isArray(v) and v.asObj().dtype == .u8) {
+                        const sd = try array_mod.ensureDense(heap, @constCast(v.asObj()));
+                        defer heap.releaseHeader(&sd.header);
+                        const bs = sd.payloadConst(.u8);
+                        try str_bytes.appendSlice(alloc, bs);
+                        cur_off += @intCast(bs.len);
+                    }
+                }
+                std.mem.writeInt(i32, &raw4, cur_off, .little);
+                try body.appendSlice(alloc, &raw4);
+            }
+            const off_len = body.items.len - off_start;
+            try buf_descs.append(alloc, .{ .offset = off_start, .length = off_len });
+
+            try padBody8(alloc, body);
+            const data_start = body.items.len;
+            try body.appendSlice(alloc, str_bytes.items);
+            try buf_descs.append(alloc, .{ .offset = data_start, .length = str_bytes.items.len });
+            try padBody8(alloc, body);
+            node_descs[c] = .{ .length = nrows, .null_count = 0 };
+        } else {
+            const nc = countIpcColNulls(dense, nrows);
+            try padBody8(alloc, body);
+            if (nc > 0) {
+                const v_start = body.items.len;
+                const nbytes = (nrows + 7) / 8;
+                try body.appendNTimes(alloc, 0, nbytes);
+                fillIpcValidityBitmap(dense, nrows, body.items[v_start .. v_start + nbytes]);
+                try buf_descs.append(alloc, .{ .offset = v_start, .length = nbytes });
+            } else {
+                try buf_descs.append(alloc, .{ .offset = body.items.len, .length = 0 });
+            }
+
+            try padBody8(alloc, body);
+            const d_start = body.items.len;
+            const d_bytes = if (dt == .bit) (nrows + 7) / 8 else nrows * dt.elemBytes();
+            const src_raw = (dense.rawBytesConst() + heap_mod.dense_payload_offset)[0..d_bytes];
+            try body.appendSlice(alloc, src_raw);
+            try buf_descs.append(alloc, .{ .offset = d_start, .length = d_bytes });
+            try padBody8(alloc, body);
+            node_descs[c] = .{ .length = nrows, .null_count = nc };
+        }
+    }
+}
+
+noinline fn writeIpcRecordBatchMsg(
+    alloc: std.mem.Allocator,
+    nrows: usize,
+    body_len_final: usize,
+    node_descs: []const IpcNodeDesc,
+    buf_descs: []const IpcBufferDesc,
+    out: *std.ArrayListUnmanaged(u8),
+) KError!void {
+    var w = FbWriter{ .alloc = alloc };
+    defer w.deinit();
+
+    _ = try w.appendInt(u32, 0);
+    const msg2_vt = try w.writeVTable(24, &.{ 4, 6, 8, 16 });
+    try w.alignTo(8);
+    const msg2_pos = w.buf.items.len;
+    _ = try w.appendInt(i32, @intCast(@as(i64, @intCast(msg2_pos)) - @as(i64, @intCast(msg2_vt))));
+    _ = try w.appendInt(i16, 4); // V5
+    try w.appendByte(3); // RecordBatch
+    try w.appendByte(0);
+    const msg2_hdr_slot = try w.appendInt(u32, 0);
+    _ = try w.appendInt(u32, 0);
+    _ = try w.appendInt(i64, @intCast(body_len_final));
+
+    const rb_vt = try w.writeVTable(24, &.{ 8, 16, 20 });
+    try w.alignTo(8);
+    const rb_pos = w.buf.items.len;
+    w.writeIntAt(u32, msg2_hdr_slot, @intCast(rb_pos - msg2_hdr_slot));
+    _ = try w.appendInt(i32, @intCast(@as(i64, @intCast(rb_pos)) - @as(i64, @intCast(rb_vt))));
+    _ = try w.appendInt(u32, 0);
+    _ = try w.appendInt(i64, @intCast(nrows));
+    const rb_nvec_slot = try w.appendInt(u32, 0);
+    const rb_bvec_slot = try w.appendInt(u32, 0);
+
+    while ((w.buf.items.len + 4) % 8 != 0) try w.appendByte(0);
+    const nvec_real = w.buf.items.len;
+    w.writeIntAt(u32, rb_nvec_slot, @intCast(nvec_real - rb_nvec_slot));
+    _ = try w.appendInt(u32, @intCast(node_descs.len));
+    for (node_descs) |nd| {
+        _ = try w.appendInt(i64, @intCast(nd.length));
+        _ = try w.appendInt(i64, @intCast(nd.null_count));
+    }
+
+    while ((w.buf.items.len + 4) % 8 != 0) try w.appendByte(0);
+    const bvec_real = w.buf.items.len;
+    w.writeIntAt(u32, rb_bvec_slot, @intCast(bvec_real - rb_bvec_slot));
+    _ = try w.appendInt(u32, @intCast(buf_descs.len));
+    for (buf_descs) |bd| {
+        _ = try w.appendInt(i64, @intCast(bd.offset));
+        _ = try w.appendInt(i64, @intCast(bd.length));
+    }
+
+    try w.finishMessage(msg2_pos, out);
+}
+
 /// Encodes a Kiwi `TableObj` (or `DictObj` of equal-length columns) as an Arrow IPC Stream (`u8` bytes).
-pub fn encodeIpcStream(session: *Session, val: Value) KError!Value {
+pub noinline fn encodeIpcStream(session: *Session, val: Value) KError!Value {
     const alloc = session.allocator;
     const heap = &session.heap;
     if (!val.isObj()) return error.Type;
@@ -1273,14 +1540,12 @@ pub fn encodeIpcStream(session: *Session, val: Value) KError!Value {
     const ncols = array_mod.arrayLen(kh);
     const nrows = table_mod.tableRowCount(tbl);
 
-    // Materialize dense column handles
     var cols = try alloc.alloc(*DenseHeader, ncols);
+    var col_filled: usize = 0;
     defer {
-        for (cols) |c| heap.releaseHeader(&c.header);
+        for (cols[0..col_filled]) |c| heap.releaseHeader(&c.header);
         alloc.free(cols);
     }
-    var col_filled: usize = 0;
-    errdefer for (cols[0..col_filled]) |c| heap.releaseHeader(&c.header);
 
     var col_names = try alloc.alloc([]const u8, ncols);
     defer alloc.free(col_names);
@@ -1298,71 +1563,8 @@ pub fn encodeIpcStream(session: *Session, val: Value) KError!Value {
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     defer out.deinit(alloc);
-    var w = FbWriter{ .alloc = alloc };
-    defer w.deinit();
+    try writeIpcSchemaMsg(alloc, cols, col_names, &out);
 
-    // 1. Emit Schema IPC Message (top-down so every FlatBuffer uoffset_t points strictly forward!)
-    _ = try w.appendInt(u32, 0); // root offset placeholder
-
-    // Message(version=V5(4), header_type=Schema(1), header=sch_pos, bodyLength=0)
-    const msg1_vt = try w.writeVTable(24, &.{ 4, 6, 8, 16 });
-    try w.alignTo(8);
-    const msg1_pos = w.buf.items.len;
-    _ = try w.appendInt(i32, @intCast(@as(i64, @intCast(msg1_pos)) - @as(i64, @intCast(msg1_vt))));
-    _ = try w.appendInt(i16, 4); // MetadataVersion.V5
-    try w.buf.append(w.alloc, 1); // MessageHeader.Schema
-    try w.buf.append(w.alloc, 0);
-    const msg1_hdr_slot = try w.appendInt(u32, 0);
-    _ = try w.appendInt(u32, 0);
-    _ = try w.appendInt(i64, 0); // bodyLength = 0
-
-    // Schema(endianness=Little(0), fields=fvec_pos)
-    const sch_vt = try w.writeVTable(12, &.{ 4, 8 });
-    try w.alignTo(4);
-    const sch_pos = w.buf.items.len;
-    w.writeIntAt(u32, msg1_hdr_slot, @intCast(sch_pos - msg1_hdr_slot));
-    _ = try w.appendInt(i32, @intCast(@as(i64, @intCast(sch_pos)) - @as(i64, @intCast(sch_vt))));
-    _ = try w.appendInt(i16, 0); // endianness = Little
-    try w.alignTo(4);
-    const sch_fvec_slot = try w.appendInt(u32, 0);
-
-    // Fields vector
-    try w.alignTo(4);
-    const fvec_pos = w.buf.items.len;
-    w.writeIntAt(u32, sch_fvec_slot, @intCast(fvec_pos - sch_fvec_slot));
-    _ = try w.appendInt(u32, @intCast(ncols));
-    var fvec_slots = try alloc.alloc(usize, ncols);
-    defer alloc.free(fvec_slots);
-    for (0..ncols) |c| fvec_slots[c] = try w.appendInt(u32, 0);
-
-    // Each Field table + its name string, Type table, and empty children vector
-    const field_vt = try w.writeVTable(20, &.{ 4, 8, 9, 12, 0, 16 });
-    for (0..ncols) |c| {
-        try w.alignTo(4);
-        const fpos = w.buf.items.len;
-        w.writeIntAt(u32, fvec_slots[c], @intCast(fpos - fvec_slots[c]));
-        _ = try w.appendInt(i32, @intCast(@as(i64, @intCast(fpos)) - @as(i64, @intCast(field_vt))));
-        const name_slot = try w.appendInt(u32, 0);
-        try w.buf.append(w.alloc, 1); // nullable = true
-        const type_id_pos = w.buf.items.len;
-        try w.buf.append(w.alloc, 0); // type_id placeholder
-        try w.alignTo(4);
-        const type_slot = try w.appendInt(u32, 0);
-        const child_slot = try w.appendInt(u32, 0);
-
-        const name_off = try w.writeString(col_names[c]);
-        w.writeIntAt(u32, name_slot, @intCast(name_off - name_slot));
-
-        const tt = try writeTypeTable(&w, cols[c].header.dtype);
-        w.buf.items[type_id_pos] = tt.type_id;
-        w.writeIntAt(u32, type_slot, @intCast(tt.off - type_slot));
-
-        const empty_children_off = try w.appendInt(u32, 0);
-        w.writeIntAt(u32, child_slot, @intCast(empty_children_off - child_slot));
-    }
-    try w.finishMessage(msg1_pos, &out);
-
-    // 2. Build RecordBatch body buffers & descriptors
     var node_descs = try alloc.alloc(IpcNodeDesc, ncols);
     defer alloc.free(node_descs);
     var buf_descs: std.ArrayListUnmanaged(IpcBufferDesc) = .empty;
@@ -1377,66 +1579,17 @@ pub fn encodeIpcStream(session: *Session, val: Value) KError!Value {
         }
     }
 
-    const countColNulls = struct {
-        fn run(dense: *const DenseHeader, nrows_n: usize) usize {
-            var nc: usize = 0;
-            switch (dense.header.dtype) {
-                .i64 => {
-                    for (dense.payloadConst(.i64)[0..nrows_n]) |v| {
-                        if (v == value_mod.int_null) nc += 1;
-                    }
-                },
-                .f16 => {
-                    for (dense.payloadConst(.f16)[0..nrows_n]) |v| {
-                        if (std.math.isNan(v)) nc += 1;
-                    }
-                },
-                .f32 => {
-                    for (dense.payloadConst(.f32)[0..nrows_n]) |v| {
-                        if (std.math.isNan(v)) nc += 1;
-                    }
-                },
-                .f64 => {
-                    for (dense.payloadConst(.f64)[0..nrows_n]) |v| {
-                        if (std.math.isNan(v)) nc += 1;
-                    }
-                },
-                else => {},
-            }
-            return nc;
-        }
-    }.run;
-
-    const fillValidityBitmap = struct {
-        fn run(dense: *const DenseHeader, nrows_n: usize, vslice: []u8) void {
-            @branchHint(.cold);
-            @memset(vslice, 0);
-            const dt = dense.header.dtype;
-            for (0..nrows_n) |i| {
-                const is_n = switch (dt) {
-                    .i64 => dense.payloadConst(.i64)[i] == value_mod.int_null,
-                    .f16 => std.math.isNan(dense.payloadConst(.f16)[i]),
-                    .f32 => std.math.isNan(dense.payloadConst(.f32)[i]),
-                    .f64 => std.math.isNan(dense.payloadConst(.f64)[i]),
-                    else => false,
-                };
-                if (!is_n) vslice[i >> 3] |= (@as(u8, 1) << @intCast(i & 7));
-            }
-        }
-    }.run;
-
     var body: std.ArrayListUnmanaged(u8) = .empty;
     defer body.deinit(alloc);
     var body_len_final: usize = 0;
 
     if (!has_var_cols) {
-        // Single-copy fast path for numeric/bool tables: compute exact offsets first, then copy directly into final DenseHeader(.u8)!
         var body_off: usize = 0;
         for (0..ncols) |c| {
             const dense = cols[c];
             const dt = dense.header.dtype;
             if (dense.header.flags.gpu_dirty) _ = dense.payloadConst(.u8);
-            const nc = @call(.never_inline, countColNulls, .{ dense, nrows });
+            const nc = countIpcColNulls(dense, nrows);
             body_off = std.mem.alignForward(usize, body_off, 8);
             if (nc > 0) {
                 const nbytes = (nrows + 7) / 8;
@@ -1452,145 +1605,12 @@ pub fn encodeIpcStream(session: *Session, val: Value) KError!Value {
         }
         body_len_final = body_off;
     } else {
-        @branchHint(.cold);
-        // Pre-reserve estimated body capacity to avoid repeated reallocs
-        var est_body: usize = 0;
-        for (cols) |dense| {
-            const dt = dense.header.dtype;
-            if (dt == .sym or dt == .val) {
-                est_body += (nrows + 1) * 4 + nrows * 8 + 64;
-            } else {
-                const d_bytes = if (dt == .bit) (nrows + 7) / 8 else nrows * dt.elemBytes();
-                est_body += d_bytes + 32;
-            }
-        }
-        try body.ensureTotalCapacity(alloc, est_body);
-
-        const padBody8 = struct {
-            fn run(a: std.mem.Allocator, b: *std.ArrayListUnmanaged(u8)) KError!void {
-                while (b.items.len % 8 != 0) try b.append(a, 0);
-            }
-        }.run;
-
-        for (0..ncols) |c| {
-            const dense = cols[c];
-            const dt = dense.header.dtype;
-            if (dense.header.flags.gpu_dirty) _ = dense.payloadConst(.u8);
-
-            if (dt == .sym or dt == .val) {
-                try buf_descs.append(alloc, .{ .offset = body.items.len, .length = 0 });
-                var str_bytes: std.ArrayListUnmanaged(u8) = .empty;
-                defer str_bytes.deinit(alloc);
-                try padBody8(alloc, &body);
-                const off_start = body.items.len;
-                var cur_off: i32 = 0;
-                var raw4: [4]u8 = undefined;
-                std.mem.writeInt(i32, &raw4, 0, .little);
-                try body.appendSlice(alloc, &raw4);
-
-                for (0..nrows) |r| {
-                    if (dt == .sym) {
-                        const s = session.symbols.nameOf(dense.payloadConst(.sym)[r]);
-                        try str_bytes.appendSlice(alloc, s);
-                        cur_off += @intCast(s.len);
-                    } else {
-                        const v = dense.payloadConst(.val)[r];
-                        if (v.isChar()) {
-                            try str_bytes.append(alloc, v.asChar());
-                            cur_off += 1;
-                        } else if (!v.isNil() and table_mod.isArray(v) and v.asObj().dtype == .u8) {
-                            const sd = try array_mod.ensureDense(heap, @constCast(v.asObj()));
-                            defer heap.releaseHeader(&sd.header);
-                            const bs = sd.payloadConst(.u8);
-                            try str_bytes.appendSlice(alloc, bs);
-                            cur_off += @intCast(bs.len);
-                        }
-                    }
-                    std.mem.writeInt(i32, &raw4, cur_off, .little);
-                    try body.appendSlice(alloc, &raw4);
-                }
-                const off_len = body.items.len - off_start;
-                try buf_descs.append(alloc, .{ .offset = off_start, .length = off_len });
-
-                try padBody8(alloc, &body);
-                const data_start = body.items.len;
-                try body.appendSlice(alloc, str_bytes.items);
-                try buf_descs.append(alloc, .{ .offset = data_start, .length = str_bytes.items.len });
-                try padBody8(alloc, &body);
-                node_descs[c] = .{ .length = nrows, .null_count = 0 };
-            } else {
-                const nc = @call(.never_inline, countColNulls, .{ dense, nrows });
-                try padBody8(alloc, &body);
-                if (nc > 0) {
-                    const v_start = body.items.len;
-                    const nbytes = (nrows + 7) / 8;
-                    try body.appendNTimes(alloc, 0, nbytes);
-                    @call(.never_inline, fillValidityBitmap, .{ dense, nrows, body.items[v_start .. v_start + nbytes] });
-                    try buf_descs.append(alloc, .{ .offset = v_start, .length = nbytes });
-                } else {
-                    try buf_descs.append(alloc, .{ .offset = body.items.len, .length = 0 });
-                }
-
-                try padBody8(alloc, &body);
-                const d_start = body.items.len;
-                const d_bytes = if (dt == .bit) (nrows + 7) / 8 else nrows * dt.elemBytes();
-                const src_raw = (dense.rawBytesConst() + heap_mod.dense_payload_offset)[0..d_bytes];
-                try body.appendSlice(alloc, src_raw);
-                try buf_descs.append(alloc, .{ .offset = d_start, .length = d_bytes });
-                try padBody8(alloc, &body);
-                node_descs[c] = .{ .length = nrows, .null_count = nc };
-            }
-        }
+        try buildIpcVarBody(session, cols, nrows, node_descs, &buf_descs, &body);
         body_len_final = body.items.len;
     }
 
-    // 3. Emit RecordBatch IPC Message header (top-down so every uoffset_t is strictly forward!)
-    w.reset();
-    _ = try w.appendInt(u32, 0);
+    try writeIpcRecordBatchMsg(alloc, nrows, body_len_final, node_descs, buf_descs.items, &out);
 
-    const msg2_vt = try w.writeVTable(24, &.{ 4, 6, 8, 16 });
-    try w.alignTo(8);
-    const msg2_pos = w.buf.items.len;
-    _ = try w.appendInt(i32, @intCast(@as(i64, @intCast(msg2_pos)) - @as(i64, @intCast(msg2_vt))));
-    _ = try w.appendInt(i16, 4); // V5
-    try w.buf.append(w.alloc, 3); // RecordBatch
-    try w.buf.append(w.alloc, 0);
-    const msg2_hdr_slot = try w.appendInt(u32, 0);
-    _ = try w.appendInt(u32, 0);
-    _ = try w.appendInt(i64, @intCast(body_len_final));
-
-    // RecordBatch(length: i64 @8, nodes: u32 @16, buffers: u32 @20)
-    const rb_vt = try w.writeVTable(24, &.{ 8, 16, 20 });
-    try w.alignTo(8);
-    const rb_pos = w.buf.items.len;
-    w.writeIntAt(u32, msg2_hdr_slot, @intCast(rb_pos - msg2_hdr_slot));
-    _ = try w.appendInt(i32, @intCast(@as(i64, @intCast(rb_pos)) - @as(i64, @intCast(rb_vt))));
-    _ = try w.appendInt(u32, 0);
-    _ = try w.appendInt(i64, @intCast(nrows));
-    const rb_nvec_slot = try w.appendInt(u32, 0);
-    const rb_bvec_slot = try w.appendInt(u32, 0);
-
-    while ((w.buf.items.len + 4) % 8 != 0) try w.buf.append(alloc, 0);
-    const nvec_real = w.buf.items.len;
-    w.writeIntAt(u32, rb_nvec_slot, @intCast(nvec_real - rb_nvec_slot));
-    _ = try w.appendInt(u32, @intCast(node_descs.len));
-    for (node_descs) |nd| {
-        _ = try w.appendInt(i64, @intCast(nd.length));
-        _ = try w.appendInt(i64, @intCast(nd.null_count));
-    }
-
-    while ((w.buf.items.len + 4) % 8 != 0) try w.buf.append(alloc, 0);
-    const bvec_real = w.buf.items.len;
-    w.writeIntAt(u32, rb_bvec_slot, @intCast(bvec_real - rb_bvec_slot));
-    _ = try w.appendInt(u32, @intCast(buf_descs.items.len));
-    for (buf_descs.items) |bd| {
-        _ = try w.appendInt(i64, @intCast(bd.offset));
-        _ = try w.appendInt(i64, @intCast(bd.length));
-    }
-
-    try w.finishMessage(msg2_pos, &out);
-
-    // 4. Allocate exact final DenseHeader(.u8) once and copy headers + body + 8-byte EOS directly!
     const total_bytes = out.items.len + body_len_final + 8;
     const res = try array_mod.initDense(heap, .u8, total_bytes);
     errdefer heap.release(res);
@@ -1604,7 +1624,7 @@ pub fn encodeIpcStream(session: *Session, val: Value) KError!Value {
             const v_desc = buf_descs.items[c * 2];
             const d_desc = buf_descs.items[c * 2 + 1];
             if (v_desc.length > 0) {
-                @call(.never_inline, fillValidityBitmap, .{ dense, nrows, body_dst[v_desc.offset .. v_desc.offset + v_desc.length] });
+                fillIpcValidityBitmap(dense, nrows, body_dst[v_desc.offset .. v_desc.offset + v_desc.length]);
                 const v_end = v_desc.offset + v_desc.length;
                 if (v_end < d_desc.offset) @memset(body_dst[v_end..d_desc.offset], 0);
             }

@@ -123,7 +123,7 @@ pub export fn kiwi_create(device: c_int) ?*anyopaque {
     const h = c_alloc.create(BridgeHandle) catch return null;
     const s = kiwi.Session.create(c_alloc, .{
         .pool_budget_bytes = 64 * 1024 * 1024,
-        .max_workers = 0,
+        .max_workers = 8,
         .gpu_mode = gpu_mode,
     }) catch {
         c_alloc.destroy(h);

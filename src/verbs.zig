@@ -4,6 +4,7 @@ const value_mod = @import("value.zig");
 const heap_mod = @import("heap.zig");
 const array_mod = @import("array.zig");
 const kernels = @import("kernels.zig");
+const morsel_mod = @import("morsel.zig");
 const table_mod = @import("table.zig");
 const render_mod = @import("render.zig");
 const gpu_mod = @import("gpu.zig");
@@ -506,57 +507,65 @@ fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
         if (try groupDirectFast(heap, hdr)) |dict_val| return dict_val;
         if (hdr.rank == 1) {
             switch (hdr.dtype) {
-                inline .i16, .i32, .i64, .f32, .f64, .sym => |dt| {
-                    return groupHashTyped(dt, heap, hdr);
-                },
+                .i16, .i32, .i64, .f32, .f64, .sym => return groupHashNumeric(heap, hdr),
                 else => {},
             }
         }
     }
+    return monadGroupGeneric(heap, hdr, len);
+}
 
-    // O(N) counting path using canonical scalar key
+noinline fn monadGroupGeneric(heap: *Heap, hdr: *const ObjHeader, len: usize) KError!Value {
+    // O(N) counting path using canonical scalar key (arena scratch eliminates duplicated defer edges)
+    var scratch_state = std.heap.ArenaAllocator.init(heap.backing);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
+
     var keys_list: std.ArrayListUnmanaged(Value) = .empty;
-    defer {
-        for (keys_list.items) |k| heap.release(k);
-        keys_list.deinit(heap.backing);
-    }
+    defer for (keys_list.items) |k| heap.release(k);
     var buckets: std.ArrayListUnmanaged(std.ArrayListUnmanaged(i32)) = .empty;
-    defer {
-        for (buckets.items) |*b| b.deinit(heap.backing);
-        buckets.deinit(heap.backing);
-    }
     var map: std.AutoHashMapUnmanaged(u64, usize) = .empty;
-    defer map.deinit(heap.backing);
     var str_map: std.StringHashMapUnmanaged(usize) = .empty;
-    defer str_map.deinit(heap.backing);
+
+    var prev_str_raw: u64 = 0;
+    var prev_str_bidx: usize = 0;
 
     for (0..len) |i| {
         const elem = try array_mod.getElement(heap, hdr, i);
         errdefer heap.release(elem);
         if (canonicalValueKey(elem)) |key_hash| {
-            const gop = try map.getOrPut(heap.backing, key_hash);
+            const gop = try map.getOrPut(scratch, key_hash);
             if (!gop.found_existing) {
                 const bidx = keys_list.items.len;
-                try keys_list.append(heap.backing, elem);
-                try buckets.append(heap.backing, .empty);
+                try keys_list.append(scratch, elem);
+                try buckets.append(scratch, .empty);
                 gop.value_ptr.* = bidx;
-                try buckets.items[bidx].append(heap.backing, @intCast(i));
+                try buckets.items[bidx].append(scratch, @intCast(i));
             } else {
                 heap.release(elem);
-                try buckets.items[gop.value_ptr.*].append(heap.backing, @intCast(i));
+                try buckets.items[gop.value_ptr.*].append(scratch, @intCast(i));
             }
         } else if (isArray(elem) and elem.asObj().dtype == .u8 and elem.asObj().kind == .dense_array) {
-            const bytes = @as(*const DenseHeader, @fieldParentPtr("header", elem.asObj())).payloadConst(.u8);
-            const gop = try str_map.getOrPut(heap.backing, bytes);
-            if (!gop.found_existing) {
-                const bidx = keys_list.items.len;
-                try keys_list.append(heap.backing, elem);
-                try buckets.append(heap.backing, .empty);
-                gop.value_ptr.* = bidx;
-                try buckets.items[bidx].append(heap.backing, @intCast(i));
-            } else {
+            if (elem.raw == prev_str_raw) {
                 heap.release(elem);
-                try buckets.items[gop.value_ptr.*].append(heap.backing, @intCast(i));
+                try buckets.items[prev_str_bidx].append(scratch, @intCast(i));
+            } else {
+                const bytes = @as(*const DenseHeader, @fieldParentPtr("header", elem.asObj())).payloadConst(.u8);
+                const gop = try str_map.getOrPut(scratch, bytes);
+                if (!gop.found_existing) {
+                    const bidx = keys_list.items.len;
+                    try keys_list.append(scratch, elem);
+                    try buckets.append(scratch, .empty);
+                    gop.value_ptr.* = bidx;
+                    prev_str_raw = elem.raw;
+                    prev_str_bidx = bidx;
+                    try buckets.items[bidx].append(scratch, @intCast(i));
+                } else {
+                    prev_str_raw = elem.raw;
+                    prev_str_bidx = gop.value_ptr.*;
+                    heap.release(elem);
+                    try buckets.items[prev_str_bidx].append(scratch, @intCast(i));
+                }
             }
         } else {
             var found_idx: ?usize = null;
@@ -568,12 +577,12 @@ fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
             }
             if (found_idx) |ki| {
                 heap.release(elem);
-                try buckets.items[ki].append(heap.backing, @intCast(i));
+                try buckets.items[ki].append(scratch, @intCast(i));
             } else {
                 const bidx = keys_list.items.len;
-                try keys_list.append(heap.backing, elem);
-                try buckets.append(heap.backing, .empty);
-                try buckets.items[bidx].append(heap.backing, @intCast(i));
+                try keys_list.append(scratch, elem);
+                try buckets.append(scratch, .empty);
+                try buckets.items[bidx].append(scratch, @intCast(i));
             }
         }
     }
@@ -601,7 +610,7 @@ fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
     return Value.obj(&d.header);
 }
 
-fn groupDirectFast(heap: *Heap, hdr: *const ObjHeader) KError!?Value {
+noinline fn groupDirectFast(heap: *Heap, hdr: *const ObjHeader) KError!?Value {
     return switch (hdr.dtype) {
         inline .u8, .i8 => |dt| groupDirectTyped(heap, dt, 256, hdr, true),
         inline .i32, .sym, .i64 => |dt| groupDirectTyped(heap, dt, 4096, hdr, false),
@@ -700,25 +709,24 @@ const FlatHashMapU64 = struct {
 };
 
 /// Non-generic 2-pass flat-hash counting group (1 copy for all 6 numeric/sym dtypes — saves ~12 KB in Wasm).
-fn groupHashByKeys(heap: *Heap, dt: heap_mod.DType, src_bytes: []const u8, elem_size: usize, keys: []const u64) KError!Value {
+noinline fn groupHashByKeys(heap: *Heap, dt: heap_mod.DType, src_bytes: []const u8, elem_size: usize, keys: []const u64) KError!Value {
     const len = keys.len;
-    const row_gid = heap.backing.alloc(u32, len) catch return error.OutOfMemory;
-    defer heap.backing.free(row_gid);
+    var scratch_state = std.heap.ArenaAllocator.init(heap.backing);
+    defer scratch_state.deinit();
+    const scratch = scratch_state.allocator();
 
-    var map = try FlatHashMapU64.init(heap.backing, len);
-    defer map.deinit(heap.backing);
+    const row_gid = scratch.alloc(u32, len) catch return error.OutOfMemory;
+    var map = try FlatHashMapU64.init(scratch, len);
     var counts: std.ArrayListUnmanaged(u32) = .empty;
-    defer counts.deinit(heap.backing);
     var first_idx: std.ArrayListUnmanaged(u32) = .empty;
-    defer first_idx.deinit(heap.backing);
 
     for (keys, 0..) |k, i| {
         const next_id: u32 = @intCast(counts.items.len);
-        const res = try map.getOrPut(heap.backing, k, next_id);
+        const res = try map.getOrPut(scratch, k, next_id);
         row_gid[i] = res.val;
         if (!res.found) {
-            try counts.append(heap.backing, 1);
-            try first_idx.append(heap.backing, @intCast(i));
+            try counts.append(scratch, 1);
+            try first_idx.append(scratch, @intCast(i));
         } else {
             counts.items[res.val] += 1;
         }
@@ -739,8 +747,7 @@ fn groupHashByKeys(heap: *Heap, dt: heap_mod.DType, src_bytes: []const u8, elem_
     const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals_val.asObj())).payloadMut(.val);
     @memset(vslots, Value.nil());
 
-    const bucket_ptrs = heap.backing.alloc([*]i32, n_unique) catch return error.OutOfMemory;
-    defer heap.backing.free(bucket_ptrs);
+    const bucket_ptrs = scratch.alloc([*]i32, n_unique) catch return error.OutOfMemory;
     for (0..n_unique) |g| {
         const b = try array_mod.initDense(heap, .i32, counts.items[g]);
         vslots[g] = b;
@@ -760,14 +767,81 @@ fn groupHashByKeys(heap: *Heap, dt: heap_mod.DType, src_bytes: []const u8, elem_
     return Value.obj(&d.header);
 }
 
-fn groupHashTyped(comptime dt: heap_mod.DType, heap: *Heap, hdr: *const ObjHeader) KError!Value {
+noinline fn groupHashNumeric(heap: *Heap, hdr: *const ObjHeader) KError!Value {
     const dense = try array_mod.ensureDense(heap, @constCast(hdr));
     defer heap.releaseHeader(&dense.header);
-    const src = dense.payloadConst(dt);
-    const keys = heap.backing.alloc(u64, src.len) catch return error.OutOfMemory;
+    const len = dense.len;
+    const keys = heap.backing.alloc(u64, len) catch return error.OutOfMemory;
     defer heap.backing.free(keys);
-    for (src, keys) |x, *k| k.* = canonicalUniqueBits(dt, x);
-    return groupHashByKeys(heap, dt, std.mem.sliceAsBytes(src), @sizeOf(dt.ElemType()), keys);
+    const dt = dense.header.dtype;
+    var elem_size: usize = 0;
+    switch (dt) {
+        inline .i16, .i32, .i64, .f32, .f64, .sym => |cdt| {
+            const src = dense.payloadConst(cdt);
+            for (src, keys) |x, *k| k.* = canonicalUniqueBits(cdt, x);
+            elem_size = @sizeOf(cdt.ElemType());
+        },
+        else => unreachable,
+    }
+    const src_bytes = dense.rawBytesConst()[heap_mod.dense_payload_offset .. heap_mod.dense_payload_offset + len * elem_size];
+    return groupHashByKeys(heap, dt, src_bytes, elem_size, keys);
+}
+
+noinline fn groupDirectByOffs(heap: *Heap, hdr: *const ObjHeader, min_v: i64, span: usize, len: usize) KError!Value {
+    var counts: [4096]u32 = undefined;
+    @memset(counts[0..span], 0);
+    var slot_of: [4096]u16 = undefined;
+    @memset(slot_of[0..span], 0xffff);
+    var order: [4096]u16 = undefined;
+    var n_unique: usize = 0;
+
+    var k_buf: [kernels.chunk_len]u16 = undefined;
+    var base: usize = 0;
+    while (base < len) : (base += kernels.chunk_len) {
+        const count = @min(kernels.chunk_len, len - base);
+        loadKeyOffsets(hdr, min_v, base, k_buf[0..count]);
+        for (k_buf[0..count]) |off| {
+            if (slot_of[off] == 0xffff) {
+                slot_of[off] = @intCast(n_unique);
+                order[n_unique] = off;
+                n_unique += 1;
+            }
+            counts[off] += 1;
+        }
+    }
+
+    const keys_val = try buildOrderedKeysFromOffs(heap, hdr.dtype, min_v, order[0..n_unique]);
+    errdefer heap.release(keys_val);
+
+    const vals_b = try table_mod.ValListBuilder.init(heap, n_unique);
+    errdefer vals_b.deinit();
+
+    var bucket_ptrs: [4096][*]i32 = undefined;
+    var write_pos: [4096]u32 = undefined;
+    @memset(write_pos[0..n_unique], 0);
+    for (0..n_unique) |ui| {
+        const off = order[ui];
+        const barr = try array_mod.initDense(heap, .i32, counts[off]);
+        vals_b.slots[ui] = barr;
+        bucket_ptrs[ui] = @as(*DenseHeader, @fieldParentPtr("header", barr.asObj())).payloadMut(.i32).ptr;
+    }
+
+    base = 0;
+    while (base < len) : (base += kernels.chunk_len) {
+        const count = @min(kernels.chunk_len, len - base);
+        loadKeyOffsets(hdr, min_v, base, k_buf[0..count]);
+        for (k_buf[0..count], 0..) |off, j| {
+            const ui = slot_of[off];
+            const pos = write_pos[ui];
+            bucket_ptrs[ui][pos] = @intCast(base + j);
+            write_pos[ui] = pos + 1;
+        }
+    }
+
+    const d = try heap.allocDict(keys_val, vals_b.val);
+    heap.release(keys_val);
+    vals_b.deinit();
+    return Value.obj(&d.header);
 }
 
 fn groupDirectTyped(
@@ -780,75 +854,14 @@ fn groupDirectTyped(
     const src = array_mod.contiguousSlice(dt, hdr) orelse return null;
     if (!full_byte_domain and src.len < 32) return null;
 
-    var min_v: i64 = if (full_byte_domain) (if (dt == .i8) -128 else 0) else @intCast(src[0]);
+    var min_v: i64 = if (full_byte_domain) (if (dt == .i8) -128 else 0) else 0;
     var span: usize = if (full_byte_domain) 256 else 0;
     if (!full_byte_domain) {
-        var max_v: i64 = min_v;
-        for (src[1..]) |x| {
-            const xi: i64 = @intCast(x);
-            if (xi < min_v) min_v = xi;
-            if (xi > max_v) max_v = xi;
-        }
-        const diff_ov = @subWithOverflow(max_v, min_v);
-        if (diff_ov[1] != 0 or diff_ov[0] < 0 or diff_ov[0] >= @as(i64, max_span)) return null;
-        span = @intCast(diff_ov[0] + 1);
+        const ms = minMaxSpanSimd(dt.ElemType(), src, max_span) orelse return null;
+        min_v = ms.min_v;
+        span = ms.span;
     }
-
-    var counts: [max_span]u32 = undefined;
-    @memset(counts[0..span], 0);
-    var slot_of: [max_span]u16 = undefined;
-    @memset(slot_of[0..span], 0xffff);
-    var order: [max_span]u16 = undefined;
-    var n_unique: usize = 0;
-
-    for (src) |x| {
-        const off: usize = if (full_byte_domain)
-            (if (dt == .i8) @as(usize, @intCast(@as(i32, x) + 128)) else @as(usize, x))
-        else
-            @intCast(@as(i64, x) - min_v);
-        if (slot_of[off] == 0xffff) {
-            slot_of[off] = @intCast(n_unique);
-            order[n_unique] = @intCast(off);
-            n_unique += 1;
-        }
-        counts[off] += 1;
-    }
-
-    const keys_val = try array_mod.initDense(heap, dt, n_unique);
-    errdefer heap.release(keys_val);
-    const kdst = @as(*DenseHeader, @fieldParentPtr("header", keys_val.asObj())).payloadMut(dt);
-    for (0..n_unique) |ui| {
-        kdst[ui] = @intCast(min_v + @as(i64, order[ui]));
-    }
-
-    const vals_b = try table_mod.ValListBuilder.init(heap, n_unique);
-    errdefer vals_b.deinit();
-
-    var bucket_ptrs: [max_span][*]i32 = undefined;
-    var write_pos: [max_span]u32 = undefined;
-    @memset(write_pos[0..n_unique], 0);
-    for (0..n_unique) |ui| {
-        const off = order[ui];
-        const barr = try array_mod.initDense(heap, .i32, counts[off]);
-        vals_b.slots[ui] = barr;
-        bucket_ptrs[ui] = @as(*DenseHeader, @fieldParentPtr("header", barr.asObj())).payloadMut(.i32).ptr;
-    }
-
-    for (src, 0..) |x, i| {
-        const off: usize = if (full_byte_domain)
-            (if (dt == .i8) @as(usize, @intCast(@as(i32, x) + 128)) else @as(usize, x))
-        else
-            @intCast(@as(i64, x) - min_v);
-        const ui = slot_of[off];
-        const pos = write_pos[ui];
-        bucket_ptrs[ui][pos] = @intCast(i);
-        write_pos[ui] = pos + 1;
-    }
-
-    const d = try heap.allocDict(keys_val, vals_b.val);
-    heap.release(keys_val);
-    vals_b.deinit();
-    return Value.obj(&d.header);
+    return try groupDirectByOffs(heap, hdr, min_v, span, src.len);
 }
 
 // ---------------------------------------------------------------------------
@@ -861,7 +874,7 @@ pub const GroupAggOp = enum(u8) {
     max,
 };
 
-fn packTightInts(heap: *Heap, vals: []const i64) KError!Value {
+noinline fn packTightInts(heap: *Heap, vals: []const i64) KError!Value {
     if (vals.len == 0) return array_mod.initDense(heap, .val, 0);
     var min_v: i64 = vals[0];
     var max_v: i64 = vals[0];
@@ -893,7 +906,7 @@ fn packTightInts(heap: *Heap, vals: []const i64) KError!Value {
     return out;
 }
 
-fn packFloatResults(heap: *Heap, out_dt: DType, vals: []const f64) KError!Value {
+noinline fn packFloatResults(heap: *Heap, out_dt: DType, vals: []const f64) KError!Value {
     if (out_dt == .f32) {
         const out = try array_mod.initDense(heap, .f32, vals.len);
         const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.f32);
@@ -906,175 +919,272 @@ fn packFloatResults(heap: *Heap, out_dt: DType, vals: []const f64) KError!Value 
     return out;
 }
 
-fn groupCountDirect(
-    heap: *Heap,
-    comptime dt: DType,
-    comptime max_span: usize,
-    hdr: *const ObjHeader,
-    comptime full_byte_domain: bool,
-) KError!?Value {
-    const src = array_mod.contiguousSlice(dt, hdr) orelse return null;
-    if (src.len == 0) return null;
-
-    var min_v: i64 = if (full_byte_domain) (if (dt == .i8) -128 else 0) else @intCast(src[0]);
-    var span: usize = if (full_byte_domain) 256 else 0;
-    if (!full_byte_domain) {
-        var max_v: i64 = min_v;
-        for (src[1..]) |x| {
-            const xi: i64 = @intCast(x);
-            if (xi < min_v) min_v = xi;
-            if (xi > max_v) max_v = xi;
+noinline fn sortGroupOrder(order: []u16, first_pos: []const u32) void {
+    var i: usize = 1;
+    while (i < order.len) : (i += 1) {
+        const key = order[i];
+        const key_pos = first_pos[key];
+        var j = i;
+        while (j > 0 and first_pos[order[j - 1]] > key_pos) : (j -= 1) {
+            order[j] = order[j - 1];
         }
-        const diff_ov = @subWithOverflow(max_v, min_v);
-        if (diff_ov[1] != 0 or diff_ov[0] < 0 or diff_ov[0] >= @as(i64, max_span)) return null;
-        span = @intCast(diff_ov[0] + 1);
+        order[j] = key;
     }
+}
 
-    var slot_of: [max_span]u16 = undefined;
+noinline fn countDirectRange(
+    comptime T: type,
+    src: []const T,
+    min_v: i64,
+    span: usize,
+    start: usize,
+    end: usize,
+    wc: []u64,
+    wf: []u32,
+) void {
+    if ((comptime T != u32) and span <= 64) {
+        var c0: [64]u64 = @splat(0);
+        var c1: [64]u64 = @splat(0);
+        var c2: [64]u64 = @splat(0);
+        var c3: [64]u64 = @splat(0);
+        var seen: u64 = 0;
+        var i = start;
+        while (i + 4 <= end) : (i += 4) {
+            const o0: usize = @intCast(@as(i64, src[i]) - min_v);
+            const o1: usize = @intCast(@as(i64, src[i + 1]) - min_v);
+            const o2: usize = @intCast(@as(i64, src[i + 2]) - min_v);
+            const o3: usize = @intCast(@as(i64, src[i + 3]) - min_v);
+            c0[o0] += 1;
+            c1[o1] += 1;
+            c2[o2] += 1;
+            c3[o3] += 1;
+            const m = (@as(u64, 1) << @intCast(o0)) | (@as(u64, 1) << @intCast(o1)) | (@as(u64, 1) << @intCast(o2)) | (@as(u64, 1) << @intCast(o3));
+            if ((seen & m) != m) {
+                @branchHint(.unlikely);
+                const offs = [4]usize{ o0, o1, o2, o3 };
+                for (offs, 0..) |o, lane| {
+                    const bit = @as(u64, 1) << @intCast(o);
+                    if ((seen & bit) == 0) {
+                        seen |= bit;
+                        const pos: u32 = @intCast(i + lane);
+                        if (pos < wf[o]) wf[o] = pos;
+                    }
+                }
+            }
+        }
+        while (i < end) : (i += 1) {
+            const o: usize = @intCast(@as(i64, src[i]) - min_v);
+            c0[o] += 1;
+            const bit = @as(u64, 1) << @intCast(o);
+            if ((seen & bit) == 0) {
+                seen |= bit;
+                const pos: u32 = @intCast(i);
+                if (pos < wf[o]) wf[o] = pos;
+            }
+        }
+        for (0..span) |s| wc[s] += c0[s] + c1[s] + c2[s] + c3[s];
+        return;
+    }
+    var seen: [64]u64 = @splat(0);
+    var i = start;
+    while (i < end) : (i += 1) {
+        const o: usize = @intCast(@as(i64, src[i]) - min_v);
+        wc[o] += 1;
+        const bit = @as(u64, 1) << @intCast(o & 63);
+        if ((seen[o >> 6] & bit) == 0) {
+            @branchHint(.unlikely);
+            seen[o >> 6] |= bit;
+            const pos: u32 = @intCast(i);
+            if (pos < wf[o]) wf[o] = pos;
+        }
+    }
+}
+
+noinline fn sumF64DirectRange(
+    comptime T: type,
+    k_src: []const T,
+    v_src: []const f64,
+    min_v: i64,
+    span: usize,
+    start: usize,
+    end: usize,
+    wa: []f64,
+    wf: []u32,
+) void {
+    if ((comptime T != u32) and span <= 64) {
+        var s0: [64]f64 = @splat(0.0);
+        var s1: [64]f64 = @splat(0.0);
+        var s2: [64]f64 = @splat(0.0);
+        var s3: [64]f64 = @splat(0.0);
+        var seen: u64 = 0;
+        var i = start;
+        while (i + 4 <= end) : (i += 4) {
+            const o0: usize = @intCast(@as(i64, k_src[i]) - min_v);
+            const o1: usize = @intCast(@as(i64, k_src[i + 1]) - min_v);
+            const o2: usize = @intCast(@as(i64, k_src[i + 2]) - min_v);
+            const o3: usize = @intCast(@as(i64, k_src[i + 3]) - min_v);
+            s0[o0] += v_src[i];
+            s1[o1] += v_src[i + 1];
+            s2[o2] += v_src[i + 2];
+            s3[o3] += v_src[i + 3];
+            const m = (@as(u64, 1) << @intCast(o0)) | (@as(u64, 1) << @intCast(o1)) | (@as(u64, 1) << @intCast(o2)) | (@as(u64, 1) << @intCast(o3));
+            if ((seen & m) != m) {
+                @branchHint(.unlikely);
+                const offs = [4]usize{ o0, o1, o2, o3 };
+                for (offs, 0..) |o, lane| {
+                    const bit = @as(u64, 1) << @intCast(o);
+                    if ((seen & bit) == 0) {
+                        seen |= bit;
+                        const pos: u32 = @intCast(i + lane);
+                        if (pos < wf[o]) wf[o] = pos;
+                    }
+                }
+            }
+        }
+        while (i < end) : (i += 1) {
+            const o: usize = @intCast(@as(i64, k_src[i]) - min_v);
+            s0[o] += v_src[i];
+            const bit = @as(u64, 1) << @intCast(o);
+            if ((seen & bit) == 0) {
+                seen |= bit;
+                const pos: u32 = @intCast(i);
+                if (pos < wf[o]) wf[o] = pos;
+            }
+        }
+        for (0..span) |s| wa[s] += (s0[s] + s1[s]) + (s2[s] + s3[s]);
+        return;
+    }
+    var seen: [64]u64 = @splat(0);
+    var i = start;
+    while (i < end) : (i += 1) {
+        const o: usize = @intCast(@as(i64, k_src[i]) - min_v);
+        wa[o] += v_src[i];
+        const bit = @as(u64, 1) << @intCast(o & 63);
+        if ((seen[o >> 6] & bit) == 0) {
+            @branchHint(.unlikely);
+            seen[o >> 6] |= bit;
+            const pos: u32 = @intCast(i);
+            if (pos < wf[o]) wf[o] = pos;
+        }
+    }
+}
+
+fn minMaxSpanSimd(comptime T: type, src: []const T, comptime max_span: usize) ?struct { min_v: i64, span: usize } {
+    var lo: T = src[0];
+    var hi: T = src[0];
+    var i: usize = 1;
+    if (comptime (T == i32 or T == i64)) {
+        if (src.len >= 16) {
+            const V4 = @Vector(4, T);
+            var vlo: V4 = src[0..4].*;
+            var vhi: V4 = vlo;
+            i = 4;
+            while (i + 4 <= src.len) : (i += 4) {
+                const v: V4 = src[i..][0..4].*;
+                vlo = @min(vlo, v);
+                vhi = @max(vhi, v);
+            }
+            lo = @reduce(.Min, vlo);
+            hi = @reduce(.Max, vhi);
+        }
+    }
+    while (i < src.len) : (i += 1) {
+        if (src[i] < lo) lo = src[i];
+        if (src[i] > hi) hi = src[i];
+    }
+    const min_v: i64 = @intCast(lo);
+    const max_v: i64 = @intCast(hi);
+    const diff_ov = @subWithOverflow(max_v, min_v);
+    if (diff_ov[1] != 0 or diff_ov[0] < 0 or diff_ov[0] >= @as(i64, max_span)) return null;
+    return .{ .min_v = min_v, .span = @intCast(diff_ov[0] + 1) };
+}
+
+noinline fn loadKeyOffsets(kh: *const ObjHeader, min_v: i64, base: usize, dst: []u16) void {
+    switch (kh.dtype) {
+        .i8 => {
+            const s = array_mod.contiguousSlice(.i8, kh).?[base .. base + dst.len];
+            for (s, dst) |x, *d| d.* = @intCast(@as(i32, x) + 128);
+        },
+        .u8 => {
+            const s = array_mod.contiguousSlice(.u8, kh).?[base .. base + dst.len];
+            for (s, dst) |x, *d| d.* = x;
+        },
+        inline .i16, .i32, .sym, .i64 => |dt| {
+            const s = array_mod.contiguousSlice(dt, kh).?[base .. base + dst.len];
+            for (s, dst) |x, *d| d.* = @intCast(@as(i64, x) - min_v);
+        },
+        else => unreachable,
+    }
+}
+
+noinline fn buildOrderedKeysFromOffs(heap: *Heap, dt: DType, min_v: i64, order: []const u16) KError!Value {
+    const n = order.len;
+    return switch (dt) {
+        inline .i8, .u8, .i16, .i32, .sym, .i64 => |cdt| blk: {
+            const keys_val = try array_mod.initDense(heap, cdt, n);
+            const kdst = @as(*DenseHeader, @fieldParentPtr("header", keys_val.asObj())).payloadMut(cdt);
+            for (0..n) |ui| kdst[ui] = @intCast(min_v + @as(i64, order[ui]));
+            break :blk keys_val;
+        },
+        else => unreachable,
+    };
+}
+
+noinline fn groupCountDirectSerial(heap: *Heap, kh: *const ObjHeader, min_v: i64, span: usize, len: usize) KError!Value {
+    var slot_of: [4096]u16 = undefined;
     @memset(slot_of[0..span], 0xffff);
-    var order: [max_span]u16 = undefined;
-    var counts: [max_span]i64 = undefined;
+    var order: [4096]u16 = undefined;
+    var counts: [4096]i64 = undefined;
     var n_unique: usize = 0;
 
-    for (src) |x| {
-        const off: usize = if (full_byte_domain)
-            (if (dt == .i8) @as(usize, @intCast(@as(i32, x) + 128)) else @as(usize, x))
-        else
-            @intCast(@as(i64, x) - min_v);
-        var slot = slot_of[off];
-        if (slot == 0xffff) {
-            slot = @intCast(n_unique);
-            slot_of[off] = slot;
-            order[n_unique] = @intCast(off);
-            counts[slot] = 1;
-            n_unique += 1;
-        } else {
-            counts[slot] += 1;
+    var k_buf: [kernels.chunk_len]u16 = undefined;
+    var base: usize = 0;
+    while (base < len) : (base += kernels.chunk_len) {
+        const count = @min(kernels.chunk_len, len - base);
+        loadKeyOffsets(kh, min_v, base, k_buf[0..count]);
+        for (k_buf[0..count]) |off| {
+            var slot = slot_of[off];
+            if (slot == 0xffff) {
+                slot = @intCast(n_unique);
+                slot_of[off] = slot;
+                order[n_unique] = off;
+                counts[slot] = 1;
+                n_unique += 1;
+            } else {
+                counts[slot] += 1;
+            }
         }
     }
 
-    const keys_val = try array_mod.initDense(heap, dt, n_unique);
+    const keys_val = try buildOrderedKeysFromOffs(heap, kh.dtype, min_v, order[0..n_unique]);
     defer heap.release(keys_val);
-    const kdst = @as(*DenseHeader, @fieldParentPtr("header", keys_val.asObj())).payloadMut(dt);
-    for (0..n_unique) |ui| {
-        kdst[ui] = @intCast(min_v + @as(i64, order[ui]));
-    }
     const vals_val = try packTightInts(heap, counts[0..n_unique]);
     defer heap.release(vals_val);
     const d = try heap.allocDict(keys_val, vals_val);
     return Value.obj(&d.header);
 }
 
-fn groupCountStrings(vm: *Vm, hdr: *const ObjHeader) KError!?Value {
-    if (hdr.kind != .dense_array or hdr.dtype != .val) return null;
-    const d: *const DenseHeader = @fieldParentPtr("header", hdr);
-    const items = d.payloadConst(.val);
-    if (items.len == 0) return null;
-    for (items) |it| {
-        if (!isArray(it) or it.asObj().dtype != .u8 or it.asObj().kind != .dense_array) return null;
-    }
-
-    const heap = vm.heap;
-    const alloc = vm.allocator;
-    var map: std.StringHashMapUnmanaged(u32) = .empty;
-    defer map.deinit(alloc);
-    var keys_list: std.ArrayListUnmanaged(Value) = .empty;
-    defer keys_list.deinit(alloc);
-    var counts: std.ArrayListUnmanaged(i64) = .empty;
-    defer counts.deinit(alloc);
-
-    for (items) |it| {
-        const sd: *const DenseHeader = @fieldParentPtr("header", it.asObj());
-        const bytes = sd.payloadConst(.u8);
-        const gop = try map.getOrPut(alloc, bytes);
-        if (!gop.found_existing) {
-            gop.value_ptr.* = @intCast(keys_list.items.len);
-            try keys_list.append(alloc, it);
-            try counts.append(alloc, 1);
-        } else {
-            counts.items[gop.value_ptr.*] += 1;
-        }
-    }
-
-    const keys_val = try array_mod.initDense(heap, .val, keys_list.items.len);
-    defer heap.release(keys_val);
-    const kslots = @as(*DenseHeader, @fieldParentPtr("header", keys_val.asObj())).payloadMut(.val);
-    for (keys_list.items, kslots) |kv, *dst| dst.* = heap.retain(kv);
-
-    const vals_val = try packTightInts(heap, counts.items);
-    defer heap.release(vals_val);
-    const dict = try heap.allocDict(keys_val, vals_val);
-    return Value.obj(&dict.header);
-}
-
-/// Fused single-pass `#' =k` (grouped count / frequency histogram with O(G) memory).
-pub fn tryGroupedCount(vm: *Vm, k_val: Value) KError!?Value {
-    if (!isArray(k_val)) return null;
-    const kh = k_val.asObj();
-    if (kh.rank != 1 or array_mod.arrayLen(kh) == 0) return null;
-    const heap = vm.heap;
-
-    return switch (kh.dtype) {
-        .i8 => groupCountDirect(heap, .i8, 256, kh, true),
-        .u8 => groupCountDirect(heap, .u8, 256, kh, true),
-        .i16 => groupCountDirect(heap, .i16, 4096, kh, false),
-        .i32 => groupCountDirect(heap, .i32, 4096, kh, false),
-        .sym => groupCountDirect(heap, .sym, 4096, kh, false),
-        .i64 => groupCountDirect(heap, .i64, 4096, kh, false),
-        .val => groupCountStrings(vm, kh),
-        else => null,
-    };
-}
-
-fn groupAggDirect(
-    heap: *Heap,
-    comptime dt: DType,
-    comptime max_span: usize,
-    comptime full_byte_domain: bool,
-    comptime op: GroupAggOp,
-    kh: *const ObjHeader,
-    vh: *const ObjHeader,
-) KError!?Value {
-    const k_src = array_mod.contiguousSlice(dt, kh) orelse return null;
-    const len = k_src.len;
-    if (len == 0) return null;
-
-    var min_v: i64 = if (full_byte_domain) (if (dt == .i8) -128 else 0) else @intCast(k_src[0]);
-    var span: usize = if (full_byte_domain) 256 else 0;
-    if (!full_byte_domain) {
-        var max_v: i64 = min_v;
-        for (k_src[1..]) |x| {
-            const xi: i64 = @intCast(x);
-            if (xi < min_v) min_v = xi;
-            if (xi > max_v) max_v = xi;
-        }
-        const diff_ov = @subWithOverflow(max_v, min_v);
-        if (diff_ov[1] != 0 or diff_ov[0] < 0 or diff_ov[0] >= @as(i64, max_span)) return null;
-        span = @intCast(diff_ov[0] + 1);
-    }
-
-    var slot_of: [max_span]u16 = undefined;
+noinline fn groupAggDirectSerial(heap: *Heap, op: GroupAggOp, kh: *const ObjHeader, vh: *const ObjHeader, min_v: i64, span: usize, len: usize) KError!Value {
+    var slot_of: [4096]u16 = undefined;
     @memset(slot_of[0..span], 0xffff);
-    var order: [max_span]u16 = undefined;
+    var order: [4096]u16 = undefined;
     var n_unique: usize = 0;
+    var k_buf: [kernels.chunk_len]u16 = undefined;
 
     if (vh.dtype.isFloat()) {
-        var acc: [max_span]f64 = undefined;
+        var acc: [4096]f64 = undefined;
         var v_buf: [kernels.chunk_len]f64 = undefined;
         var base: usize = 0;
         while (base < len) : (base += kernels.chunk_len) {
             const count = @min(kernels.chunk_len, len - base);
+            loadKeyOffsets(kh, min_v, base, k_buf[0..count]);
             kernels.loadChunk(f64, vh, base, v_buf[0..count]);
-            for (k_src[base .. base + count], v_buf[0..count]) |kx, vx| {
-                const off: usize = if (full_byte_domain)
-                    (if (dt == .i8) @as(usize, @intCast(@as(i32, kx) + 128)) else @as(usize, kx))
-                else
-                    @intCast(@as(i64, kx) - min_v);
+            for (k_buf[0..count], v_buf[0..count]) |off, vx| {
                 var slot = slot_of[off];
                 if (slot == 0xffff) {
                     slot = @intCast(n_unique);
                     slot_of[off] = slot;
-                    order[n_unique] = @intCast(off);
+                    order[n_unique] = off;
                     acc[slot] = vx;
                     n_unique += 1;
                 } else {
@@ -1086,39 +1196,34 @@ fn groupAggDirect(
                 }
             }
         }
-        const keys_val = try array_mod.initDense(heap, dt, n_unique);
+        const keys_val = try buildOrderedKeysFromOffs(heap, kh.dtype, min_v, order[0..n_unique]);
         defer heap.release(keys_val);
-        const kdst = @as(*DenseHeader, @fieldParentPtr("header", keys_val.asObj())).payloadMut(dt);
-        for (0..n_unique) |ui| kdst[ui] = @intCast(min_v + @as(i64, order[ui]));
         const vals_val = try packFloatResults(heap, vh.dtype, acc[0..n_unique]);
         defer heap.release(vals_val);
         const d = try heap.allocDict(keys_val, vals_val);
         return Value.obj(&d.header);
     }
 
-    var acc: [max_span]i64 = undefined;
+    var acc: [4096]i64 = undefined;
     if (op == .sum) @memset(acc[0..span], 0);
     var v_buf: [kernels.chunk_len]i64 = undefined;
     const can_overflow = (op == .sum and vh.dtype == .i64);
     var base: usize = 0;
     while (base < len) : (base += kernels.chunk_len) {
         const count = @min(kernels.chunk_len, len - base);
+        loadKeyOffsets(kh, min_v, base, k_buf[0..count]);
         kernels.loadChunk(i64, vh, base, v_buf[0..count]);
-        for (k_src[base .. base + count], v_buf[0..count]) |kx, vx| {
-            const off: usize = if (full_byte_domain)
-                (if (dt == .i8) @as(usize, @intCast(@as(i32, kx) + 128)) else @as(usize, kx))
-            else
-                @intCast(@as(i64, kx) - min_v);
+        for (k_buf[0..count], v_buf[0..count]) |off, vx| {
             if (op == .sum and !can_overflow) {
                 if (slot_of[off] == 0xffff) {
                     slot_of[off] = @intCast(n_unique);
-                    order[n_unique] = @intCast(off);
+                    order[n_unique] = off;
                     n_unique += 1;
                 }
                 acc[off] += vx;
             } else if (slot_of[off] == 0xffff) {
                 slot_of[off] = @intCast(n_unique);
-                order[n_unique] = @intCast(off);
+                order[n_unique] = off;
                 acc[off] = vx;
                 n_unique += 1;
             } else {
@@ -1135,50 +1240,247 @@ fn groupAggDirect(
         }
     }
 
-    var out_vals: [max_span]i64 = undefined;
+    var out_vals: [4096]i64 = undefined;
     for (0..n_unique) |ui| out_vals[ui] = acc[order[ui]];
 
-    const keys_val = try array_mod.initDense(heap, dt, n_unique);
+    const keys_val = try buildOrderedKeysFromOffs(heap, kh.dtype, min_v, order[0..n_unique]);
     defer heap.release(keys_val);
-    const kdst = @as(*DenseHeader, @fieldParentPtr("header", keys_val.asObj())).payloadMut(dt);
-    for (0..n_unique) |ui| kdst[ui] = @intCast(min_v + @as(i64, order[ui]));
     const vals_val = try packTightInts(heap, out_vals[0..n_unique]);
     defer heap.release(vals_val);
     const d = try heap.allocDict(keys_val, vals_val);
     return Value.obj(&d.header);
 }
 
-fn groupAggStrings(vm: *Vm, comptime op: GroupAggOp, kh: *const ObjHeader, vh: *const ObjHeader) KError!?Value {
-    if (kh.kind != .dense_array or kh.dtype != .val) return null;
-    const kd: *const DenseHeader = @fieldParentPtr("header", kh);
-    const items = kd.payloadConst(.val);
-    const len = items.len;
-    if (len == 0) return null;
-    for (items) |it| {
-        if (!isArray(it) or it.asObj().dtype != .u8 or it.asObj().kind != .dense_array) return null;
+noinline fn finishParallelGroupCount(
+    heap: *Heap,
+    dt: DType,
+    min_v: i64,
+    span: usize,
+    used: usize,
+    w_counts: []const u64,
+    w_first: []const u32,
+) KError!Value {
+    var first_pos: [4096]u32 = undefined;
+    var total_counts: [4096]u64 = undefined;
+    var order: [4096]u16 = undefined;
+    var n_unique: usize = 0;
+    for (0..span) |s| {
+        var cnt: u64 = 0;
+        var fp: u32 = std.math.maxInt(u32);
+        for (0..used) |w| {
+            cnt += w_counts[w * span + s];
+            const wfp = w_first[w * span + s];
+            if (wfp < fp) fp = wfp;
+        }
+        first_pos[s] = fp;
+        total_counts[s] = cnt;
+        if (fp != std.math.maxInt(u32)) {
+            order[n_unique] = @intCast(s);
+            n_unique += 1;
+        }
+    }
+    sortGroupOrder(order[0..n_unique], first_pos[0..span]);
+    var counts: [4096]i64 = undefined;
+    for (0..n_unique) |ui| counts[ui] = @intCast(total_counts[order[ui]]);
+    const keys_val = try buildOrderedKeysFromOffs(heap, dt, min_v, order[0..n_unique]);
+    defer heap.release(keys_val);
+    const vals_val = try packTightInts(heap, counts[0..n_unique]);
+    defer heap.release(vals_val);
+    const d = try heap.allocDict(keys_val, vals_val);
+    return Value.obj(&d.header);
+}
+
+noinline fn finishParallelGroupSumF64(
+    heap: *Heap,
+    dt: DType,
+    min_v: i64,
+    span: usize,
+    used: usize,
+    w_acc: []const f64,
+    w_first: []const u32,
+) KError!Value {
+    var first_pos: [4096]u32 = undefined;
+    var total_acc: [4096]f64 = undefined;
+    var order: [4096]u16 = undefined;
+    var n_unique: usize = 0;
+    for (0..span) |s| {
+        var sum_v: f64 = 0.0;
+        var fp: u32 = std.math.maxInt(u32);
+        for (0..used) |w| {
+            sum_v += w_acc[w * span + s];
+            const wfp = w_first[w * span + s];
+            if (wfp < fp) fp = wfp;
+        }
+        first_pos[s] = fp;
+        total_acc[s] = sum_v;
+        if (fp != std.math.maxInt(u32)) {
+            order[n_unique] = @intCast(s);
+            n_unique += 1;
+        }
+    }
+    sortGroupOrder(order[0..n_unique], first_pos[0..span]);
+    var out_acc: [4096]f64 = undefined;
+    for (0..n_unique) |ui| out_acc[ui] = total_acc[order[ui]];
+    const keys_val = try buildOrderedKeysFromOffs(heap, dt, min_v, order[0..n_unique]);
+    defer heap.release(keys_val);
+    const vals_val = try packFloatResults(heap, .f64, out_acc[0..n_unique]);
+    defer heap.release(vals_val);
+    const d = try heap.allocDict(keys_val, vals_val);
+    return Value.obj(&d.header);
+}
+
+fn groupCountDirect(
+    vm: *Vm,
+    comptime dt: DType,
+    comptime max_span: usize,
+    hdr: *const ObjHeader,
+    comptime full_byte_domain: bool,
+) KError!?Value {
+    const heap = vm.heap;
+    const src = array_mod.contiguousSlice(dt, hdr) orelse return null;
+    if (src.len == 0) return null;
+
+    var min_v: i64 = if (full_byte_domain) (if (dt == .i8) -128 else 0) else 0;
+    var span: usize = if (full_byte_domain) 256 else 0;
+    if (!full_byte_domain) {
+        const ms = minMaxSpanSimd(dt.ElemType(), src, max_span) orelse return null;
+        min_v = ms.min_v;
+        span = ms.span;
     }
 
-    const heap = vm.heap;
-    const alloc = vm.allocator;
-    var map: std.StringHashMapUnmanaged(u32) = .empty;
-    defer map.deinit(alloc);
-    var keys_list: std.ArrayListUnmanaged(Value) = .empty;
-    defer keys_list.deinit(alloc);
+    // Fast 4-bank / MorselPool path for wide integer keys (native only; Wasm uses compact serial path)
+    if (comptime (morsel_mod.supported and !full_byte_domain and (dt == .i32 or dt == .i64))) {
+        if (src.len >= 4096 and src.len <= std.math.maxInt(u32)) {
+            const use_par = (comptime morsel_mod.supported) and vm.pool != null and src.len >= kernels.parallel_min_len;
+            const nw: usize = if (use_par) morsel_mod.max_workers else 1;
+            const w_counts = heap.backing.alloc(u64, nw * span) catch return error.OutOfMemory;
+            defer heap.backing.free(w_counts);
+            const w_first = heap.backing.alloc(u32, nw * span) catch return error.OutOfMemory;
+            defer heap.backing.free(w_first);
+            @memset(w_counts, 0);
+            @memset(w_first, std.math.maxInt(u32));
 
-    if (vh.dtype.isFloat()) {
+            var used: usize = 1;
+            if (use_par) {
+                const Ctx = struct { src: []const dt.ElemType(), min_v: i64, span: usize, w_counts: []u64, w_first: []u32 };
+                const worker = struct {
+                    fn run(ctx: Ctx, w: usize, r: morsel_mod.Range) void {
+                        countDirectRange(dt.ElemType(), ctx.src, ctx.min_v, ctx.span, r.start, r.end, ctx.w_counts[w * ctx.span .. (w + 1) * ctx.span], ctx.w_first[w * ctx.span .. (w + 1) * ctx.span]);
+                    }
+                }.run;
+                used = vm.pool.?.run(src.len, 65_536, 8, Ctx{ .src = src, .min_v = min_v, .span = span, .w_counts = w_counts, .w_first = w_first }, worker);
+            } else {
+                countDirectRange(dt.ElemType(), src, min_v, span, 0, src.len, w_counts[0..span], w_first[0..span]);
+            }
+            return try finishParallelGroupCount(heap, dt, min_v, span, used, w_counts, w_first);
+        }
+    }
+
+    return try groupCountDirectSerial(heap, hdr, min_v, span, src.len);
+}
+
+noinline fn canonicalKeyBits(hdr: *const ObjHeader, idx: usize) ?u64 {
+    return switch (hdr.dtype) {
+        .i16 => @bitCast(@as(i64, array_mod.contiguousSlice(.i16, hdr).?[idx])),
+        .i32 => @bitCast(@as(i64, array_mod.contiguousSlice(.i32, hdr).?[idx])),
+        .i64 => @bitCast(array_mod.contiguousSlice(.i64, hdr).?[idx]),
+        .sym => array_mod.contiguousSlice(.sym, hdr).?[idx],
+        .f32 => blk: {
+            const f = array_mod.contiguousSlice(.f32, hdr).?[idx];
+            if (std.math.isNan(f)) break :blk @as(u64, 0x7fc0_0000);
+            if (f == 0.0) break :blk @as(u64, 0);
+            break :blk @as(u64, @as(u32, @bitCast(f)));
+        },
+        .f64 => blk: {
+            const f = array_mod.contiguousSlice(.f64, hdr).?[idx];
+            if (std.math.isNan(f)) break :blk @as(u64, 0x7ff8_0000_0000_0000);
+            if (f == 0.0) break :blk @as(u64, 0);
+            break :blk @bitCast(f);
+        },
+        else => null,
+    };
+}
+
+noinline fn buildTypedKeysFromIndices(heap: *Heap, kh: *const ObjHeader, first_indices: []const u32) KError!Value {
+    const n = first_indices.len;
+    return switch (kh.dtype) {
+        inline .i16, .i32, .i64, .sym, .f32, .f64 => |dt| blk: {
+            const src = array_mod.contiguousSlice(dt, kh).?;
+            const out = try array_mod.initDense(heap, dt, n);
+            const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(dt);
+            for (first_indices, dst) |fi, *d| d.* = src[fi];
+            break :blk out;
+        },
+        else => unreachable,
+    };
+}
+
+noinline fn groupCountHash(vm: *Vm, kh: *const ObjHeader) KError!?Value {
+    if (kh.kind != .dense_array) return null;
+    switch (kh.dtype) {
+        .i16, .i32, .i64, .sym, .f32, .f64 => {},
+        else => return null,
+    }
+    const len = array_mod.arrayLen(kh);
+    if (len == 0 or len > std.math.maxInt(u32)) return null;
+
+    var scratch_state = std.heap.ArenaAllocator.init(vm.allocator);
+    defer scratch_state.deinit();
+    const alloc = scratch_state.allocator();
+    var map: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    var first_idx: std.ArrayListUnmanaged(u32) = .empty;
+    var counts: std.ArrayListUnmanaged(i64) = .empty;
+
+    for (0..len) |i| {
+        const key = canonicalKeyBits(kh, i) orelse return null;
+        const gop = try map.getOrPut(alloc, key);
+        if (!gop.found_existing) {
+            gop.value_ptr.* = @intCast(first_idx.items.len);
+            try first_idx.append(alloc, @intCast(i));
+            try counts.append(alloc, 1);
+        } else {
+            counts.items[gop.value_ptr.*] += 1;
+        }
+    }
+
+    const keys_val = try buildTypedKeysFromIndices(vm.heap, kh, first_idx.items);
+    defer vm.heap.release(keys_val);
+    const vals_val = try packTightInts(vm.heap, counts.items);
+    defer vm.heap.release(vals_val);
+    const d = try vm.heap.allocDict(keys_val, vals_val);
+    return Value.obj(&d.header);
+}
+
+noinline fn groupAggHash(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh: *const ObjHeader) KError!?Value {
+    if (kh.kind != .dense_array) return null;
+    switch (kh.dtype) {
+        .i16, .i32, .i64, .sym, .f32, .f64 => {},
+        else => return null,
+    }
+    const len = array_mod.arrayLen(kh);
+    if (len == 0 or len > std.math.maxInt(u32)) return null;
+
+    var scratch_state = std.heap.ArenaAllocator.init(vm.allocator);
+    defer scratch_state.deinit();
+    const alloc = scratch_state.allocator();
+    var map: std.AutoHashMapUnmanaged(u64, u32) = .empty;
+    var first_idx: std.ArrayListUnmanaged(u32) = .empty;
+
+    const vals_val: Value = if (vh.dtype.isFloat()) blk: {
         var acc: std.ArrayListUnmanaged(f64) = .empty;
-        defer acc.deinit(alloc);
         var v_buf: [kernels.chunk_len]f64 = undefined;
         var base: usize = 0;
         while (base < len) : (base += kernels.chunk_len) {
             const count = @min(kernels.chunk_len, len - base);
             kernels.loadChunk(f64, vh, base, v_buf[0..count]);
-            for (items[base .. base + count], v_buf[0..count]) |it, vx| {
-                const sd: *const DenseHeader = @fieldParentPtr("header", it.asObj());
-                const gop = try map.getOrPut(alloc, sd.payloadConst(.u8));
+            for (0..count) |j| {
+                const i = base + j;
+                const vx = v_buf[j];
+                const key = canonicalKeyBits(kh, i) orelse return null;
+                const gop = try map.getOrPut(alloc, key);
                 if (!gop.found_existing) {
-                    gop.value_ptr.* = @intCast(keys_list.items.len);
-                    try keys_list.append(alloc, it);
+                    gop.value_ptr.* = @intCast(first_idx.items.len);
+                    try first_idx.append(alloc, @intCast(i));
                     try acc.append(alloc, vx);
                 } else {
                     const s = gop.value_ptr.*;
@@ -1190,56 +1492,284 @@ fn groupAggStrings(vm: *Vm, comptime op: GroupAggOp, kh: *const ObjHeader, vh: *
                 }
             }
         }
-        const keys_val = try array_mod.initDense(heap, .val, keys_list.items.len);
-        defer heap.release(keys_val);
-        const kslots = @as(*DenseHeader, @fieldParentPtr("header", keys_val.asObj())).payloadMut(.val);
-        for (keys_list.items, kslots) |kv, *dst| dst.* = heap.retain(kv);
-        const vals_val = try packFloatResults(heap, vh.dtype, acc.items);
-        defer heap.release(vals_val);
-        const d = try heap.allocDict(keys_val, vals_val);
-        return Value.obj(&d.header);
+        break :blk try packFloatResults(vm.heap, vh.dtype, acc.items);
+    } else blk: {
+        var acc: std.ArrayListUnmanaged(i64) = .empty;
+        var v_buf: [kernels.chunk_len]i64 = undefined;
+        var base: usize = 0;
+        while (base < len) : (base += kernels.chunk_len) {
+            const count = @min(kernels.chunk_len, len - base);
+            kernels.loadChunk(i64, vh, base, v_buf[0..count]);
+            for (0..count) |j| {
+                const i = base + j;
+                const vx = v_buf[j];
+                const key = canonicalKeyBits(kh, i) orelse return null;
+                const gop = try map.getOrPut(alloc, key);
+                if (!gop.found_existing) {
+                    gop.value_ptr.* = @intCast(first_idx.items.len);
+                    try first_idx.append(alloc, @intCast(i));
+                    try acc.append(alloc, vx);
+                } else {
+                    const s = gop.value_ptr.*;
+                    switch (op) {
+                        .sum => {
+                            const ov = @addWithOverflow(acc.items[s], vx);
+                            if (ov[1] != 0) return error.Domain;
+                            acc.items[s] = ov[0];
+                        },
+                        .min => acc.items[s] = @min(acc.items[s], vx),
+                        .max => acc.items[s] = @max(acc.items[s], vx),
+                    }
+                }
+            }
+        }
+        break :blk try packTightInts(vm.heap, acc.items);
+    };
+    defer vm.heap.release(vals_val);
+    const keys_val = try buildTypedKeysFromIndices(vm.heap, kh, first_idx.items);
+    defer vm.heap.release(keys_val);
+    const d = try vm.heap.allocDict(keys_val, vals_val);
+    return Value.obj(&d.header);
+}
+
+inline fn ptrCacheSlot(raw: u64) usize {
+    return @as(usize, @truncate((raw >> 5) ^ (raw >> 14))) & 511;
+}
+
+const StrGidState = struct {
+    const Res = struct { gid: u32, is_new: bool };
+    map: std.StringHashMapUnmanaged(u32),
+    keys: std.ArrayListUnmanaged(Value),
+    cache_raw: [512]u64,
+    cache_gid: [512]u32,
+    prev_raw: u64,
+    prev_gid: u32,
+
+    fn init(self: *StrGidState) void {
+        self.map = .empty;
+        self.keys = .empty;
+        @memset(&self.cache_raw, 0);
+        self.prev_raw = 0;
+        self.prev_gid = 0;
+    }
+
+    noinline fn lookupSlow(self: *StrGidState, alloc: std.mem.Allocator, it: Value, cs: usize) KError!?Res {
+        if (!isArray(it) or it.asObj().dtype != .u8 or it.asObj().kind != .dense_array) return null;
+        const sd: *const DenseHeader = @fieldParentPtr("header", it.asObj());
+        const gop = try self.map.getOrPut(alloc, sd.payloadConst(.u8));
+        var g: u32 = undefined;
+        var is_new = false;
+        if (!gop.found_existing) {
+            g = @intCast(self.keys.items.len);
+            gop.value_ptr.* = g;
+            try self.keys.append(alloc, it);
+            is_new = true;
+        } else {
+            g = gop.value_ptr.*;
+        }
+        self.cache_raw[cs] = it.raw;
+        self.cache_gid[cs] = g;
+        self.prev_raw = it.raw;
+        self.prev_gid = g;
+        return .{ .gid = g, .is_new = is_new };
+    }
+
+    inline fn lookup(self: *StrGidState, alloc: std.mem.Allocator, it: Value) KError!?Res {
+        const raw = it.raw;
+        if (raw == self.prev_raw) return .{ .gid = self.prev_gid, .is_new = false };
+        const cs = ptrCacheSlot(raw);
+        if (self.cache_raw[cs] == raw) {
+            const g = self.cache_gid[cs];
+            self.prev_raw = raw;
+            self.prev_gid = g;
+            return .{ .gid = g, .is_new = false };
+        }
+        return self.lookupSlow(alloc, it, cs);
+    }
+};
+
+noinline fn finishStrGroupDict(heap: *Heap, keys: []const Value, vals_val: Value) KError!Value {
+    defer heap.release(vals_val);
+    const keys_val = try array_mod.initDense(heap, .val, keys.len);
+    defer heap.release(keys_val);
+    const kslots = @as(*DenseHeader, @fieldParentPtr("header", keys_val.asObj())).payloadMut(.val);
+    for (keys, kslots) |kv, *dst| dst.* = heap.retain(kv);
+    const dict = try heap.allocDict(keys_val, vals_val);
+    return Value.obj(&dict.header);
+}
+
+fn groupCountStrings(vm: *Vm, hdr: *const ObjHeader) KError!?Value {
+    if (hdr.kind != .dense_array or hdr.dtype != .val) return null;
+    const d: *const DenseHeader = @fieldParentPtr("header", hdr);
+    const items = d.payloadConst(.val);
+    if (items.len == 0) return null;
+
+    const heap = vm.heap;
+    var scratch_state = std.heap.ArenaAllocator.init(vm.allocator);
+    defer scratch_state.deinit();
+    const alloc = scratch_state.allocator();
+    var st: StrGidState = undefined;
+    st.init();
+    var counts: std.ArrayListUnmanaged(i64) = .empty;
+
+    for (items) |it| {
+        const lk = (try st.lookup(alloc, it)) orelse return null;
+        if (lk.is_new) {
+            try counts.append(alloc, 1);
+        } else {
+            counts.items[lk.gid] += 1;
+        }
+    }
+
+    return try finishStrGroupDict(heap, st.keys.items, try packTightInts(heap, counts.items));
+}
+
+/// Fused single-pass `#' =k` (grouped count / frequency histogram with O(G) memory).
+pub fn tryGroupedCount(vm: *Vm, k_val: Value) KError!?Value {
+    if (!isArray(k_val)) return null;
+    const kh = k_val.asObj();
+    if (kh.rank != 1 or array_mod.arrayLen(kh) == 0) return null;
+
+    const direct = switch (kh.dtype) {
+        .i8 => try groupCountDirect(vm, .i8, 256, kh, true),
+        .u8 => try groupCountDirect(vm, .u8, 256, kh, true),
+        .i16 => try groupCountDirect(vm, .i16, 4096, kh, false),
+        .i32 => try groupCountDirect(vm, .i32, 4096, kh, false),
+        .sym => try groupCountDirect(vm, .sym, 4096, kh, false),
+        .i64 => try groupCountDirect(vm, .i64, 4096, kh, false),
+        .val => return groupCountStrings(vm, kh),
+        else => null,
+    };
+    if (direct) |res| return res;
+    return groupCountHash(vm, kh);
+}
+
+fn groupAggDirect(
+    vm: *Vm,
+    comptime dt: DType,
+    comptime max_span: usize,
+    comptime full_byte_domain: bool,
+    op: GroupAggOp,
+    kh: *const ObjHeader,
+    vh: *const ObjHeader,
+) KError!?Value {
+    const heap = vm.heap;
+    const k_src = array_mod.contiguousSlice(dt, kh) orelse return null;
+    const len = k_src.len;
+    if (len == 0) return null;
+
+    var min_v: i64 = if (full_byte_domain) (if (dt == .i8) -128 else 0) else 0;
+    var span: usize = if (full_byte_domain) 256 else 0;
+    if (!full_byte_domain) {
+        const ms = minMaxSpanSimd(dt.ElemType(), k_src, max_span) orelse return null;
+        min_v = ms.min_v;
+        span = ms.span;
+    }
+
+    // Fast 4-bank / MorselPool path for f64 sum over wide int keys (native only; Wasm uses compact serial path)
+    if (comptime (morsel_mod.supported and !full_byte_domain and (dt == .i32 or dt == .i64))) {
+        if (op == .sum and vh.dtype == .f64) {
+            if (array_mod.contiguousSlice(.f64, vh)) |v_src| {
+                if (len >= 4096 and len <= std.math.maxInt(u32)) {
+                    const use_par = (comptime morsel_mod.supported) and vm.pool != null and len >= kernels.parallel_min_len;
+                    const nw: usize = if (use_par) morsel_mod.max_workers else 1;
+                    const w_acc = heap.backing.alloc(f64, nw * span) catch return error.OutOfMemory;
+                    defer heap.backing.free(w_acc);
+                    const w_first = heap.backing.alloc(u32, nw * span) catch return error.OutOfMemory;
+                    defer heap.backing.free(w_first);
+                    @memset(w_acc, 0.0);
+                    @memset(w_first, std.math.maxInt(u32));
+
+                    var used: usize = 1;
+                    if (use_par) {
+                        const Ctx = struct { k_src: []const dt.ElemType(), v_src: []const f64, min_v: i64, span: usize, w_acc: []f64, w_first: []u32 };
+                        const worker = struct {
+                            fn run(ctx: Ctx, w: usize, r: morsel_mod.Range) void {
+                                sumF64DirectRange(dt.ElemType(), ctx.k_src, ctx.v_src, ctx.min_v, ctx.span, r.start, r.end, ctx.w_acc[w * ctx.span .. (w + 1) * ctx.span], ctx.w_first[w * ctx.span .. (w + 1) * ctx.span]);
+                            }
+                        }.run;
+                        used = vm.pool.?.run(len, 65_536, 8, Ctx{ .k_src = k_src, .v_src = v_src, .min_v = min_v, .span = span, .w_acc = w_acc, .w_first = w_first }, worker);
+                    } else {
+                        sumF64DirectRange(dt.ElemType(), k_src, v_src, min_v, span, 0, len, w_acc[0..span], w_first[0..span]);
+                    }
+                    return try finishParallelGroupSumF64(heap, dt, min_v, span, used, w_acc, w_first);
+                }
+            }
+        }
+    }
+
+    return try groupAggDirectSerial(heap, op, kh, vh, min_v, span, len);
+}
+
+noinline fn groupAggStrings(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh: *const ObjHeader) KError!?Value {
+    if (kh.kind != .dense_array or kh.dtype != .val) return null;
+    const kd: *const DenseHeader = @fieldParentPtr("header", kh);
+    const items = kd.payloadConst(.val);
+    const len = items.len;
+    if (len == 0) return null;
+
+    const heap = vm.heap;
+    var scratch_state = std.heap.ArenaAllocator.init(vm.allocator);
+    defer scratch_state.deinit();
+    const alloc = scratch_state.allocator();
+    var st: StrGidState = undefined;
+    st.init();
+
+    if (vh.dtype.isFloat()) {
+        var acc: std.ArrayListUnmanaged(f64) = .empty;
+        const direct_f64 = array_mod.contiguousSlice(.f64, vh);
+        var v_buf: [kernels.chunk_len]f64 = undefined;
+        var base: usize = 0;
+        while (base < len) : (base += kernels.chunk_len) {
+            const count = @min(kernels.chunk_len, len - base);
+            const vals_slice: []const f64 = if (direct_f64) |df| df[base .. base + count] else blk: {
+                kernels.loadChunk(f64, vh, base, v_buf[0..count]);
+                break :blk v_buf[0..count];
+            };
+            for (items[base .. base + count], vals_slice) |it, vx| {
+                const lk = (try st.lookup(alloc, it)) orelse return null;
+                if (lk.is_new) {
+                    try acc.append(alloc, vx);
+                } else {
+                    acc.items[lk.gid] = switch (op) {
+                        .sum => acc.items[lk.gid] + vx,
+                        .min => @min(acc.items[lk.gid], vx),
+                        .max => @max(acc.items[lk.gid], vx),
+                    };
+                }
+            }
+        }
+        return try finishStrGroupDict(heap, st.keys.items, try packFloatResults(heap, vh.dtype, acc.items));
     }
 
     var acc: std.ArrayListUnmanaged(i64) = .empty;
-    defer acc.deinit(alloc);
     var v_buf: [kernels.chunk_len]i64 = undefined;
     var base: usize = 0;
     while (base < len) : (base += kernels.chunk_len) {
         const count = @min(kernels.chunk_len, len - base);
         kernels.loadChunk(i64, vh, base, v_buf[0..count]);
         for (items[base .. base + count], v_buf[0..count]) |it, vx| {
-            const sd: *const DenseHeader = @fieldParentPtr("header", it.asObj());
-            const gop = try map.getOrPut(alloc, sd.payloadConst(.u8));
-            if (!gop.found_existing) {
-                gop.value_ptr.* = @intCast(keys_list.items.len);
-                try keys_list.append(alloc, it);
+            const lk = (try st.lookup(alloc, it)) orelse return null;
+            if (lk.is_new) {
                 try acc.append(alloc, vx);
             } else {
-                const s = gop.value_ptr.*;
                 switch (op) {
                     .sum => {
-                        const ov = @addWithOverflow(acc.items[s], vx);
+                        const ov = @addWithOverflow(acc.items[lk.gid], vx);
                         if (ov[1] != 0) return error.Domain;
-                        acc.items[s] = ov[0];
+                        acc.items[lk.gid] = ov[0];
                     },
-                    .min => acc.items[s] = @min(acc.items[s], vx),
-                    .max => acc.items[s] = @max(acc.items[s], vx),
+                    .min => acc.items[lk.gid] = @min(acc.items[lk.gid], vx),
+                    .max => acc.items[lk.gid] = @max(acc.items[lk.gid], vx),
                 }
             }
         }
     }
-    const keys_val = try array_mod.initDense(heap, .val, keys_list.items.len);
-    defer heap.release(keys_val);
-    const kslots = @as(*DenseHeader, @fieldParentPtr("header", keys_val.asObj())).payloadMut(.val);
-    for (keys_list.items, kslots) |kv, *dst| dst.* = heap.retain(kv);
-    const vals_val = try packTightInts(heap, acc.items);
-    defer heap.release(vals_val);
-    const d = try heap.allocDict(keys_val, vals_val);
-    return Value.obj(&d.header);
+    return try finishStrGroupDict(heap, st.keys.items, try packTightInts(heap, acc.items));
 }
 
 /// Fused single-pass `(+/'|&/'||/') v@=k` with O(G) memory (zero index or gather buffers).
-pub fn tryGroupedAgg(vm: *Vm, comptime op: GroupAggOp, v_val: Value, k_val: Value) KError!?Value {
+pub noinline fn tryGroupedAgg(vm: *Vm, op: GroupAggOp, v_val: Value, k_val: Value) KError!?Value {
     if (!isArray(k_val) or !isArray(v_val)) return null;
     const kh = k_val.asObj();
     const vh = v_val.asObj();
@@ -1249,17 +1779,18 @@ pub fn tryGroupedAgg(vm: *Vm, comptime op: GroupAggOp, v_val: Value, k_val: Valu
     const len = array_mod.arrayLen(kh);
     if (len == 0 or len != array_mod.arrayLen(vh)) return null;
 
-    const heap = vm.heap;
-    return switch (kh.dtype) {
-        .i8 => groupAggDirect(heap, .i8, 256, true, op, kh, vh),
-        .u8 => groupAggDirect(heap, .u8, 256, true, op, kh, vh),
-        .i16 => groupAggDirect(heap, .i16, 4096, false, op, kh, vh),
-        .i32 => groupAggDirect(heap, .i32, 4096, false, op, kh, vh),
-        .sym => groupAggDirect(heap, .sym, 4096, false, op, kh, vh),
-        .i64 => groupAggDirect(heap, .i64, 4096, false, op, kh, vh),
-        .val => groupAggStrings(vm, op, kh, vh),
+    const direct = switch (kh.dtype) {
+        .i8 => try groupAggDirect(vm, .i8, 256, true, op, kh, vh),
+        .u8 => try groupAggDirect(vm, .u8, 256, true, op, kh, vh),
+        .i16 => try groupAggDirect(vm, .i16, 4096, false, op, kh, vh),
+        .i32 => try groupAggDirect(vm, .i32, 4096, false, op, kh, vh),
+        .sym => try groupAggDirect(vm, .sym, 4096, false, op, kh, vh),
+        .i64 => try groupAggDirect(vm, .i64, 4096, false, op, kh, vh),
+        .val => return groupAggStrings(vm, op, kh, vh),
         else => null,
     };
+    if (direct) |res| return res;
+    return groupAggHash(vm, op, kh, vh);
 }
 
 /// O(N) hash / 256-LUT `?x` (unique): preserves first-appearance order.
@@ -1517,11 +2048,14 @@ fn monadNot(vm: *Vm, rhs: Value) KError!Value {
     if (isArray(rhs)) {
         const hdr = rhs.asObj();
         if (hdr.dtype == .val) return mapListMonad(vm, .tilde, hdr);
+        if (hdr.dtype == .bit) {
+            return kernels.compareArrayScalar(heap, vm.pool, .equal, hdr, Value.fromBool(false), false);
+        }
         if (hdr.dtype == .u8) {
-            return kernels.compareArrayScalar(heap, .equal, hdr, Value.char(0), false);
+            return kernels.compareArrayScalar(heap, vm.pool, .equal, hdr, Value.char(0), false);
         }
         if (hdr.dtype.isNumeric()) {
-            return kernels.compareArrayScalar(heap, .equal, hdr, Value.inlineInt(0), false);
+            return kernels.compareArrayScalar(heap, vm.pool, .equal, hdr, Value.inlineInt(0), false);
         }
     }
     return error.Type;
@@ -1594,11 +2128,11 @@ fn monadIsNull(heap: *Heap, rhs: Value) KError!Value {
     // `.bit`/`.i8`/`.i16`/`.i32` cannot represent `int_null` (`minInt(i64)`) -> all-zero `.bit` in O(1) memset!
     switch (hdr.dtype) {
         .bit, .i8, .i16, .i32 => return array_mod.initDense(heap, .bit, len),
-        .u8 => return kernels.compareArrayScalar(heap, .equal, hdr, Value.char(' '), false),
+        .u8 => return kernels.compareArrayScalar(heap, null, .equal, hdr, Value.char(' '), false),
         .i64 => {
             const null_v = try heap.intValue(value_mod.int_null);
             defer heap.release(null_v);
-            return kernels.compareArrayScalar(heap, .equal, hdr, null_v, false);
+            return kernels.compareArrayScalar(heap, null, .equal, hdr, null_v, false);
         },
         .f32, .f64 => |dt_tag| {
             const out = try array_mod.initDense(heap, .bit, len);
@@ -2236,14 +2770,14 @@ fn dyadCompare(vm: *Vm, op: kernels.CompareOp, lhs: Value, rhs: Value) KError!Va
     if (l_arr) {
         const lh = lhs.asObj();
         if ((lh.dtype.isNumeric() and isNumericScalar(rhs)) or (lh.dtype == .u8 and rhs.isChar())) {
-            return kernels.compareArrayScalar(heap, op, lh, rhs, false);
+            return kernels.compareArrayScalar(heap, vm.pool, op, lh, rhs, false);
         }
         return conformArrayScalar(vm, compareToVerb(op), lh, rhs, false);
     }
     if (r_arr) {
         const rh = rhs.asObj();
         if ((rh.dtype.isNumeric() and isNumericScalar(lhs)) or (rh.dtype == .u8 and lhs.isChar())) {
-            return kernels.compareArrayScalar(heap, op, rh, lhs, true);
+            return kernels.compareArrayScalar(heap, vm.pool, op, rh, lhs, true);
         }
         return conformArrayScalar(vm, compareToVerb(op), rh, lhs, true);
     }
@@ -3218,6 +3752,48 @@ fn dyadCaret(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
     return table_mod.tightenList(heap, out);
 }
 
+noinline fn castStringsToSymFast(vm: *Vm, src: *const DenseHeader) KError!?Value {
+    const items = src.payloadConst(.val);
+    const len = items.len;
+    const out = try array_mod.initDense(vm.heap, .sym, len);
+    errdefer vm.heap.release(out);
+    const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.sym);
+
+    var cache_raw: [512]u64 = undefined;
+    @memset(&cache_raw, 0);
+    var cache_sid: [512]u32 = undefined;
+    var prev_raw: u64 = 0;
+    var prev_sid: u32 = 0;
+
+    for (items, dst) |it, *slot| {
+        const raw = it.raw;
+        if (raw == prev_raw) {
+            slot.* = prev_sid;
+            continue;
+        }
+        const cs = ptrCacheSlot(raw);
+        if (cache_raw[cs] == raw) {
+            const sid = cache_sid[cs];
+            slot.* = sid;
+            prev_raw = raw;
+            prev_sid = sid;
+            continue;
+        }
+        if (!isArray(it) or it.asObj().dtype != .u8 or it.asObj().kind != .dense_array) {
+            vm.heap.release(out);
+            return null;
+        }
+        const sd: *const DenseHeader = @fieldParentPtr("header", it.asObj());
+        const sid = try vm.symbols.intern(sd.payloadConst(.u8));
+        slot.* = sid;
+        cache_raw[cs] = raw;
+        cache_sid[cs] = sid;
+        prev_raw = raw;
+        prev_sid = sid;
+    }
+    return out;
+}
+
 fn dyadCast(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
     const heap = vm.heap;
     if (!lhs.isSym()) return error.Type;
@@ -3233,6 +3809,11 @@ fn dyadCast(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
         if (rhs.isChar()) return Value.sym(try vm.symbols.intern(&.{rhs.asChar()}));
         if (isArray(rhs) and rhs.asObj().dtype == .val) {
             if (array_mod.arrayLen(rhs.asObj()) == 0) return array_mod.initDense(heap, .sym, 0);
+            if (comptime morsel_mod.supported) {
+                if (rhs.asObj().kind == .dense_array) {
+                    if (try castStringsToSymFast(vm, @fieldParentPtr("header", rhs.asObj()))) |sv| return sv;
+                }
+            }
             return mapCastList(vm, lhs, rhs.asObj());
         }
         return error.Type;

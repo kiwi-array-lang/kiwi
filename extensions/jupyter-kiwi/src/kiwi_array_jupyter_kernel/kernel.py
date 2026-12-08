@@ -12,16 +12,21 @@ from .binding import DEVICE_ENV_VAR, LIB_ENV_VAR, Session
 from .execution import CellExecutionError, CellOutput, execute_cell, simple_is_complete
 
 SYMBOL_DOCS = {
+    "aj": "aj[keys;left;right] performs an as-of temporal join (exact leading partition keys, prevailing right.t <= left.t).",
     "date": "date[y;m;d] returns civil days since 2000-01-01 (K2000 epoch).",
     "exp": "exp[x] applies the elementwise exponential.",
     "fromcsv": "fromcsv[s] parses an RFC-4180 CSV string into a typed Kiwi table.",
     "fromipc": "fromipc[bytes] decodes an Arrow IPC file (Feather v2) or stream into a Kiwi table.",
     "fromjson": "fromjson[s] parses a JSON string into Kiwi dicts, arrays, and scalars.",
-    "fromparquet": "fromparquet[bytes] or fromparquet[cols;bytes] decodes an Apache Parquet buffer into a Kiwi table.",
+    "fromparquet": "fromparquet[bytes] or fromparquet[cols;bytes;preds] decodes an Apache Parquet buffer with optional column projection and RG predicate pruning.",
+    "gb": "gb[keys;tbl;aggs] runs single-pass parallel multi-aggregate group-by (sum, min, max, avg, wavg, count, first, last, argmax, argmin).",
+    "ij": "ij[keys;left;right] performs an inner equi-join (1:1 and 1:N right duplicates).",
+    "lj": "lj[keys;left;right] performs a left equi-join, overlaying non-null values from right onto colliding non-key columns.",
     "log": "log[x] applies the elementwise natural logarithm.",
     "matmul": "matmul[a;b] performs 2D or batched 3D/4D float GEMM (CPU/Metal/CUDA/ROCm/TPU).",
+    "pqmeta": "pqmeta[path] reads Parquet footer statistics (rg, col, rows, nulls, min, max) without loading row data.",
     "read": "read[path] reads a file (or \"-\" for stdin) into a byte/string vector.",
-    "readparquet": "readparquet[path] or readparquet[path;cols] reads a Parquet file directly via pread (column projection skips unread columns).",
+    "readparquet": "readparquet[path;cols;preds] reads Parquet file(s) or globs via pread with column projection and row-group predicate pushdown.",
     "reshape": "reshape[dims;x] returns a zero-copy N-D tensor view with shape `dims`.",
     "sin": "sin[x] applies the elementwise sine.",
     "cos": "cos[x] applies the elementwise cosine.",
@@ -30,6 +35,8 @@ SYMBOL_DOCS = {
     "tocsv": "tocsv[tbl] serializes a Kiwi table into an RFC-4180 CSV string.",
     "toipc": "toipc[tbl] serializes a Kiwi table into an Arrow IPC stream byte vector.",
     "tojson": "tojson[x] serializes a Kiwi value (table, dict, array, scalar) into JSON.",
+    "wj": "wj[w;keys;left;(right;agg...)] performs a prevailing-plus-window join ([w0, w1] plus prevailing value at w0) with parallel native aggs and lambdas.",
+    "wj1": "wj1[w;keys;left;(right;agg...)] performs a strict closed-window join [w0, w1] with parallel native aggs and K lambdas.",
     "write": "write[path;bytes] writes a byte/string vector to disk and returns bytes written.",
 }
 COMPLETION_WORDS = tuple(sorted(SYMBOL_DOCS))

@@ -15,6 +15,7 @@ const table_mod = @import("table.zig");
 const render_mod = @import("render.zig");
 const ipc_mod = @import("ipc.zig");
 const parquet_mod = @import("parquet.zig");
+const join_mod = @import("join.zig");
 const accounting = @import("accounting_allocator.zig");
 
 const Value = value_mod.Value;
@@ -134,10 +135,17 @@ pub const Session = struct {
         try self.registerNative("fromipc", nativeFromIpc, @ptrCast(self), 1);
         try self.registerNative("toipc", nativeToIpc, @ptrCast(self), 1);
         try self.registerNative("fromparquet", nativeFromParquet, @ptrCast(self), 1);
+        try self.registerNative("lj", nativeLeftJoin, @ptrCast(self), 3);
+        try self.registerNative("ij", nativeInnerJoin, @ptrCast(self), 3);
+        try self.registerNative("aj", nativeAsofJoin, @ptrCast(self), 3);
+        try self.registerNative("wj", nativeWindowJoin, @ptrCast(self), 4);
+        try self.registerNative("wj1", nativeWindowJoin1, @ptrCast(self), 4);
+        try self.registerNative("gb", nativeGroupBy, @ptrCast(self), 3);
         if (comptime builtin.os.tag != .freestanding) {
             try self.registerNative("read", nativeRead, null, 1);
             try self.registerNative("write", nativeWrite, null, 2);
             try self.registerNative("readparquet", nativeReadParquet, @ptrCast(self), 1);
+            try self.registerNative("pqmeta", nativePqMeta, @ptrCast(self), 1);
         }
     }
 };
@@ -924,54 +932,304 @@ fn extractColNames(
     return error.Type;
 }
 
+noinline fn parsePredOp(vm: *Vm, v: Value) KError!parquet_mod.PredOp {
+    var name_buf: [8]u8 = undefined;
+    var name: []const u8 = &.{};
+    if (v.isSym()) {
+        name = vm.symbols.nameOf(v.asSym());
+    } else if (v.isChar()) {
+        name_buf[0] = v.asChar();
+        name = name_buf[0..1];
+    } else if (table_mod.isArray(v) and v.asObj().dtype == .u8) {
+        const d = try array_mod.ensureDense(vm.heap, @constCast(v.asObj()));
+        defer vm.heap.releaseHeader(&d.header);
+        const s = d.payloadConst(.u8);
+        if (s.len > name_buf.len) return error.Domain;
+        @memcpy(name_buf[0..s.len], s);
+        name = name_buf[0..s.len];
+    } else return error.Type;
+
+    if (std.mem.eql(u8, name, "eq") or std.mem.eql(u8, name, "=") or std.mem.eql(u8, name, "==")) return .eq;
+    if (std.mem.eql(u8, name, "lt") or std.mem.eql(u8, name, "<")) return .lt;
+    if (std.mem.eql(u8, name, "le") or std.mem.eql(u8, name, "<=")) return .le;
+    if (std.mem.eql(u8, name, "gt") or std.mem.eql(u8, name, ">")) return .gt;
+    if (std.mem.eql(u8, name, "ge") or std.mem.eql(u8, name, ">=")) return .ge;
+    return error.Domain;
+}
+
+noinline fn parseOnePredicate(
+    alloc: std.mem.Allocator,
+    vm: *Vm,
+    triple: Value,
+    owned_bufs: *std.ArrayListUnmanaged([]u8),
+    owned_vals: *std.ArrayListUnmanaged(Value),
+) KError!parquet_mod.Predicate {
+    if (!table_mod.isArray(triple) or triple.asObj().dtype != .val or array_mod.arrayLen(triple.asObj()) != 3) {
+        return error.Type;
+    }
+    const hdr = triple.asObj();
+    const c_val = try array_mod.getElement(vm.heap, hdr, 0);
+    defer vm.heap.release(c_val);
+    const op_val = try array_mod.getElement(vm.heap, hdr, 1);
+    defer vm.heap.release(op_val);
+    const rhs_val = try array_mod.getElement(vm.heap, hdr, 2);
+    errdefer vm.heap.release(rhs_val);
+
+    var col_name: []const u8 = &.{};
+    if (c_val.isSym()) {
+        col_name = vm.symbols.nameOf(c_val.asSym());
+    } else if (table_mod.isArray(c_val) and c_val.asObj().dtype == .u8) {
+        const d = try array_mod.ensureDense(vm.heap, @constCast(c_val.asObj()));
+        defer vm.heap.releaseHeader(&d.header);
+        const copy = try alloc.dupe(u8, d.payloadConst(.u8));
+        errdefer alloc.free(copy);
+        try owned_bufs.append(alloc, copy);
+        col_name = copy;
+    } else return error.Type;
+
+    const op = try parsePredOp(vm, op_val);
+
+    // Ensure string predicate values are dense `.u8` so `rowGroupMatches` can inspect them zero-copy
+    const stored_val: Value = if (table_mod.isArray(rhs_val) and rhs_val.asObj().dtype == .u8) blk: {
+        const d = try array_mod.ensureDense(vm.heap, @constCast(rhs_val.asObj()));
+        vm.heap.release(rhs_val);
+        break :blk Value.obj(&d.header);
+    } else rhs_val;
+    errdefer vm.heap.release(stored_val);
+    try owned_vals.append(alloc, stored_val);
+
+    return .{ .col = col_name, .op = op, .val = stored_val };
+}
+
+noinline fn extractPredicates(
+    alloc: std.mem.Allocator,
+    vm: *Vm,
+    v: Value,
+    owned_bufs: *std.ArrayListUnmanaged([]u8),
+    owned_vals: *std.ArrayListUnmanaged(Value),
+) KError![]parquet_mod.Predicate {
+    if (v.isNil()) return alloc.alloc(parquet_mod.Predicate, 0);
+    if (!table_mod.isArray(v) or v.asObj().dtype != .val) return error.Type;
+    const hdr = v.asObj();
+    const len = array_mod.arrayLen(hdr);
+    if (len == 0) return alloc.alloc(parquet_mod.Predicate, 0);
+
+    // Detect single triple `(col; op; val)` vs list of triples `((c1; op1; v1); ...)`
+    const e0 = try array_mod.getElement(vm.heap, hdr, 0);
+    defer vm.heap.release(e0);
+    const is_single_triple = (len == 3) and (e0.isSym() or (table_mod.isArray(e0) and e0.asObj().dtype == .u8));
+    if (is_single_triple) {
+        const out = try alloc.alloc(parquet_mod.Predicate, 1);
+        errdefer alloc.free(out);
+        out[0] = try parseOnePredicate(alloc, vm, v, owned_bufs, owned_vals);
+        return out;
+    }
+
+    const out = try alloc.alloc(parquet_mod.Predicate, len);
+    errdefer alloc.free(out);
+    for (0..len) |i| {
+        const item = try array_mod.getElement(vm.heap, hdr, i);
+        defer vm.heap.release(item);
+        out[i] = try parseOnePredicate(alloc, vm, item, owned_bufs, owned_vals);
+    }
+    return out;
+}
+
+noinline fn extractPaths(
+    alloc: std.mem.Allocator,
+    vm: *Vm,
+    v: Value,
+    owned_bufs: *std.ArrayListUnmanaged([]u8),
+) KError![]const []const u8 {
+    if (!table_mod.isArray(v)) return error.Type;
+    const hdr = v.asObj();
+    if (hdr.dtype == .u8) {
+        const d = try array_mod.ensureDense(vm.heap, @constCast(hdr));
+        defer vm.heap.releaseHeader(&d.header);
+        const copy = try alloc.dupe(u8, d.payloadConst(.u8));
+        errdefer alloc.free(copy);
+        try owned_bufs.append(alloc, copy);
+        const out = try alloc.alloc([]const u8, 1);
+        out[0] = copy;
+        return out;
+    }
+    if (hdr.dtype == .val) {
+        const len = array_mod.arrayLen(hdr);
+        if (len == 0) return error.Domain;
+        const out = try alloc.alloc([]const u8, len);
+        errdefer alloc.free(out);
+        for (0..len) |i| {
+            const e = try array_mod.getElement(vm.heap, hdr, i);
+            defer vm.heap.release(e);
+            if (!table_mod.isArray(e) or e.asObj().dtype != .u8) return error.Type;
+            const d = try array_mod.ensureDense(vm.heap, @constCast(e.asObj()));
+            defer vm.heap.releaseHeader(&d.header);
+            const copy = try alloc.dupe(u8, d.payloadConst(.u8));
+            errdefer alloc.free(copy);
+            try owned_bufs.append(alloc, copy);
+            out[i] = copy;
+        }
+        return out;
+    }
+    return error.Type;
+}
+
 /// Pure-Zig zero-dep Apache Parquet reader:
 /// - `fromparquet bytes` -> all columns
-/// - `fromparquet[cols; bytes]` -> projected columns only (`cols` = symbol/syms/string/strings)
+/// - `fromparquet[cols; bytes]` -> projected columns only (`cols` = symbol/syms/string/strings or `()` for all)
+/// - `fromparquet[cols; bytes; preds]` -> projected columns + row-group pruning
 fn nativeFromParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
     if (args.len == 1) {
         if (!table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
         const dense = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
         defer vm.heap.releaseHeader(&dense.header);
-        return @call(.never_inline, parquet_mod.decodeParquet, .{ sess, dense.payloadConst(.u8), null });
+        return @call(.never_inline, parquet_mod.decodeParquet, .{ sess, dense.payloadConst(.u8), null, &.{} });
     }
-    if (args.len == 2) {
+    if (args.len == 2 or args.len == 3) {
         if (!table_mod.isArray(args[1]) or args[1].asObj().dtype != .u8) return error.Type;
         var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
         defer {
             for (owned_bufs.items) |b| vm.allocator.free(b);
             owned_bufs.deinit(vm.allocator);
         }
-        const cols = try extractColNames(vm.allocator, vm, args[0], &owned_bufs);
-        defer vm.allocator.free(cols);
+        var owned_vals: std.ArrayListUnmanaged(Value) = .empty;
+        defer {
+            for (owned_vals.items) |val| vm.heap.release(val);
+            owned_vals.deinit(vm.allocator);
+        }
+        const cols_opt: ?[]const []const u8 = if (args[0].isNil() or (table_mod.isArray(args[0]) and args[0].asObj().dtype == .val and array_mod.arrayLen(args[0].asObj()) == 0))
+            null
+        else
+            try extractColNames(vm.allocator, vm, args[0], &owned_bufs);
+        defer if (cols_opt) |c| vm.allocator.free(c);
+
+        const preds = if (args.len == 3)
+            try extractPredicates(vm.allocator, vm, args[2], &owned_bufs, &owned_vals)
+        else
+            try vm.allocator.alloc(parquet_mod.Predicate, 0);
+        defer vm.allocator.free(preds);
+
         const dense = try array_mod.ensureDense(vm.heap, @constCast(args[1].asObj()));
         defer vm.heap.releaseHeader(&dense.header);
-        return @call(.never_inline, parquet_mod.decodeParquet, .{ sess, dense.payloadConst(.u8), cols });
+        return @call(.never_inline, parquet_mod.decodeParquet, .{ sess, dense.payloadConst(.u8), cols_opt, preds });
     }
     return error.Arity;
 }
 
-/// Direct `pread` Apache Parquet file reader (reads only footer + requested column byte ranges!):
-/// - `readparquet["path"]` -> all columns (no full-file copy)
-/// - `readparquet["path"; cols]` -> projected columns only (skips reading unread columns from disk!)
+/// Direct `pread` Apache Parquet file reader (single file, glob pattern, or list of file paths):
+/// - `readparquet["path"]` / `readparquet["dir/*.parquet"]` / `readparquet[("a.pq";"b.pq")]` -> all columns
+/// - `readparquet[path; cols]` -> projected columns only (`cols` = `()` for all)
+/// - `readparquet[path; cols; preds]` -> projected columns + row-group statistics pruning before `pread`
 fn nativeReadParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
     const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
-    if (args.len != 1 and args.len != 2) return error.Arity;
-    if (!table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
-    const path_d = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
-    defer vm.heap.releaseHeader(&path_d.header);
-    if (args.len == 1) {
-        return @call(.never_inline, parquet_mod.decodeParquetFile, .{ sess, path_d.payloadConst(.u8), null });
-    }
+    if (args.len < 1 or args.len > 3) return error.Arity;
+
     var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
         for (owned_bufs.items) |b| vm.allocator.free(b);
         owned_bufs.deinit(vm.allocator);
     }
-    const cols = try extractColNames(vm.allocator, vm, args[1], &owned_bufs);
-    defer vm.allocator.free(cols);
-    return @call(.never_inline, parquet_mod.decodeParquetFile, .{ sess, path_d.payloadConst(.u8), cols });
+    var owned_vals: std.ArrayListUnmanaged(Value) = .empty;
+    defer {
+        for (owned_vals.items) |val| vm.heap.release(val);
+        owned_vals.deinit(vm.allocator);
+    }
+
+    const paths = try extractPaths(vm.allocator, vm, args[0], &owned_bufs);
+    defer vm.allocator.free(paths);
+
+    const cols_opt: ?[]const []const u8 = if (args.len >= 2 and !(args[1].isNil() or (table_mod.isArray(args[1]) and args[1].asObj().dtype == .val and array_mod.arrayLen(args[1].asObj()) == 0)))
+        try extractColNames(vm.allocator, vm, args[1], &owned_bufs)
+    else
+        null;
+    defer if (cols_opt) |c| vm.allocator.free(c);
+
+    const preds = if (args.len == 3)
+        try extractPredicates(vm.allocator, vm, args[2], &owned_bufs, &owned_vals)
+    else
+        try vm.allocator.alloc(parquet_mod.Predicate, 0);
+    defer vm.allocator.free(preds);
+
+    return @call(.never_inline, parquet_mod.decodeParquetFiles, .{ sess, paths, cols_opt, preds });
+}
+
+/// Footer-only Parquet metadata inspector: `pqmeta["path"]` -> Table(`rg `col `rows `nulls `min `max).
+fn nativePqMeta(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    if (args.len != 1) return error.Arity;
+    if (!table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
+    const path_d = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
+    defer vm.heap.releaseHeader(&path_d.header);
+    return @call(.never_inline, parquet_mod.decodeParquetMetaFile, .{ sess, path_d.payloadConst(.u8) });
+}
+
+fn nativeJoinDispatch(ctx: ?*anyopaque, vm: *Vm, args: []const Value, mode: enum { lj, ij, aj }) KError!Value {
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    if (args.len != 3) return error.Arity;
+    var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned_bufs.items) |b| vm.allocator.free(b);
+        owned_bufs.deinit(vm.allocator);
+    }
+    const keys = try extractColNames(vm.allocator, vm, args[0], &owned_bufs);
+    defer vm.allocator.free(keys);
+    return switch (mode) {
+        .lj => @call(.never_inline, join_mod.evalEquiJoin, .{ sess, .left, keys, args[1], args[2] }),
+        .ij => @call(.never_inline, join_mod.evalEquiJoin, .{ sess, .inner, keys, args[1], args[2] }),
+        .aj => @call(.never_inline, join_mod.evalAsofJoin, .{ sess, keys, args[1], args[2] }),
+    };
+}
+
+fn nativeLeftJoin(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    return nativeJoinDispatch(ctx, vm, args, .lj);
+}
+
+fn nativeInnerJoin(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    return nativeJoinDispatch(ctx, vm, args, .ij);
+}
+
+fn nativeAsofJoin(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    return nativeJoinDispatch(ctx, vm, args, .aj);
+}
+
+fn nativeWindowJoinDispatch(ctx: ?*anyopaque, vm: *Vm, args: []const Value, include_prevailing: bool) KError!Value {
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    if (args.len != 4) return error.Arity;
+    var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned_bufs.items) |b| vm.allocator.free(b);
+        owned_bufs.deinit(vm.allocator);
+    }
+    const keys = try extractColNames(vm.allocator, vm, args[1], &owned_bufs);
+    defer vm.allocator.free(keys);
+    return @call(.never_inline, join_mod.evalWindowJoin, .{ sess, include_prevailing, args[0], keys, args[2], args[3] });
+}
+
+fn nativeWindowJoin(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    return nativeWindowJoinDispatch(ctx, vm, args, true);
+}
+
+fn nativeWindowJoin1(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    return nativeWindowJoinDispatch(ctx, vm, args, false);
+}
+
+fn nativeGroupBy(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    if (args.len != 3) return error.Arity;
+    var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned_bufs.items) |b| vm.allocator.free(b);
+        owned_bufs.deinit(vm.allocator);
+    }
+    const keys: []const []const u8 = if (table_mod.isArray(args[0]) and array_mod.arrayLen(args[0].asObj()) == 0)
+        &.{}
+    else
+        try extractColNames(vm.allocator, vm, args[0], &owned_bufs);
+    defer if (keys.len > 0) vm.allocator.free(keys);
+    return @call(.never_inline, join_mod.evalGroupBy, .{ sess, keys, args[1], args[2] });
 }
 
 /// Pure-Zig zero-dep JSON parser using `std.json` -> K scalars, arrays, and dicts!
@@ -1313,6 +1571,35 @@ test "bounded 1-level AST fusion preserves exact K semantics, shadowing guards, 
         defer acct.allocator().free(got_shadow);
         // sum(xf) = 3.0, + 4*10.0 = 43.0
         try std.testing.expectEqualStrings("43.0", got_shadow);
+    }
+    try acct.expectZeroLeaks();
+}
+
+test "Stage 1 query kernels: O(N) top-k, wordwise bit NOT, masked sum/dot, parallel & hash group-by match oracle with zero leaks" {
+    const AccountingAllocator = @import("accounting_allocator.zig").AccountingAllocator;
+    var acct = AccountingAllocator.init(std.testing.allocator);
+    {
+        const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0, .max_workers = 4, .gpu_mode = .off });
+        defer s.destroy();
+
+        // 1. Top-K edge cases: ties, NaN, -0.0, +0.0, +/-Inf, i32/i64/f64, negative k, k > #x
+        const checks = [_][]const u8{
+            "x:0n -0.0 0.0 1.5 9.5 9.5 -10.0 0w -0w 3.0 2.0 9.5 0n 1.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0 21.0 22.0 23.0 24.0 25.0 26.0 27.0 28.0 29.0; ((5#>x)~(>x)[!5]) & ((5#<x)~(<x)[!5]) & ((-3#>x)~(-3#(>x))) & ((0#>x)~(0#(>x)))",
+            "xi:(!200)%7; ((10#>xi)~(>xi)[!10]) & ((10#<xi)~(<xi)[!10])",
+            // Wordwise ~mask across 64-bit word boundary (130 bits)
+            "b:(!130)>65; (~b)~(0=b)",
+            // Masked sum & masked dot at 0%, sparse, 50%, 100% selectivity (both x[&m] and x@&m)
+            "xf:1.5+!130; yf:2.0+!130; m0:(!130)<0; ms:(!130)<5; m50:(!130)<65; m1:(!130)<200; (0.0=+/xf[&m0]) & ((+/xf[&ms])=(+/xf@&ms)) & (1e-9>(((+/(xf[&m50])*yf[&m50])-(+/(xf@&m50)*yf@&m50))|(-((+/(xf[&m50])*yf[&m50])-(+/(xf@&m50)*yf@&m50))))) & (1e-9>(((+/(xf[&m1])*yf[&m1])-(+/xf*yf))|(-((+/(xf[&m1])*yf[&m1])-(+/xf*yf)))))",
+            // High-cardinality / wide-span hash fallback for #'=k and +/'v@=k
+            "kw:0 100000 50000 100000 0 0N 0N 50000; vw:1.0 2.5 3.0 4.5 5.0 6.0 7.0 8.0; dg:=kw; ((#'=kw)~(#'dg)) & ((+/'vw@=kw)~(+/'vw@dg)) & ((&/'vw@=kw)~(&/'vw@dg)) & ((|/'vw@=kw)~(|/'vw@dg))",
+            // Skewed small-span (>4096 rows) 4-bank direct group-by preserving exact first-seen key order
+            "ks:((5000#1),(5000#3),(5000#0),(5000#2)); vs:0.5+!20000; d:=ks; r1:+/'vs@=ks; r2:+/'vs@d; diff:(.r1)-(.r2); ((#'=ks)~(#'d)) & ((!r1)~(!r2)) & (1e-6>+/diff|-diff)",
+        };
+        for (checks) |expr| {
+            const r = try s.eval(expr);
+            defer s.heap.release(r);
+            try std.testing.expect(r.isBool() and r.asBool());
+        }
     }
     try acct.expectZeroLeaks();
 }
