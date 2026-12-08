@@ -2385,8 +2385,8 @@ fn emitFusedCudaBody(
                 try w.writeAll("v");
                 try w.writeUsize(node.b);
             },
-            .min, .max => {
-                try w.writeAll(if (node.op == .min) "fminf(v" else "fmaxf(v");
+            .min, .max, .fill => {
+                try w.writeAll(if (node.op == .min) "fminf(v" else if (node.op == .max) "fmaxf(v" else "kfillf(v");
                 try w.writeUsize(node.a);
                 try w.writeAll(", v");
                 try w.writeUsize(node.b);
@@ -2452,6 +2452,7 @@ fn buildFusedCudaInner(
     try w.writeAll(
         \\struct FusedConsts { float v[24]; };
         \\__device__ __forceinline__ float ksqrtf(float x) { return (x < 0.0f) ? __int_as_float(0x7fc00000) : sqrtf(x); }
+        \\__device__ __forceinline__ float kfillf(float a, float b) { union { float f; unsigned int u; } x = { b }; return ((x.u & 0x7fffffffu) > 0x7f800000u) ? a : b; }
         \\extern "C" {
         \\__global__ void k_fused_f32(
     );

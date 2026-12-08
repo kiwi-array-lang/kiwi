@@ -2043,6 +2043,13 @@ fn emitFusedMslBody(
                 try w.writeUsize(node.b);
                 try w.writeAll(")");
             },
+            .fill => {
+                try w.writeAll(if (vec4) "kfill4(v" else "kfill1(v");
+                try w.writeUsize(node.a);
+                try w.writeAll(", v");
+                try w.writeUsize(node.b);
+                try w.writeAll(")");
+            },
             .neg => {
                 try w.writeAll("-v");
                 try w.writeUsize(node.a);
@@ -2106,6 +2113,8 @@ fn buildFusedMslInner(
         \\using namespace metal;
         \\static inline float4 ksqrt4(float4 x) { return select(float4(NAN), sqrt(max(x, float4(0.0f))), x >= float4(0.0f)); }
         \\static inline float ksqrt1(float x) { return (x < 0.0f) ? NAN : sqrt(x); }
+        \\static inline float4 kfill4(float4 a, float4 b) { return select(b, a, (as_type<uint4>(b) & 0x7fffffffu) > 0x7f800000u); }
+        \\static inline float kfill1(float a, float b) { return ((as_type<uint>(b) & 0x7fffffffu) > 0x7f800000u) ? a : b; }
         \\kernel void fused_k(
     );
 

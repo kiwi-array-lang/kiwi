@@ -764,6 +764,34 @@ pub fn emitFusedStableHlo(
 
     for (0..plan.node_count) |ni| {
         const node = plan.nodes[ni];
+        if (node.op == .fill) {
+            try w.writeAll("    %nan");
+            try w.writeUsize(ni);
+            try w.writeAll(" = stablehlo.compare NE, %v");
+            try w.writeUsize(node.b);
+            try w.writeAll(", %v");
+            try w.writeUsize(node.b);
+            try w.writeAll(", FLOAT : (");
+            try writeShapeType(w, d0, d1);
+            try w.writeAll(", ");
+            try writeShapeType(w, d0, d1);
+            try w.writeAll(") -> ");
+            try writeShapeTypeElem(w, d0, d1, "i1");
+            try w.writeAll("\n    %v");
+            try w.writeUsize(ni);
+            try w.writeAll(" = stablehlo.select %nan");
+            try w.writeUsize(ni);
+            try w.writeAll(", %v");
+            try w.writeUsize(node.a);
+            try w.writeAll(", %v");
+            try w.writeUsize(node.b);
+            try w.writeAll(" : ");
+            try writeShapeTypeElem(w, d0, d1, "i1");
+            try w.writeAll(", ");
+            try writeShapeType(w, d0, d1);
+            try w.writeByte('\n');
+            continue;
+        }
         try w.writeAll("    %v");
         try w.writeUsize(ni);
         try w.writeAll(" = ");
@@ -834,6 +862,7 @@ pub fn emitFusedStableHlo(
                 try w.writeAll(" : ");
                 try writeShapeType(w, d0, d1);
             },
+            .fill => unreachable,
         }
         try w.writeByte('\n');
     }

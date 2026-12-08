@@ -165,7 +165,7 @@ fn rowKeysEqual(
 }
 
 /// Computes `(min_v, span)` if a single integer/sym key column fits in a direct LUT (`span <= max_span`).
-fn singleIntKeySpan(col: *const DenseHeader, nrows: usize, comptime max_span: usize) ?struct { min_v: i64, span: usize } {
+noinline fn singleIntKeySpan(col: *const DenseHeader, nrows: usize, max_span: usize) ?struct { min_v: i64, span: usize } {
     if (nrows == 0) return null;
     const dt = col.header.dtype;
     if (dt != .i8 and dt != .i16 and dt != .i32 and dt != .i64 and dt != .sym) return null;
@@ -183,7 +183,7 @@ fn singleIntKeySpan(col: *const DenseHeader, nrows: usize, comptime max_span: us
         else => return null,
     }
     const diff_ov = @subWithOverflow(hi, lo);
-    if (diff_ov[1] != 0 or diff_ov[0] < 0 or diff_ov[0] >= @as(i64, max_span)) return null;
+    if (diff_ov[1] != 0 or diff_ov[0] < 0 or @as(u64, @intCast(diff_ov[0])) >= max_span) return null;
     return .{ .min_v = lo, .span = @intCast(diff_ov[0] + 1) };
 }
 
@@ -666,9 +666,13 @@ noinline fn probeLutRange(
     end: usize,
     match: []i32,
 ) void {
+    const is_i32 = (comptime morsel_mod.supported) and (l_col.header.dtype == .i32);
+    const is_sym = (comptime morsel_mod.supported) and (l_col.header.dtype == .sym);
+    const raw32 = if (is_i32 or is_sym) l_col.payloadConst(.sym) else &[_]u32{};
     var i = start;
     while (i < end) : (i += 1) {
-        const diff_ov = @subWithOverflow(readKeyInt(l_col, i), min_v);
+        const kv: i64 = if (is_i32) @as(i32, @bitCast(raw32[i])) else if (is_sym) raw32[i] else readKeyInt(l_col, i);
+        const diff_ov = @subWithOverflow(kv, min_v);
         if (diff_ov[1] == 0 and diff_ov[0] >= 0 and @as(u64, @intCast(diff_ov[0])) < span) {
             match[i] = lut[@intCast(diff_ov[0])];
         } else {
@@ -739,7 +743,11 @@ noinline fn evalEquiJoinInner(
         }
 
         if (klen == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
-            if (singleIntKeySpan(r_keys[0], right.nrows, 65_536)) |sp| {
+            const lut_cap: usize = if (comptime morsel_mod.supported)
+                @min(@max(@as(usize, 65_536), right.nrows *| 4), 262_144)
+            else
+                65_536;
+            if (singleIntKeySpan(r_keys[0], right.nrows, lut_cap)) |sp| {
                 const lut = try arena.alloc(i32, sp.span);
                 @memset(lut, -1);
                 for (0..right.nrows) |r| {
@@ -787,7 +795,11 @@ noinline fn evalEquiJoinInner(
         var used_lut = false;
 
         if (klen == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
-            if (singleIntKeySpan(r_keys[0], right.nrows, 65_536)) |sp| {
+            const lut_cap: usize = if (comptime morsel_mod.supported)
+                @min(@max(@as(usize, 65_536), right.nrows *| 4), 262_144)
+            else
+                65_536;
+            if (singleIntKeySpan(r_keys[0], right.nrows, lut_cap)) |sp| {
                 const lut = try arena.alloc(i32, sp.span);
                 @memset(lut, -1);
                 var lut_dups = false;

@@ -1303,6 +1303,7 @@ const Compiler = struct {
             .percent => .div,
             .amp => .min,
             .pipe => .max,
+            .caret => .fill,
             else => null,
         };
     }

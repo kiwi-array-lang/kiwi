@@ -39,6 +39,9 @@ pub const FusedOp = enum(u8) {
     cos = 12,
     tanh = 13,
     sqrt = 14,
+
+    // Scalar-LHS float NaN fill (`a ^ b` where `a` is scalar, replaces NaN in `b` with `a`)
+    fill = 15,
 };
 
 pub const FusedNode = packed struct(u32) {
@@ -204,6 +207,16 @@ pub fn analyzeInputs(plan: *const FusedPlan, inputs: []const Value) ?AnalyzedInp
 
     if (!has_array) return null;
     if (res.work_dt != .f32) res.all_dense_f32 = false;
+
+    // Validate `.fill` (`a ^ b`): LHS must be scalar (list-LHS `^` is K `except` and must fall back).
+    for (plan.nodes[0..plan.node_count]) |nd| {
+        if (nd.op == .fill) {
+            const lhs = plan.nodes[nd.a];
+            const lhs_is_scalar = (lhs.op == .const_f64) or
+                (lhs.op == .input and (res.scalar_mask & (@as(u8, 1) << @intCast(lhs.a))) != 0);
+            if (!lhs_is_scalar) return null;
+        }
+    }
 
     // Pass 2: validate conformability across all array inputs (supports rank 1..max_rank with leading-axes broadcast).
     res.out_rank = max_rank_seen;
@@ -386,7 +399,7 @@ inline fn combineReduce(comptime T: type, red: FusedReduce, a: T, b: T) T {
     };
 }
 
-fn evalRangeStore(
+noinline fn evalRangeStore(
     comptime T: type,
     plan: *const FusedPlan,
     info: *const AnalyzedInputs,
@@ -408,7 +421,7 @@ fn evalRangeStore(
     }
 }
 
-fn evalRangeReduce(
+noinline fn evalRangeReduce(
     comptime T: type,
     plan: *const FusedPlan,
     info: *const AnalyzedInputs,
@@ -472,7 +485,7 @@ fn evalRangeReduce(
 
 /// Evaluates `plan` over `[offset .. offset + cnt)` in L1 stack tiles.
 /// If `out_direct` is non-null, writes the root node directly into `out_direct` to avoid a memcpy.
-fn evalTile(
+noinline fn evalTile(
     comptime T: type,
     plan: *const FusedPlan,
     info: *const AnalyzedInputs,
@@ -570,7 +583,7 @@ fn evalTile(
                     },
                 }
             },
-            .add, .sub, .mul, .div, .min, .max => {
+            .add, .sub, .mul, .div, .min, .max, .fill => {
                 const a_sc = is_sc[node.a];
                 const b_sc = is_sc[node.b];
                 if (a_sc and b_sc) {
@@ -582,6 +595,17 @@ fn evalTile(
                         @memset(dst_buf, sc_val[ni]);
                         ptrs[ni] = dst_buf;
                     }
+                } else if (node.op == .fill) {
+                    const av = sc_val[node.a];
+                    const bs = ptrs[node.b];
+                    const avec: Vec = @splat(av);
+                    var j: usize = 0;
+                    while (j + lanes <= cnt) : (j += lanes) {
+                        const bvec: Vec = bs[j..][0..lanes].*;
+                        dst_buf[j..][0..lanes].* = @select(T, bvec != bvec, avec, bvec);
+                    }
+                    while (j < cnt) : (j += 1) dst_buf[j] = if (bs[j] != bs[j]) av else bs[j];
+                    ptrs[ni] = dst_buf;
                 } else {
                     const kop: kernels.BinaryOp = switch (node.op) {
                         .add => .add,
@@ -663,6 +687,7 @@ inline fn applyBinScalar(comptime T: type, op: FusedOp, a: T, b: T) T {
         .div => a / b,
         .min => @min(a, b),
         .max => @max(a, b),
+        .fill => if (b != b) a else b,
         else => unreachable,
     };
 }
@@ -714,7 +739,7 @@ fn evalScalarOracle(
                 2 => in2_scalar,
                 else => unreachable,
             },
-            .add, .sub, .mul, .div, .min, .max => applyBinScalar(T, node.op, vals[node.a], vals[node.b]),
+            .add, .sub, .mul, .div, .min, .max, .fill => applyBinScalar(T, node.op, vals[node.a], vals[node.b]),
             .neg => -vals[node.a],
             .exp, .log, .sin, .cos, .tanh, .sqrt => applyUnaryScalar(T, node.op, vals[node.a]),
         };
@@ -856,6 +881,32 @@ test "differential oracle: 64 seeded random FusedPlan DAGs match scalar referenc
                     if (std.math.isFinite(acc)) try std.testing.expectApproxEqAbs(@as(f64, acc), got.asFloat(), 1e-3 * (@abs(@as(f64, acc)) + 1.0));
                 }
             }
+        }
+    }
+    try acct.expectZeroLeaks();
+}
+
+test "fused scalar^expr fill handles NaN, Inf, -0.0, integer 0N fallback, and list-LHS except with zero leaks" {
+    const AccountingAllocator = @import("accounting_allocator.zig").AccountingAllocator;
+    const Session = @import("session.zig").Session;
+    var acct = AccountingAllocator.init(std.testing.allocator);
+    {
+        const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0, .max_workers = 4, .gpu_mode = .off });
+        defer s.destroy();
+        const checks = [_][]const u8{
+            "9 = +/0^(1 0N 3 0N 5)",
+            "(1 3) ~ (1 2 3 4)^2 4",
+            "(1.0 3.0) ~ (1.0 2.0 3.0)^(1.0+1.0)",
+            "a:1.0 2.0 3.0; b:1.0 1.0 1.0; l:2.0 3.0; (,4.0) ~ (a+b)^l",
+            "a:1.0 0n 3.0; b:2.0 4.0 0n; f:10.0; 23.0 = +/f^(a+b)",
+            "a:1.0 0n 0w -0w; b:0.0 1.0 0.0 0.0; r:5.0^(a+b); (1.0=r[0])&(5.0=r[1])&(0w=r[2])&(-0w=r[3])",
+            "a:1.0 0n 3.0; b:1.0 1.0 1.0; r:0n^(a+b); (2.0=r[0])&(^r[1])&(4.0=r[2])",
+            "a:0.0 0n; b:-0.0 1.0; r:5.0^(a*b); (0.0=r[0])&(5.0=r[1])",
+        };
+        for (checks) |expr| {
+            const r = try s.eval(expr);
+            defer s.heap.release(r);
+            try std.testing.expect(r.isBool() and r.asBool());
         }
     }
     try acct.expectZeroLeaks();

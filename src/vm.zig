@@ -1221,7 +1221,7 @@ pub const Vm = struct {
                 }
                 return Value.float(c);
             },
-            .add, .sub, .mul, .div, .min, .max => {
+            .add, .sub, .mul, .div, .min, .max, .fill => {
                 // Preserve exact K right-to-left evaluation order!
                 const rhs = try self.evalFusedFallbackNode(plan, inputs, node.b);
                 defer self.heap.release(rhs);
@@ -1234,6 +1234,7 @@ pub const Vm = struct {
                     .div => .percent,
                     .min => .amp,
                     .max => .pipe,
+                    .fill => .caret,
                     else => unreachable,
                 };
                 return self.evalDyad(verb, lhs, rhs);
