@@ -350,25 +350,65 @@ pub fn importArray(session: *Session, schema: *const ArrowSchema, array: *const 
         return out;
     }
 
-    // 4. Variable-length strings / binary (`u`, `U`, `vu`, `z`, `Z`, `vz`) -> Kiwi string list (`.val` of `.u8`)
+    // 4. Variable-length strings / binary (`u`, `U`, `vu`, `z`, `Z`, `vz`) -> Arrow-layout `StringArray`
     if (std.mem.eql(u8, fmt, "u") or std.mem.eql(u8, fmt, "U") or std.mem.eql(u8, fmt, "vu") or
         std.mem.eql(u8, fmt, "z") or std.mem.eql(u8, fmt, "Z") or std.mem.eql(u8, fmt, "vz"))
     {
-        const out = try array_mod.initDense(heap, .val, len);
-        errdefer heap.release(out);
-        const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
-        @memset(dst, Value.nil());
+        if (len == 0) {
+            const empty_sa = try heap.allocStringArray(0, 0);
+            return Value.obj(&empty_sa.header);
+        }
         const validity = if (array.n_buffers >= 1 and array.buffers != null) array.buffers.?[0] else null;
         const any_nulls = hasAnyNulls(array, validity, offset, len);
-        for (0..len) |i| {
-            if (any_nulls and !bitIsValid(validity, offset + i)) {
-                dst[i] = try array_mod.initDense(heap, .u8, 0);
-            } else {
-                const s = try readUtf8Slice(fmt, array, offset, i);
-                dst[i] = try array_mod.fromSlice(heap, .u8, s);
+
+        // Fast 2-memcpy path for standard 32-bit-offset Arrow UTF-8 / binary (`u` / `z`) with zero nulls
+        if (!any_nulls and (std.mem.eql(u8, fmt, "u") or std.mem.eql(u8, fmt, "z"))) {
+            if (array.n_buffers < 3 or array.buffers == null) return error.Domain;
+            const offs: [*]const i32 = @ptrCast(@alignCast(array.buffers.?[1] orelse return error.Domain));
+            const base_off = offs[offset];
+            const end_off = offs[offset + len];
+            if (base_off >= 0 and end_off >= base_off) {
+                const total_bytes: usize = @intCast(end_off - base_off);
+                const sa = try heap.allocStringArray(len, total_bytes);
+                errdefer heap.releaseHeader(&sa.header);
+                var prev = base_off;
+                for (0..len + 1) |i| {
+                    const cur = offs[offset + i];
+                    if (cur < prev) return error.Domain;
+                    prev = cur;
+                    sa.offsets[i] = @intCast(cur - base_off);
+                }
+                if (total_bytes > 0) {
+                    const data: [*]const u8 = @ptrCast(array.buffers.?[2] orelse return error.Domain);
+                    @memcpy(sa.bytes, data[@intCast(base_off)..@intCast(end_off)]);
+                }
+                return Value.obj(&sa.header);
             }
         }
-        return out;
+
+        // General 2-pass path (`U`, `vu`, `Z`, `vz`, or nullable strings) -> single `StringArray`
+        var total_bytes: usize = 0;
+        for (0..len) |i| {
+            if (!any_nulls or bitIsValid(validity, offset + i)) {
+                const s = try readUtf8Slice(fmt, array, offset, i);
+                total_bytes = std.math.add(usize, total_bytes, s.len) catch return error.OutOfMemory;
+            }
+        }
+        const sa = try heap.allocStringArray(len, total_bytes);
+        errdefer heap.releaseHeader(&sa.header);
+        var bpos: usize = 0;
+        sa.offsets[0] = 0;
+        for (0..len) |i| {
+            if (!any_nulls or bitIsValid(validity, offset + i)) {
+                const s = try readUtf8Slice(fmt, array, offset, i);
+                if (s.len > 0) {
+                    @memcpy(sa.bytes[bpos .. bpos + s.len], s);
+                    bpos += s.len;
+                }
+            }
+            sa.offsets[i + 1] = @intCast(bpos);
+        }
+        return Value.obj(&sa.header);
     }
 
     // 5. Fixed-width primitives (2 buffers: [validity, data])
@@ -960,7 +1000,40 @@ pub fn exportValue(
         return;
     }
 
-    // 2. Dense / Strided / Range arrays
+    // 2. Zero-copy Arrow `"u"` (`utf8`) export for `StringArray`
+    if (hdr.kind == .string_array) {
+        const sa: *heap_mod.StringArray = @fieldParentPtr("header", @constCast(hdr));
+        if (sa.bytes.len > std.math.maxInt(i32)) return error.OutOfMemory;
+        _ = try initExportSchema(alloc, "u", name_opt, out_schema);
+        errdefer releaseSchema(out_schema);
+
+        const priv = alloc.create(ExportArrayPriv) catch return error.OutOfMemory;
+        priv.* = .{ .allocator = alloc, .heap = heap, .owner = owner };
+        retainOwner(owner);
+        heap.retainHeader(&sa.header);
+        priv.retained_hdr = &sa.header;
+        const empty_data = struct {
+            const b: [1]u8 = .{0};
+        };
+        priv.buffers = .{
+            null,
+            sa.offsets.ptr,
+            if (sa.bytes.len > 0) sa.bytes.ptr else &empty_data.b,
+        };
+        out_array.* = .{
+            .length = @intCast(sa.len),
+            .null_count = 0,
+            .offset = 0,
+            .n_buffers = 3,
+            .n_children = 0,
+            .buffers = &priv.buffers,
+            .release = releaseExportArray,
+            .private_data = priv,
+        };
+        return;
+    }
+
+    // 3. Dense / Strided / Range arrays
     if (hdr.kind != .dense_array and hdr.kind != .strided_view and hdr.kind != .range_array) return error.Type;
     const dense = try array_mod.ensureDense(heap, @constCast(hdr));
     defer heap.releaseHeader(&dense.header);

@@ -142,11 +142,23 @@ pub fn backendName() []const u8 {
 
 pub const vforce_min_len: usize = 32;
 
+pub const has_hw_simd: bool = !(builtin.cpu.arch == .wasm32 and !std.Target.wasm.featureSetHas(builtin.cpu.features, .simd128));
+
 /// Vectorized transcendental math: Apple Accelerate `vForce` on Apple,
-/// pure-Zig 8-wide SIMD (`@Vector(8, f32)`) for `exp`/`tanh`/`sqrt` on Linux/x86_64/Wasm.
+/// pure-Zig 8-wide SIMD (`@Vector(8, f32)`) for `exp`/`tanh`/`sqrt` on Linux/x86_64/Wasm+simd128.
 /// Supports in-place (`dst.ptr == src.ptr`).
-pub fn unaryMath(comptime T: type, op: UnaryMathOp, src: []const T, dst: []T) bool {
+pub noinline fn unaryMath(comptime T: type, op: UnaryMathOp, src: []const T, dst: []T) bool {
     std.debug.assert(src.len == dst.len);
+    if (comptime !has_hw_simd) return false;
+    if (op == .sqrt) {
+        if (comptime T == f32) {
+            simdSqrtF32(src, dst);
+            return true;
+        } else if (comptime T == f64) {
+            simdSqrtF64(src, dst);
+            return true;
+        }
+    }
     if (comptime is_apple_native) {
         if (src.len < vforce_min_len or src.len > std.math.maxInt(c_int)) return false;
 
@@ -282,12 +294,30 @@ pub fn simdSqrtF32(src: []const f32, dst: []f32) void {
     const zero: V8F32 = @splat(0.0);
     const nan_v: V8F32 = @splat(std.math.nan(f32));
     var i: usize = 0;
-    while (i + 8 <= src.len) : (i += 8) {
-        const x: V8F32 = src[i..][0..8].*;
-        dst[i..][0..8].* = @select(f32, x < zero, nan_v, @sqrt(@max(x, zero)));
+    while (i + 16 <= src.len) : (i += 16) {
+        const x0: V8F32 = src[i..][0..8].*;
+        const x1: V8F32 = src[i + 8 ..][0..8].*;
+        dst[i..][0..8].* = @select(f32, x0 < zero, nan_v, @sqrt(@max(x0, zero)));
+        dst[i + 8 ..][0..8].* = @select(f32, x1 < zero, nan_v, @sqrt(@max(x1, zero)));
     }
     while (i < src.len) : (i += 1) {
         dst[i] = if (src[i] < 0) std.math.nan(f32) else @sqrt(src[i]);
+    }
+}
+
+pub fn simdSqrtF64(src: []const f64, dst: []f64) void {
+    const V4F64 = @Vector(4, f64);
+    const zero: V4F64 = @splat(0.0);
+    const nan_v: V4F64 = @splat(std.math.nan(f64));
+    var i: usize = 0;
+    while (i + 8 <= src.len) : (i += 8) {
+        const x0: V4F64 = src[i..][0..4].*;
+        const x1: V4F64 = src[i + 4 ..][0..4].*;
+        dst[i..][0..4].* = @select(f64, x0 < zero, nan_v, @sqrt(@max(x0, zero)));
+        dst[i + 4 ..][0..4].* = @select(f64, x1 < zero, nan_v, @sqrt(@max(x1, zero)));
+    }
+    while (i < src.len) : (i += 1) {
+        dst[i] = if (src[i] < 0) std.math.nan(f64) else @sqrt(src[i]);
     }
 }
 
@@ -462,7 +492,7 @@ pub fn matmulSimd(
     matmulSimdRows(T, 0, m, n, k, a, lda, trans_a, b, ldb, trans_b, out, ldc);
 }
 
-fn matmulSimdRows(
+noinline fn matmulSimdRows(
     comptime T: type,
     row_start: usize,
     row_end: usize,
@@ -477,7 +507,8 @@ fn matmulSimdRows(
     out: []T,
     ldc: usize,
 ) void {
-    const lanes = 32 / @sizeOf(T);
+    const simd_b: usize = if (builtin.cpu.arch == .wasm32) (if (has_hw_simd) 16 else @sizeOf(T)) else 32;
+    const lanes = @max(@as(usize, 1), simd_b / @sizeOf(T));
     const Vec = @Vector(lanes, T);
 
     // Fast path 1: A normal, B transposed -> 4-row batched contiguous dot products on native (4x reuse of B rows).

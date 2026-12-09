@@ -71,6 +71,7 @@ const HipHostMallocFn = *const fn (*?*anyopaque, usize, u32) callconv(.c) CUresu
 const CuMemFreeHostFn = *const fn (*anyopaque) callconv(.c) CUresult;
 const CuMemcpyHtoDFn = *const fn (CUdeviceptr, *const anyopaque, usize) callconv(.c) CUresult;
 const CuMemcpyDtoHFn = *const fn (*anyopaque, CUdeviceptr, usize) callconv(.c) CUresult;
+const CuMemcpyDtoDFn = *const fn (CUdeviceptr, CUdeviceptr, usize) callconv(.c) CUresult;
 const CuMemcpyHtoDAsyncFn = *const fn (CUdeviceptr, *const anyopaque, usize, ?*anyopaque) callconv(.c) CUresult;
 const CuMemcpyDtoHAsyncFn = *const fn (*anyopaque, CUdeviceptr, usize, ?*anyopaque) callconv(.c) CUresult;
 const CuStreamCreateFn = *const fn (*?*anyopaque, u32) callconv(.c) CUresult;
@@ -262,6 +263,7 @@ const CudaRuntime = struct {
     cuMemFreeHost: ?CuMemFreeHostFn,
     cuMemcpyHtoD: CuMemcpyHtoDFn,
     cuMemcpyDtoH: CuMemcpyDtoHFn,
+    cuMemcpyDtoD: ?CuMemcpyDtoDFn = null,
     cuMemcpyHtoDAsync: ?CuMemcpyHtoDAsyncFn,
     cuMemcpyDtoHAsync: ?CuMemcpyDtoHAsyncFn,
     cuStreamCreate: ?CuStreamCreateFn,
@@ -398,6 +400,7 @@ fn initNvidiaCudaDriver() bool {
         .cuMemFreeHost = lookup(CuMemFreeHostFn, cuda_h, "cuMemFreeHost"),
         .cuMemcpyHtoD = cuMemcpyHtoD,
         .cuMemcpyDtoH = cuMemcpyDtoH,
+        .cuMemcpyDtoD = lookup(CuMemcpyDtoDFn, cuda_h, "cuMemcpyDtoD_v2") orelse lookup(CuMemcpyDtoDFn, cuda_h, "cuMemcpyDtoD"),
         .cuMemcpyHtoDAsync = lookup(CuMemcpyHtoDAsyncFn, cuda_h, "cuMemcpyHtoDAsync_v2") orelse lookup(CuMemcpyHtoDAsyncFn, cuda_h, "cuMemcpyHtoDAsync"),
         .cuMemcpyDtoHAsync = lookup(CuMemcpyDtoHAsyncFn, cuda_h, "cuMemcpyDtoHAsync_v2") orelse lookup(CuMemcpyDtoHAsyncFn, cuda_h, "cuMemcpyDtoHAsync"),
         .cuStreamCreate = lookup(CuStreamCreateFn, cuda_h, "cuStreamCreate"),
@@ -526,6 +529,7 @@ fn initAmdRocmDriver() bool {
         .cuMemFreeHost = lookup(CuMemFreeHostFn, hip_h, "hipHostFree"),
         .cuMemcpyHtoD = hipMemcpyHtoD,
         .cuMemcpyDtoH = hipMemcpyDtoH,
+        .cuMemcpyDtoD = lookup(CuMemcpyDtoDFn, hip_h, "hipMemcpyDtoD"),
         .cuMemcpyHtoDAsync = lookup(CuMemcpyHtoDAsyncFn, hip_h, "hipMemcpyHtoDAsync"),
         .cuMemcpyDtoHAsync = lookup(CuMemcpyDtoHAsyncFn, hip_h, "hipMemcpyDtoHAsync"),
         .cuStreamCreate = lookup(CuStreamCreateFn, hip_h, "hipStreamCreateWithFlags"),
@@ -661,22 +665,36 @@ const cuda_unary_src: [*:0]const u8 =
     \\    }
     \\#endif
     \\}
-    \\__global__ void k_reduce_rows_small_f32(const float* a, float* out, unsigned int rows, unsigned int cols, int op) {
+    \\__device__ __forceinline__ float load_any_cf(const unsigned char* base, int dt, unsigned int idx) {
+    \\    if (dt == 0) return reinterpret_cast<const float*>(base)[idx];
+    \\    unsigned short h = reinterpret_cast<const unsigned short*>(base)[idx];
+    \\    if (dt == 2) return __int_as_float((int)((unsigned int)h << 16));
+    \\    unsigned int s = (unsigned int)(h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x03ffu, u;
+    \\    if (e == 0u) { if (m == 0u) u = s; else { e = 1u; while ((m & 0x0400u) == 0u) { m <<= 1; --e; } m &= 0x03ffu; u = s | ((e + 112u) << 23) | (m << 13); } }
+    \\    else if (e == 31u) { u = s | 0x7f800000u | (m << 13) | (m ? 0x00400000u : 0u); }
+    \\    else { u = s | ((e + 112u) << 23) | (m << 13); }
+    \\    return __int_as_float((int)u);
+    \\}
+    \\__global__ void k_reduce_rows_small_f32(const unsigned char* a, float* out, unsigned int rows, unsigned int cols, int op_raw) {
     \\    unsigned int r = blockIdx.x * blockDim.x + threadIdx.x;
     \\    if (r >= rows) return;
-    \\    const float* row = a + r * cols;
-    \\    float acc = (op == 0) ? 0.0f : row[0];
+    \\    int dt = (op_raw >> 8) & 3;
+    \\    int op = op_raw & 0xff;
+    \\    unsigned int roff = r * cols;
+    \\    float acc = (op == 0) ? 0.0f : load_any_cf(a, dt, roff);
     \\    unsigned int c0 = (op == 0) ? 0u : 1u;
-    \\    for (unsigned int c = c0; c < cols; ++c) acc = reduce_comb(acc, row[c], op);
+    \\    for (unsigned int c = c0; c < cols; ++c) acc = reduce_comb(acc, load_any_cf(a, dt, roff + c), op);
     \\    out[r] = acc;
     \\}
-    \\__global__ void k_reduce_rows_wide_f32(const float* a, float* out, unsigned int cols, int op) {
+    \\__global__ void k_reduce_rows_wide_f32(const unsigned char* a, float* out, unsigned int cols, int op_raw) {
     \\    __shared__ float smem[256];
     \\    unsigned int tid = threadIdx.x;
     \\    unsigned int r = blockIdx.x;
-    \\    const float* row = a + r * cols;
+    \\    int dt = (op_raw >> 8) & 3;
+    \\    int op = op_raw & 0xff;
+    \\    unsigned int roff = r * cols;
     \\    float acc = (op == 0) ? 0.0f : ((op == 1) ? __int_as_float(0x7f800000) : __int_as_float(0xff800000));
-    \\    for (unsigned int c = tid; c < cols; c += 256u) acc = reduce_comb(acc, row[c], op);
+    \\    for (unsigned int c = tid; c < cols; c += 256u) acc = reduce_comb(acc, load_any_cf(a, dt, roff + c), op);
     \\    smem[tid] = acc;
     \\    __syncthreads();
     \\#ifdef __HIP_PLATFORM_AMD__
@@ -702,28 +720,32 @@ const cuda_unary_src: [*:0]const u8 =
     \\    if (desc) return ((best != best && v == v) || (v > best) || (v == best && idx < best_idx));
     \\    return ((best == best && v != v) || (v < best) || (v == best && idx < best_idx));
     \\}
-    \\__global__ void k_argmax_rows_small_f32(const float* a, int* out, unsigned int rows, unsigned int cols, int desc) {
+    \\__global__ void k_argmax_rows_small_f32(const unsigned char* a, int* out, unsigned int rows, unsigned int cols, int desc_raw) {
     \\    unsigned int r = blockIdx.x * blockDim.x + threadIdx.x;
     \\    if (r >= rows) return;
-    \\    const float* row = a + r * cols;
-    \\    float best = row[0];
+    \\    int dt = (desc_raw >> 8) & 3;
+    \\    int desc = desc_raw & 0xff;
+    \\    unsigned int roff = r * cols;
+    \\    float best = load_any_cf(a, dt, roff);
     \\    unsigned int best_idx = 0u;
     \\    for (unsigned int c = 1u; c < cols; ++c) {
-    \\        float v = row[c];
+    \\        float v = load_any_cf(a, dt, roff + c);
     \\        if (arg_better(v, c, best, best_idx, desc)) { best = v; best_idx = c; }
     \\    }
     \\    out[r] = (int)best_idx;
     \\}
-    \\__global__ void k_argmax_rows_wide_f32(const float* a, int* out, unsigned int cols, int desc) {
+    \\__global__ void k_argmax_rows_wide_f32(const unsigned char* a, int* out, unsigned int cols, int desc_raw) {
     \\    __shared__ float s_val[256];
     \\    __shared__ unsigned int s_idx[256];
     \\    unsigned int tid = threadIdx.x;
     \\    unsigned int r = blockIdx.x;
-    \\    const float* row = a + r * cols;
+    \\    int dt = (desc_raw >> 8) & 3;
+    \\    int desc = desc_raw & 0xff;
+    \\    unsigned int roff = r * cols;
     \\    float best = desc ? __int_as_float(0xff800000) : __int_as_float(0x7f800000);
     \\    unsigned int best_idx = 0xffffffffu;
     \\    for (unsigned int c = tid; c < cols; c += 256u) {
-    \\        float v = row[c];
+    \\        float v = load_any_cf(a, dt, roff + c);
     \\        if (arg_better(v, c, best, best_idx, desc)) { best = v; best_idx = c; }
     \\    }
     \\    s_val[tid] = best;
@@ -741,12 +763,16 @@ const cuda_unary_src: [*:0]const u8 =
     \\    }
     \\    if (tid == 0) out[r] = (int)(s_idx[0] == 0xffffffffu ? 0u : s_idx[0]);
     \\}
-    \\__global__ void k_broadcast2d_f32(const float* a, const float* v, float* o, unsigned int n, unsigned int cols, int op, int by_row, int swap) {
+    \\__global__ void k_broadcast2d_f32(const unsigned char* a, const unsigned char* v, float* o, unsigned int n, unsigned int cols, int op_raw, int by_row, int swap) {
     \\    unsigned int base = (blockIdx.x * blockDim.x + threadIdx.x) << 2;
     \\    if (base >= n) return;
+    \\    int adt = (op_raw >> 8) & 3;
+    \\    int vdt = (op_raw >> 10) & 3;
+    \\    int op = op_raw & 0xff;
     \\    for (unsigned int i = base; i < n && i < base + 4u; ++i) {
-    \\        float ve = by_row ? v[i % cols] : v[i / cols];
-    \\        o[i] = swap ? apply_bin(ve, a[i], op) : apply_bin(a[i], ve, op);
+    \\        float ae = load_any_cf(a, adt, i);
+    \\        float ve = load_any_cf(v, vdt, by_row ? (i % cols) : (i / cols));
+    \\        o[i] = swap ? apply_bin(ve, ae, op) : apply_bin(ae, ve, op);
     \\    }
     \\}
     \\}
@@ -892,6 +918,7 @@ const FusedCudaKey = struct {
     hash: u64 = 0,
     scalar_mask: u8 = 0,
     bcast_axis0_mask: u8 = 0,
+    dtype_bits: u16 = 0,
 };
 
 const FusedCudaEntry = struct {
@@ -953,6 +980,49 @@ fn cudaDropHook(dense: *const DenseHeader) void {
     }
 }
 
+pub const DLPackResidentInfo = struct {
+    dptr: u64,
+    dl_device_type: c_int, // 2 = kDLCUDA, 10 = kDLROCM
+};
+
+/// Synchronizes the owning stream and returns the raw VRAM device pointer for zero-copy DLPack export.
+pub fn exportResidentDevicePtr(dense: *const DenseHeader) ?DLPackResidentInfo {
+    if (comptime !is_cuda_host) return null;
+    if (!dense.header.flags.gpu_cached) return null;
+    lockResidency();
+    const entry_opt = g_residency.get(dense);
+    unlockResidency();
+    const entry = entry_opt orelse return null;
+    if (!entry.owner.makeCurrent()) return null;
+    if (!entry.owner.syncStream()) return null;
+    return .{
+        .dptr = @intCast(entry.dptr),
+        .dl_device_type = if (entry.owner.rt.api == .rocm) 10 else 2,
+    };
+}
+
+/// Copies an external DLPack CUDA/ROCm VRAM buffer directly into a VRAM-resident `DenseHeader` (DtoD).
+pub fn importFromDevicePtr(
+    self: *CudaContext,
+    out_dense: *DenseHeader,
+    src_dptr: u64,
+    bytes: usize,
+    is_rocm_src: bool,
+) bool {
+    if (comptime !is_cuda_host) return false;
+    if ((self.rt.api == .rocm) != is_rocm_src) return false;
+    if (!self.makeCurrent()) return false;
+    _ = self.syncStream();
+    if (bytes == 0) return true;
+    if (self.rt.cuMemcpyDtoD) |dtod| {
+        const dst_dptr = self.allocResidentOutput(out_dense, bytes) orelse return false;
+        if (dtod(dst_dptr, @intCast(src_dptr), bytes) == 0) return true;
+        cudaDropHook(out_dense);
+    }
+    const host_dst = out_dense.rawBytes() + heap_mod.dense_payload_offset;
+    return self.rt.cuMemcpyDtoH(host_dst, @intCast(src_dptr), bytes) == 0;
+}
+
 pub const CudaContext = struct {
     allocator: std.mem.Allocator,
     rt: *const CudaRuntime,
@@ -977,8 +1047,8 @@ pub const CudaContext = struct {
     buf_a: DeviceBuf = .{},
     buf_b: DeviceBuf = .{},
     buf_out: DeviceBuf = .{},
-    pin_a: PinnedBuf = .{},
-    pin_b: PinnedBuf = .{},
+    pin_ring: [4]PinnedBuf = @splat(.{}),
+    pin_cursor: u2 = 0,
     pin_out: PinnedBuf = .{},
     vram_pool: VramPool = .{},
     host_stage: []u8 = &.{},
@@ -1256,8 +1326,7 @@ pub const CudaContext = struct {
         self.buf_a.deinit(rt);
         self.buf_b.deinit(rt);
         self.buf_out.deinit(rt);
-        self.pin_a.deinit(rt);
-        self.pin_b.deinit(rt);
+        for (&self.pin_ring) |*p| p.deinit(rt);
         self.pin_out.deinit(rt);
         if (self.host_stage.len != 0) self.allocator.free(self.host_stage);
         if (self.module) |m| {
@@ -1279,6 +1348,12 @@ pub const CudaContext = struct {
             if (rt.cuDevicePrimaryCtxRelease) |rel| _ = rel(self.dev);
         }
         self.allocator.destroy(self);
+    }
+
+    inline fn nextPinned(self: *CudaContext) *PinnedBuf {
+        const slot = &self.pin_ring[self.pin_cursor];
+        self.pin_cursor +%= 1;
+        return slot;
     }
 
     fn ensurePinnedReady(self: *CudaContext, pin: *PinnedBuf, bytes: usize) bool {
@@ -1374,8 +1449,7 @@ pub const CudaContext = struct {
         else
             self.rt.cuCtxSynchronize() == 0;
         if (ok) {
-            self.pin_a.in_flight = false;
-            self.pin_b.in_flight = false;
+            for (&self.pin_ring) |*p| p.in_flight = false;
             self.pin_out.in_flight = false;
         }
         return ok;
@@ -1400,7 +1474,7 @@ pub const CudaContext = struct {
         if (!self.makeCurrent()) return false;
 
         const bytes = n * @sizeOf(f32);
-        var d_a = self.ensureResident(a_dense, &self.pin_a, bytes) orelse return false;
+        var d_a = self.ensureResident(a_dense, self.nextPinned(), bytes) orelse return false;
         var d_o: CUdeviceptr = undefined;
         if (a_dense == out_dense) {
             d_o = d_a;
@@ -1433,8 +1507,8 @@ pub const CudaContext = struct {
         if (!self.makeCurrent()) return false;
 
         const bytes = n * @sizeOf(f32);
-        var d_a = self.ensureResident(a_dense, &self.pin_a, bytes) orelse return false;
-        var d_b = self.ensureResident(b_dense, &self.pin_b, bytes) orelse return false;
+        var d_a = self.ensureResident(a_dense, self.nextPinned(), bytes) orelse return false;
+        var d_b = self.ensureResident(b_dense, self.nextPinned(), bytes) orelse return false;
         var d_o: CUdeviceptr = undefined;
         if (out_dense == a_dense) {
             d_o = d_a;
@@ -1472,7 +1546,7 @@ pub const CudaContext = struct {
         if (!self.makeCurrent()) return false;
 
         const bytes = n * @sizeOf(f32);
-        var d_a = self.ensureResident(a_dense, &self.pin_a, bytes) orelse return false;
+        var d_a = self.ensureResident(a_dense, self.nextPinned(), bytes) orelse return false;
         var d_o: CUdeviceptr = undefined;
         if (out_dense == a_dense) {
             d_o = d_a;
@@ -1501,7 +1575,7 @@ pub const CudaContext = struct {
         if (!self.makeCurrent()) return null;
 
         const bytes = n * @sizeOf(f32);
-        var d_a = self.ensureResident(a_dense, &self.pin_a, bytes) orelse return null;
+        var d_a = self.ensureResident(a_dense, self.nextPinned(), bytes) orelse return null;
 
         const block: u32 = 256;
         const grid: u32 = @max(@min(vec4Grid(n, block), 1024), 1);
@@ -1543,6 +1617,15 @@ pub const CudaContext = struct {
         };
     }
 
+    inline fn cudaDtCode(dt: heap_mod.DType) ?c_int {
+        return switch (dt) {
+            .f32 => 0,
+            .f16 => 1,
+            .bf16 => 2,
+            else => null,
+        };
+    }
+
     pub fn reduceRowsF32Resident(
         self: *CudaContext,
         op: ReduceOp,
@@ -1553,12 +1636,13 @@ pub const CudaContext = struct {
     ) bool {
         const launch = self.rt.cuLaunchKernel orelse return false;
         if (rows == 0 or cols == 0 or rows > std.math.maxInt(u32) or cols > std.math.maxInt(u32)) return false;
+        const adt = cudaDtCode(a_dense.header.dtype) orelse return false;
         if (!self.makeCurrent()) return false;
-        var d_a = self.ensureResident(a_dense, &self.pin_a, rows * cols * @sizeOf(f32)) orelse return false;
+        var d_a = self.ensureResident(a_dense, self.nextPinned(), rows * cols * a_dense.header.dtype.elemBytes()) orelse return false;
         var d_o = self.allocResidentOutput(out_dense, rows * @sizeOf(f32)) orelse return false;
         var rows_u32: u32 = @intCast(rows);
         var cols_u32: u32 = @intCast(cols);
-        var op_c: c_int = @intFromEnum(op);
+        var op_c: c_int = (adt << 8) | @as(c_int, @intFromEnum(op));
         if (cols < 64) {
             const func = self.reduce_rows_small_fn orelse return false;
             var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_o), @ptrCast(&rows_u32), @ptrCast(&cols_u32), @ptrCast(&op_c) };
@@ -1583,12 +1667,13 @@ pub const CudaContext = struct {
     ) bool {
         const launch = self.rt.cuLaunchKernel orelse return false;
         if (rows == 0 or cols == 0 or rows > std.math.maxInt(u32) or cols > std.math.maxInt(i32)) return false;
+        const adt = cudaDtCode(a_dense.header.dtype) orelse return false;
         if (!self.makeCurrent()) return false;
-        var d_a = self.ensureResident(a_dense, &self.pin_a, rows * cols * @sizeOf(f32)) orelse return false;
+        var d_a = self.ensureResident(a_dense, self.nextPinned(), rows * cols * a_dense.header.dtype.elemBytes()) orelse return false;
         var d_o = self.allocResidentOutput(out_dense, rows * @sizeOf(i32)) orelse return false;
         var rows_u32: u32 = @intCast(rows);
         var cols_u32: u32 = @intCast(cols);
-        var desc_c: c_int = if (descending) 1 else 0;
+        var desc_c: c_int = (adt << 8) | @as(c_int, if (descending) 1 else 0);
         if (cols < 64) {
             const func = self.argmax_rows_small_fn orelse return false;
             var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_o), @ptrCast(&rows_u32), @ptrCast(&cols_u32), @ptrCast(&desc_c) };
@@ -1618,10 +1703,12 @@ pub const CudaContext = struct {
         const launch = self.rt.cuLaunchKernel orelse return false;
         const n = rows * cols;
         if (n == 0 or n > std.math.maxInt(u32) or cols > std.math.maxInt(u32)) return false;
+        const adt = cudaDtCode(a_dense.header.dtype) orelse return false;
+        const vdt = cudaDtCode(v_dense.header.dtype) orelse return false;
         if (!self.makeCurrent()) return false;
         const v_len = if (by_row) cols else rows;
-        var d_a = self.ensureResident(a_dense, &self.pin_a, n * @sizeOf(f32)) orelse return false;
-        var d_v = self.ensureResident(v_dense, &self.pin_b, v_len * @sizeOf(f32)) orelse return false;
+        var d_a = self.ensureResident(a_dense, self.nextPinned(), n * a_dense.header.dtype.elemBytes()) orelse return false;
+        var d_v = self.ensureResident(v_dense, self.nextPinned(), v_len * v_dense.header.dtype.elemBytes()) orelse return false;
         var d_o: CUdeviceptr = undefined;
         if (out_dense == a_dense) {
             d_o = d_a;
@@ -1631,7 +1718,7 @@ pub const CudaContext = struct {
         }
         var n_u32: u32 = @intCast(n);
         var cols_u32: u32 = @intCast(cols);
-        var op_c: c_int = @intCast(op_code);
+        var op_c: c_int = (adt << 8) | (vdt << 10) | @as(c_int, op_code);
         var by_row_c: c_int = if (by_row) 1 else 0;
         var swap_c: c_int = if (swap) 1 else 0;
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_v), @ptrCast(&d_o), @ptrCast(&n_u32), @ptrCast(&cols_u32), @ptrCast(&op_c), @ptrCast(&by_row_c), @ptrCast(&swap_c) };
@@ -1657,7 +1744,8 @@ pub const CudaContext = struct {
         const launch = self.rt.cuLaunchKernel orelse return .none;
         if (!self.makeCurrent()) return .none;
 
-        const func = self.getOrCompileFusedFn(plan, scalar_mask, bcast_axis0_mask) orelse return .none;
+        const dtype_bits = fusion_mod.packInputDTypeBits(plan.num_inputs, denses);
+        const func = self.getOrCompileFusedFn(plan, scalar_mask, bcast_axis0_mask, dtype_bits) orelse return .none;
 
         var d_ins: [fusion_mod.max_inputs]CUdeviceptr = @splat(0);
         var arr_count: usize = 0;
@@ -1665,8 +1753,8 @@ pub const CudaContext = struct {
             if ((scalar_mask & (@as(u8, 1) << @intCast(ii))) != 0) continue;
             const d = denses[ii] orelse return .none;
             const is_bcast = (bcast_axis0_mask & (@as(u8, 1) << @intCast(ii))) != 0;
-            const bytes = (if (is_bcast) rows else n) * @sizeOf(f32);
-            const pin = if ((arr_count & 1) == 0) &self.pin_a else &self.pin_b;
+            const bytes = (if (is_bcast) rows else n) * d.header.dtype.elemBytes();
+            const pin = self.nextPinned();
             d_ins[arr_count] = self.ensureResident(d, pin, bytes) orelse return .none;
             arr_count += 1;
         }
@@ -1687,7 +1775,7 @@ pub const CudaContext = struct {
 
         if (plan.reduce == .none) {
             const od = out_dense orelse return .none;
-            var d_o = self.allocResidentOutput(od, n * @sizeOf(f32)) orelse return .none;
+            var d_o = self.allocResidentOutput(od, n * plan.out_dtype.elemBytes()) orelse return .none;
             params[arr_count] = @ptrCast(&d_o);
             params[arr_count + 1] = @ptrCast(&consts);
             params[arr_count + 2] = @ptrCast(&n_u32);
@@ -1745,17 +1833,20 @@ pub const CudaContext = struct {
         plan: *const fusion_mod.FusedPlan,
         scalar_mask: u8,
         bcast_axis0_mask: u8,
+        dtype_bits: u16,
     ) ?CUfunction {
         const key = FusedCudaKey{
             .hash = plan.hash,
             .scalar_mask = scalar_mask,
             .bcast_axis0_mask = bcast_axis0_mask,
+            .dtype_bits = dtype_bits,
         };
         for (self.fused_cache) |entry| {
             if (entry.func != null and
                 entry.key.hash == key.hash and
                 entry.key.scalar_mask == key.scalar_mask and
-                entry.key.bcast_axis0_mask == key.bcast_axis0_mask)
+                entry.key.bcast_axis0_mask == key.bcast_axis0_mask and
+                entry.key.dtype_bits == key.dtype_bits)
             {
                 return entry.func;
             }
@@ -1766,7 +1857,7 @@ pub const CudaContext = struct {
         const get_fn = rt.cuModuleGetFunction orelse return null;
 
         var src_buf: [8192]u8 = undefined;
-        const src_z = buildFusedCuda(&src_buf, plan, scalar_mask, bcast_axis0_mask) orelse return null;
+        const src_z = buildFusedCuda(&src_buf, plan, scalar_mask, bcast_axis0_mask, dtype_bits) orelse return null;
 
         const blob = self.compileRtcToBlob(src_z.ptr, if (rt.api == .rocm) "kiwi_fused.hip" else "kiwi_fused.cu") orelse return null;
         defer self.allocator.free(blob);
@@ -1816,8 +1907,8 @@ pub const CudaContext = struct {
         const b_bytes = b_rows * b_cols * @sizeOf(T);
         const c_bytes = m * n * @sizeOf(T);
 
-        const d_a = self.ensureResident(a_dense, &self.pin_a, a_bytes) orelse return false;
-        const d_b = self.ensureResident(b_dense, &self.pin_b, b_bytes) orelse return false;
+        const d_a = self.ensureResident(a_dense, self.nextPinned(), a_bytes) orelse return false;
+        const d_b = self.ensureResident(b_dense, self.nextPinned(), b_bytes) orelse return false;
         const d_c = self.allocResidentOutput(out_dense, c_bytes) orelse return false;
 
         const op_a = if (trans_a) self.rt.blas_op_t else self.rt.blas_op_n;
@@ -1970,8 +2061,8 @@ pub const CudaContext = struct {
         const b_bytes = batch * b_rows * b_cols * @sizeOf(T);
         const c_bytes = batch * m * n * @sizeOf(T);
 
-        const d_a = self.ensureResident(a_dense, &self.pin_a, a_bytes) orelse return false;
-        const d_b = self.ensureResident(b_dense, &self.pin_b, b_bytes) orelse return false;
+        const d_a = self.ensureResident(a_dense, self.nextPinned(), a_bytes) orelse return false;
+        const d_b = self.ensureResident(b_dense, self.nextPinned(), b_bytes) orelse return false;
         const d_c = self.allocResidentOutput(out_dense, c_bytes) orelse return false;
 
         const op_a = if (trans_a) self.rt.blas_op_t else self.rt.blas_op_n;
@@ -2111,10 +2202,11 @@ pub const CudaContext = struct {
         var n_u32: u32 = @intCast(n);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_o), @ptrCast(&n_u32) };
 
-        if (self.useAsyncPinned() and self.ensurePinnedReady(&self.pin_a, bytes) and self.ensurePinnedReady(&self.pin_out, bytes)) {
-            @memcpy(self.pin_a.ptr.?[0..bytes], std.mem.sliceAsBytes(a));
-            if (rt.cuMemcpyHtoDAsync.?(self.buf_a.ptr, self.pin_a.ptr.?, bytes, self.stream) != 0) return false;
-            self.pin_a.in_flight = true;
+        const pin_in = self.nextPinned();
+        if (self.useAsyncPinned() and self.ensurePinnedReady(pin_in, bytes) and self.ensurePinnedReady(&self.pin_out, bytes)) {
+            @memcpy(pin_in.ptr.?[0..bytes], std.mem.sliceAsBytes(a));
+            if (rt.cuMemcpyHtoDAsync.?(self.buf_a.ptr, pin_in.ptr.?, bytes, self.stream) != 0) return false;
+            pin_in.in_flight = true;
             if (launch(func, grid, 1, 1, block, 1, 1, 0, self.stream, &params, null) != 0) return false;
             if (rt.cuMemcpyDtoHAsync.?(self.pin_out.ptr.?, self.buf_out.ptr, bytes, self.stream) != 0) return false;
             if (!self.syncStream()) return false;
@@ -2229,8 +2321,8 @@ pub const CudaContext = struct {
         const b_cols = if (trans_b) k else n;
 
         // Async pinned H2D overlaps CPU staging of B with PCIe DMA of A
-        if (!self.uploadMatrix(T, &self.buf_a, &self.pin_a, a, a_rows, a_cols, lda)) return false;
-        if (!self.uploadMatrix(T, &self.buf_b, &self.pin_b, b, b_rows, b_cols, ldb)) return false;
+        if (!self.uploadMatrix(T, &self.buf_a, self.nextPinned(), a, a_rows, a_cols, lda)) return false;
+        if (!self.uploadMatrix(T, &self.buf_b, self.nextPinned(), b, b_rows, b_cols, ldb)) return false;
         const c_bytes = m * n * @sizeOf(T);
         if (!self.buf_out.ensure(rt, c_bytes)) return false;
 
@@ -2343,6 +2435,8 @@ fn emitFusedCudaBody(
     plan: *const fusion_mod.FusedPlan,
     scalar_mask: u8,
     bcast_axis0_mask: u8,
+    dtype_bits: u16,
+    use_vec4_lane: bool,
 ) error{NoSpaceLeft}!void {
     for (0..plan.node_count) |ni| {
         const node = plan.nodes[ni];
@@ -2357,18 +2451,23 @@ fn emitFusedCudaBody(
             },
             .input => {
                 const ii = node.a;
+                const dt_code: u16 = (dtype_bits >> @intCast(@as(usize, ii) * 2)) & 3;
                 if ((scalar_mask & (@as(u8, 1) << @intCast(ii))) != 0) {
                     try w.writeAll("c.v[");
                     try w.writeUsize(fusion_mod.max_nodes + ii);
                     try w.writeAll("]");
                 } else if ((bcast_axis0_mask & (@as(u8, 1) << @intCast(ii))) != 0) {
-                    try w.writeAll("in");
+                    try w.writeAll(if (dt_code == 2) "kbf16(in" else if (dt_code == 1) "kf16(in" else "in");
                     try w.writeUsize(ii);
-                    try w.writeAll("[i / cols]");
+                    try w.writeAll(if (dt_code != 0) "[i / cols])" else "[i / cols]");
+                } else if (use_vec4_lane) {
+                    try w.writeAll("a");
+                    try w.writeUsize(ii);
+                    try w.writeAll("[lane]");
                 } else {
-                    try w.writeAll("in");
+                    try w.writeAll(if (dt_code == 2) "kbf16(in" else if (dt_code == 1) "kf16(in" else "in");
                     try w.writeUsize(ii);
-                    try w.writeAll("[i]");
+                    try w.writeAll(if (dt_code != 0) "[i])" else "[i]");
                 }
             },
             .add, .sub, .mul, .div => {
@@ -2426,6 +2525,7 @@ fn emitFusedCudaBody(
                 try w.writeUsize(node.a);
                 try w.writeAll(")");
             },
+            else => unreachable,
         }
         try w.writeAll(";\n");
     }
@@ -2436,9 +2536,10 @@ pub fn buildFusedCuda(
     plan: *const fusion_mod.FusedPlan,
     scalar_mask: u8,
     bcast_axis0_mask: u8,
+    dtype_bits: u16,
 ) ?[:0]const u8 {
     var w = CudaWriter{ .buf = buf };
-    buildFusedCudaInner(&w, plan, scalar_mask, bcast_axis0_mask) catch return null;
+    buildFusedCudaInner(&w, plan, scalar_mask, bcast_axis0_mask, dtype_bits) catch return null;
     buf[w.pos] = 0;
     return buf[0..w.pos :0];
 }
@@ -2448,32 +2549,150 @@ fn buildFusedCudaInner(
     plan: *const fusion_mod.FusedPlan,
     scalar_mask: u8,
     bcast_axis0_mask: u8,
+    dtype_bits: u16,
 ) error{NoSpaceLeft}!void {
     try w.writeAll(
         \\struct FusedConsts { float v[24]; };
         \\__device__ __forceinline__ float ksqrtf(float x) { return (x < 0.0f) ? __int_as_float(0x7fc00000) : sqrtf(x); }
         \\__device__ __forceinline__ float kfillf(float a, float b) { union { float f; unsigned int u; } x = { b }; return ((x.u & 0x7fffffffu) > 0x7f800000u) ? a : b; }
+        \\
+    );
+    if ((dtype_bits & 0x5555) != 0) {
+        try w.writeAll(
+            \\__device__ __forceinline__ float kf16(unsigned short h) {
+            \\  unsigned int s = (unsigned int)(h & 0x8000u) << 16, e = (h >> 10) & 0x1fu, m = h & 0x03ffu, u;
+            \\  if (e == 0u) { if (m == 0u) u = s; else { e = 1u; while ((m & 0x0400u) == 0u) { m <<= 1; --e; } m &= 0x03ffu; u = s | ((e + 112u) << 23) | (m << 13); } }
+            \\  else if (e == 31u) { u = s | 0x7f800000u | (m << 13) | (m ? 0x00400000u : 0u); }
+            \\  else { u = s | ((e + 112u) << 23) | (m << 13); }
+            \\  return __int_as_float((int)u);
+            \\}
+            \\
+        );
+    }
+    if ((dtype_bits & 0xAAAA) != 0) {
+        try w.writeAll("__device__ __forceinline__ float kbf16(unsigned short b) { return __int_as_float((int)((unsigned int)b << 16)); }\n");
+    }
+    if (plan.reduce == .none and plan.out_dtype == .bf16) {
+        try w.writeAll("__device__ __forceinline__ unsigned short k2bf16(float x) { union { float f; unsigned int u; } t = { x }; t.u += ((t.u & 0x7fffffffu) > 0x7f800000u) ? 0x00400000u : (0x7fffu + ((t.u >> 16) & 1u)); return (unsigned short)(t.u >> 16); }\n");
+    }
+    if (plan.reduce == .none and plan.out_dtype == .f16) {
+        try w.writeAll(
+            \\__device__ __forceinline__ unsigned short k2f16(float x) {
+            \\  union { float f; unsigned int u; } t = { x };
+            \\  unsigned int s = (t.u >> 16) & 0x8000u, a = t.u & 0x7fffffffu;
+            \\  if (a > 0x7f800000u) return (unsigned short)(s | 0x7e00u);
+            \\  if (a >= 0x477fe000u) return (unsigned short)(s | 0x7c00u);
+            \\  if (a < 0x33000000u) return (unsigned short)s;
+            \\  if (a < 0x38800000u) {
+            \\    unsigned int sh = 125u - (a >> 23), m = 0x800000u | (a & 0x7fffffu);
+            \\    unsigned int r = m >> (sh + 1u);
+            \\    if ((m & ((1u << (sh + 1u)) - 1u)) > (1u << sh) || ((m & ((1u << (sh + 1u)) - 1u)) == (1u << sh) && (r & 1u))) ++r;
+            \\    return (unsigned short)(s | r);
+            \\  }
+            \\  unsigned int r = a + 0xc8000fffu + ((a >> 13) & 1u);
+            \\  return (unsigned short)(s | (r >> 13));
+            \\}
+            \\
+        );
+    }
+    try w.writeAll(
         \\extern "C" {
         \\__global__ void k_fused_f32(
     );
     for (0..plan.num_inputs) |ii| {
         if ((scalar_mask & (@as(u8, 1) << @intCast(ii))) != 0) continue;
-        try w.writeAll("const float* __restrict__ in");
+        const dt_code: u16 = (dtype_bits >> @intCast(ii * 2)) & 3;
+        try w.writeAll(if (dt_code != 0) "const unsigned short* __restrict__ in" else "const float* __restrict__ in");
         try w.writeUsize(ii);
         try w.writeAll(", ");
     }
-    try w.writeAll("float* __restrict__ out, FusedConsts c, unsigned int n, unsigned int cols) {\n");
+    const out_c_decl = if (plan.reduce == .none and (plan.out_dtype == .f16 or plan.out_dtype == .bf16))
+        "unsigned short* __restrict__ out, FusedConsts c, unsigned int n, unsigned int cols) {\n"
+    else
+        "float* __restrict__ out, FusedConsts c, unsigned int n, unsigned int cols) {\n";
+    try w.writeAll(out_c_decl);
 
     const root_ni = plan.node_count - 1;
     if (plan.reduce == .none) {
-        try w.writeAll("  unsigned int base = (blockIdx.x * blockDim.x + threadIdx.x) << 2;\n");
+        try w.writeAll("  unsigned int tid = blockIdx.x * blockDim.x + threadIdx.x;\n");
+        try w.writeAll("  unsigned int base = tid << 2;\n");
         try w.writeAll("  if (base >= n) return;\n");
+        if (bcast_axis0_mask == 0) {
+            try w.writeAll("  if (base + 4u <= n) {\n");
+            for (0..plan.num_inputs) |ii| {
+                if ((scalar_mask & (@as(u8, 1) << @intCast(ii))) != 0) continue;
+                const dt_code: u16 = (dtype_bits >> @intCast(ii * 2)) & 3;
+                if (dt_code == 0) {
+                    try w.writeAll("    float4 ld");
+                    try w.writeUsize(ii);
+                    try w.writeAll(" = reinterpret_cast<const float4*>(in");
+                    try w.writeUsize(ii);
+                    try w.writeAll(")[tid];\n    float a");
+                    try w.writeUsize(ii);
+                    try w.writeAll("[4] = { ld");
+                    try w.writeUsize(ii);
+                    try w.writeAll(".x, ld");
+                    try w.writeUsize(ii);
+                    try w.writeAll(".y, ld");
+                    try w.writeUsize(ii);
+                    try w.writeAll(".z, ld");
+                    try w.writeUsize(ii);
+                    try w.writeAll(".w };\n");
+                } else {
+                    const fn_nm = if (dt_code == 2) "kbf16" else "kf16";
+                    try w.writeAll("    uint2 ld");
+                    try w.writeUsize(ii);
+                    try w.writeAll(" = reinterpret_cast<const uint2*>(in");
+                    try w.writeUsize(ii);
+                    try w.writeAll(")[tid];\n    float a");
+                    try w.writeUsize(ii);
+                    try w.writeAll("[4] = { ");
+                    try w.writeAll(fn_nm);
+                    try w.writeAll("((unsigned short)ld");
+                    try w.writeUsize(ii);
+                    try w.writeAll(".x), ");
+                    try w.writeAll(fn_nm);
+                    try w.writeAll("((unsigned short)(ld");
+                    try w.writeUsize(ii);
+                    try w.writeAll(".x >> 16)), ");
+                    try w.writeAll(fn_nm);
+                    try w.writeAll("((unsigned short)ld");
+                    try w.writeUsize(ii);
+                    try w.writeAll(".y), ");
+                    try w.writeAll(fn_nm);
+                    try w.writeAll("((unsigned short)(ld");
+                    try w.writeUsize(ii);
+                    try w.writeAll(".y >> 16)) };\n");
+                }
+            }
+            try w.writeAll("    float r4[4];\n    #pragma unroll\n    for (unsigned int lane = 0u; lane < 4u; ++lane) {\n");
+            try emitFusedCudaBody(w, plan, scalar_mask, bcast_axis0_mask, dtype_bits, true);
+            try w.writeAll("      r4[lane] = v");
+            try w.writeUsize(root_ni);
+            if (plan.out_dtype == .f16) {
+                try w.writeAll(";\n    }\n    reinterpret_cast<uint2*>(out)[tid] = make_uint2((unsigned int)k2f16(r4[0]) | ((unsigned int)k2f16(r4[1]) << 16), (unsigned int)k2f16(r4[2]) | ((unsigned int)k2f16(r4[3]) << 16));\n    return;\n  }\n");
+            } else if (plan.out_dtype == .bf16) {
+                try w.writeAll(";\n    }\n    reinterpret_cast<uint2*>(out)[tid] = make_uint2((unsigned int)k2bf16(r4[0]) | ((unsigned int)k2bf16(r4[1]) << 16), (unsigned int)k2bf16(r4[2]) | ((unsigned int)k2bf16(r4[3]) << 16));\n    return;\n  }\n");
+            } else {
+                try w.writeAll(";\n    }\n    reinterpret_cast<float4*>(out)[tid] = make_float4(r4[0], r4[1], r4[2], r4[3]);\n    return;\n  }\n");
+            }
+        }
         try w.writeAll("  unsigned int lim = (base + 4u < n) ? (base + 4u) : n;\n");
         try w.writeAll("  #pragma unroll\n  for (unsigned int i = base; i < lim; ++i) {\n");
-        try emitFusedCudaBody(w, plan, scalar_mask, bcast_axis0_mask);
-        try w.writeAll("    out[i] = v");
-        try w.writeUsize(root_ni);
-        try w.writeAll(";\n  }\n}\n}\n");
+        try emitFusedCudaBody(w, plan, scalar_mask, bcast_axis0_mask, dtype_bits, false);
+        if (plan.out_dtype == .f16) {
+            try w.writeAll("    out[i] = k2f16(v");
+            try w.writeUsize(root_ni);
+            try w.writeAll(");\n  }\n}\n}\n");
+        } else if (plan.out_dtype == .bf16) {
+            try w.writeAll("    out[i] = k2bf16(v");
+            try w.writeUsize(root_ni);
+            try w.writeAll(");\n  }\n}\n}\n");
+        } else {
+            try w.writeAll("    out[i] = v");
+            try w.writeUsize(root_ni);
+            try w.writeAll(";\n  }\n}\n}\n");
+        }
         return;
     }
 
@@ -2504,7 +2723,7 @@ fn buildFusedCudaInner(
     );
     try w.writeAll(ident);
     try w.writeAll(";\n  for (unsigned int i = gid; i < n; i += stride) {\n");
-    try emitFusedCudaBody(w, plan, scalar_mask, bcast_axis0_mask);
+    try emitFusedCudaBody(w, plan, scalar_mask, bcast_axis0_mask, dtype_bits, false);
     try w.writeAll("    acc = ");
     try w.writeAll(comb_a);
     try w.writeAll("acc");
@@ -2602,9 +2821,33 @@ test "cuda and rocm cc fp64 rate, bf16 support, and fused kernel portability" {
     fplan.nodes[2] = .{ .op = .sub, .a = 1, .b = 0 };
     fplan.nodes[3] = .{ .op = .exp, .a = 2, .b = 0 };
     var cu_buf: [4096]u8 = undefined;
-    const cu_src = buildFusedCuda(&cu_buf, &fplan, 0, 1).?;
+    const cu_src = buildFusedCuda(&cu_buf, &fplan, 0, 1, 0).?;
     try std.testing.expect(std.mem.indexOf(u8, cu_src, "in0[i / cols]") != null);
     try std.testing.expect(std.mem.indexOf(u8, cu_src, "expf(v2)") != null);
     try std.testing.expect(std.mem.indexOf(u8, cu_src, "#ifdef __HIP_PLATFORM_AMD__") != null);
     try std.testing.expect(std.mem.indexOf(u8, cu_src, "__shfl_down_sync") != null);
+
+    var eplan = fplan;
+    eplan.reduce = .none;
+    const ew_src = buildFusedCuda(&cu_buf, &eplan, 0, 0, 0).?;
+    try std.testing.expect(std.mem.indexOf(u8, ew_src, "reinterpret_cast<const float4*>(in0)[tid]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, ew_src, "reinterpret_cast<float4*>(out)[tid] = make_float4") != null);
+
+    const half_src = buildFusedCuda(&cu_buf, &eplan, 0, 0, 1 | (2 << 2)).?;
+    try std.testing.expect(std.mem.indexOf(u8, half_src, "reinterpret_cast<const uint2*>(in0)[tid]") != null);
+    try std.testing.expect(std.mem.indexOf(u8, half_src, "kf16((unsigned short)ld0.x)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, half_src, "kbf16((unsigned short)ld1.x)") != null);
+
+    var out_f16_plan = eplan;
+    out_f16_plan.out_dtype = .f16;
+    out_f16_plan.computeHash();
+    const out_f16_src = buildFusedCuda(&cu_buf, &out_f16_plan, 0, 0, 1 | (2 << 2)).?;
+    try std.testing.expect(std.mem.indexOf(u8, out_f16_src, "unsigned short* __restrict__ out") != null);
+    try std.testing.expect(std.mem.indexOf(u8, out_f16_src, "k2f16(r4[0])") != null);
+
+    var out_bf16_plan = eplan;
+    out_bf16_plan.out_dtype = .bf16;
+    out_bf16_plan.computeHash();
+    const out_bf16_src = buildFusedCuda(&cu_buf, &out_bf16_plan, 0, 0, 2).?;
+    try std.testing.expect(std.mem.indexOf(u8, out_bf16_src, "k2bf16(r4[0])") != null);
 }

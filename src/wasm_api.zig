@@ -8,6 +8,7 @@ const wasm_alloc = std.heap.wasm_allocator;
 // ---------------------------------------------------------------------------
 
 var g_session: ?*kiwi.Session = null;
+var g_pinned_view: ?*kiwi.ObjHeader = null;
 var g_last_val: kiwi.Value = kiwi.Value.nil();
 var g_last_echo: bool = false;
 var g_last_rendered: []u8 = &.{};
@@ -19,8 +20,16 @@ var g_last_display_data: []u8 = &.{};
 var g_input_arena_buf: [256 * 1024]u8 = undefined;
 var g_input_arena_off: usize = 0;
 
+fn releasePinnedSlot(sess: *kiwi.Session, slot: *?*kiwi.ObjHeader) void {
+    if (slot.*) |hdr| {
+        sess.heap.releaseHeader(hdr);
+        slot.* = null;
+    }
+}
+
 fn clearLastOutputs() void {
     if (g_session) |s| {
+        releasePinnedSlot(s, &g_pinned_view);
         s.heap.release(g_last_val);
     }
     g_last_val = kiwi.Value.nil();
@@ -176,50 +185,12 @@ pub export fn kiwi_last_display_data_len() usize {
     return g_last_display_data.len;
 }
 
-const SyntaxToken = extern struct {
-    kind: u32,
-    start: u32,
-    end: u32,
-};
-
-/// Syntax highlighter backed directly by `kiwi.lexer` for the web REPL transcript.
+/// Syntax highlighter backed directly by `kiwi.lexer.syntaxTokenize` for the web REPL transcript.
 /// Kind IDs match `web/index.html`: 1=number, 2=string, 3=symbol, 4=ident, 5=verb, 6=adverb, 7=comment, 8=punct, 9=lambda.
 pub export fn kiwi_syntax_tokenize(src_ptr: [*]const u8, src_len: usize, out_ptr: usize, cap: u32) u32 {
-    const src = src_ptr[0..src_len];
-    const toks = kiwi.lexer.tokenize(wasm_alloc, src) catch return 0;
-    defer wasm_alloc.free(toks);
-
-    // Count non-eof/non-newline tokens
-    var total: u32 = 0;
-    for (toks) |t| {
-        if (t.kind != .eof and t.kind != .newline) total += 1;
-    }
-    if (out_ptr == 0 or cap == 0) return total;
-
-    const dst: [*]SyntaxToken = @ptrFromInt(out_ptr);
-    var written: u32 = 0;
-    for (toks) |t| {
-        if (t.kind == .eof or t.kind == .newline) continue;
-        if (written >= cap) break;
-        const kind: u32 = switch (t.kind) {
-            .int_lit, .float_lit, .bool_lit, .bytes_lit => 1,
-            .string_lit => 2,
-            .sym_lit => 3,
-            .ident => 4,
-            .verb, .double_colon => 5,
-            .adverb_over, .adverb_scan, .adverb_each, .adverb_each_right, .adverb_each_left, .adverb_each_prior => 6,
-            .lbrace, .rbrace => 9,
-            .lparen, .rparen, .lbracket, .rbracket, .semicolon => 8,
-            else => 0,
-        };
-        dst[written] = .{
-            .kind = kind,
-            .start = t.start,
-            .end = t.start + t.len,
-        };
-        written += 1;
-    }
-    return written;
+    const dst: ?[*]kiwi.lexer.SyntaxToken = if (out_ptr == 0 or cap == 0) null else @ptrFromInt(out_ptr);
+    const total = kiwi.lexer.syntaxTokenize(wasm_alloc, src_ptr[0..src_len], dst, cap);
+    return if (dst == null) @intCast(total) else @intCast(@min(total, cap));
 }
 
 // ---------------------------------------------------------------------------
@@ -228,6 +199,7 @@ pub export fn kiwi_syntax_tokenize(src_ptr: [*]const u8, src_len: usize, out_ptr
 
 const WasmHandle = struct {
     session: *kiwi.Session,
+    pinned_view: ?*kiwi.ObjHeader = null,
     last_out: []u8 = &.{},
     last_err: []const u8 = &.{},
 };
@@ -257,6 +229,7 @@ pub export fn kiwi_session_new() ?*anyopaque {
 pub export fn kiwi_session_free(raw: ?*anyopaque) void {
     const ptr = raw orelse return;
     const handle: *WasmHandle = @ptrCast(@alignCast(ptr));
+    releasePinnedSlot(handle.session, &handle.pinned_view);
     if (handle.last_out.len != 0) wasm_alloc.free(handle.last_out);
     handle.session.destroy();
     wasm_alloc.destroy(handle);
@@ -265,6 +238,7 @@ pub export fn kiwi_session_free(raw: ?*anyopaque) void {
 pub export fn kiwi_session_eval(raw: ?*anyopaque, src_ptr: [*]const u8, src_len: usize) i32 {
     const ptr = raw orelse return -1;
     const handle: *WasmHandle = @ptrCast(@alignCast(ptr));
+    releasePinnedSlot(handle.session, &handle.pinned_view);
     if (handle.last_out.len != 0) {
         wasm_alloc.free(handle.last_out);
         handle.last_out = &.{};
@@ -300,4 +274,201 @@ pub export fn kiwi_result_len(raw: ?*anyopaque) usize {
     const handle: *WasmHandle = @ptrCast(@alignCast(ptr));
     if (handle.last_err.len != 0) return handle.last_err.len;
     return handle.last_out.len;
+}
+
+// ---------------------------------------------------------------------------
+// 3. Zero-Copy Wasm Binary & Typed-Array ABI (Browser / WebGPU / Node / Edge)
+//    Accepts `raw = null` (0 in JS) for singleton `kiwi_init` session or a
+//    `kiwi_session_new` handle pointer.
+// ---------------------------------------------------------------------------
+
+/// 48-byte (`12 x u32`) zero-copy view descriptor in 32-bit Wasm linear memory.
+pub const WasmArrayView = extern struct {
+    dtype: u32 = 0, // kiwi_dtype_t (0=bool/bit, 1=u8, 2=i32, 3=i64, 4=f32, 5=f64, 6=i8, 7=i16, 8=f16, 9=bf16)
+    data_ptr: u32 = 0, // byte offset in wasm.memory.buffer
+    len: u32 = 0, // logical element count
+    ndim: u32 = 0, // rank (1..8)
+    dims: [8]u32 = @splat(0),
+};
+
+const ResolvedWasmSession = struct {
+    sess: *kiwi.Session,
+    pin: *?*kiwi.ObjHeader,
+};
+
+fn resolveWasmSession(raw: ?*anyopaque) ?ResolvedWasmSession {
+    if (raw) |p| {
+        const h: *WasmHandle = @ptrCast(@alignCast(p));
+        return .{ .sess = h.session, .pin = &h.pinned_view };
+    }
+    if (g_session == null) {
+        if (kiwi_init(0) != 0) return null;
+    }
+    return .{ .sess = g_session.?, .pin = &g_pinned_view };
+}
+
+fn cDtypeToKiwi(c_dtype: i32) ?kiwi.DType {
+    return switch (c_dtype) {
+        0 => .bit,
+        1 => .u8,
+        2 => .i32,
+        3 => .i64,
+        4 => .f32,
+        5 => .f64,
+        6 => .i8,
+        7 => .i16,
+        8 => .f16,
+        9 => .bf16,
+        else => null,
+    };
+}
+
+fn parseWasmDims(dims_ptr: ?[*]const u32, ndim: usize, out_dims: *[8]usize) ?usize {
+    if (ndim == 0 or ndim > 8) return null;
+    const raw = dims_ptr orelse return null;
+    var total: usize = 1;
+    for (0..ndim) |i| {
+        const d: usize = raw[i];
+        total = std.math.mul(usize, total, d) catch return null;
+        out_dims[i] = d;
+    }
+    return total;
+}
+
+/// Pre-allocates an uninitialized dense global array/buffer (`u8` for Parquet/IPC/safetensors bytes,
+/// `f32`/`f64`/`i32`/... for typed tensors) in Wasm linear memory, binds it to `name`, and returns
+/// the direct payload byte offset (`0` on error) so JS writes into `wasm.memory.buffer` with zero extra copy.
+pub export fn kiwi_wasm_alloc_global(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    c_dtype: i32,
+    dims_ptr: ?[*]const u32,
+    ndim: usize,
+) usize {
+    const rs = resolveWasmSession(raw) orelse return 0;
+    if (name_ptr == null or name_len == 0) return 0;
+    const dt = cDtypeToKiwi(c_dtype) orelse return 0;
+    var dims_buf: [8]usize = undefined;
+    const total = parseWasmDims(dims_ptr, ndim, &dims_buf) orelse return 0;
+
+    const sym_id = rs.sess.symbols.intern(name_ptr.?[0..name_len]) catch return 0;
+    releasePinnedSlot(rs.sess, rs.pin);
+
+    const shape_opt: ?[]const usize = if (ndim >= 2) dims_buf[0..ndim] else null;
+    const arr = rs.sess.heap.allocDense(dt, total, shape_opt) catch return 0;
+    const val = kiwi.Value.obj(&arr.header);
+    defer rs.sess.heap.release(val);
+    rs.sess.vm.setGlobal(sym_id, val) catch return 0;
+    return @intFromPtr(arr.rawBytes() + kiwi.heap.dense_payload_offset);
+}
+
+/// Copies a JS typed array (`u32` dims) or scalar (`ndim == 0`) from linear memory into global `name`.
+pub export fn kiwi_wasm_set_array(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    c_dtype: i32,
+    data_ptr: ?[*]const u8,
+    dims_ptr: ?[*]const u32,
+    ndim: usize,
+) i32 {
+    const rs = resolveWasmSession(raw) orelse return 10;
+    if (name_ptr == null or name_len == 0) return 3;
+    const sym_id = rs.sess.symbols.intern(name_ptr.?[0..name_len]) catch return 11;
+    releasePinnedSlot(rs.sess, rs.pin);
+
+    if (ndim == 0) {
+        const dp = data_ptr orelse return 4;
+        const v: kiwi.Value = switch (c_dtype) {
+            0 => kiwi.Value.fromBool(dp[0] != 0),
+            1 => kiwi.Value.char(dp[0]),
+            2 => kiwi.Value.inlineInt(@as(*align(1) const i32, @ptrCast(dp)).*),
+            3 => rs.sess.heap.intValue(@as(*align(1) const i64, @ptrCast(dp)).*) catch return 11,
+            4 => kiwi.Value.float32(@as(*align(1) const f32, @ptrCast(dp)).*),
+            5 => kiwi.Value.float(@as(*align(1) const f64, @ptrCast(dp)).*),
+            6 => kiwi.Value.inlineInt(@as(i8, @bitCast(dp[0]))),
+            7 => kiwi.Value.inlineInt(@as(*align(1) const i16, @ptrCast(dp)).*),
+            else => return 2,
+        };
+        defer rs.sess.heap.release(v);
+        rs.sess.vm.setGlobal(sym_id, v) catch return 11;
+        return 0;
+    }
+
+    const dt = cDtypeToKiwi(c_dtype) orelse return 2;
+    var dims_buf: [8]usize = undefined;
+    const total = parseWasmDims(dims_ptr, ndim, &dims_buf) orelse return 5;
+    if (total > 0 and data_ptr == null) return 4;
+
+    const shape_opt: ?[]const usize = if (ndim >= 2) dims_buf[0..ndim] else null;
+    const arr = rs.sess.heap.allocDense(dt, total, shape_opt) catch return 11;
+    errdefer rs.sess.heap.releaseHeader(&arr.header);
+
+    if (total > 0) {
+        if (dt == .bit) {
+            const dst = arr.payloadMut(.bit);
+            @memset(dst, 0);
+            for (data_ptr.?[0..total], 0..) |b, i| {
+                if (b != 0) dst[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
+            }
+        } else {
+            const nbytes = total * dt.elemBytes();
+            @memcpy((arr.rawBytes() + kiwi.heap.dense_payload_offset)[0..nbytes], data_ptr.?[0..nbytes]);
+        }
+    }
+    const val = kiwi.Value.obj(&arr.header);
+    defer rs.sess.heap.release(val);
+    rs.sess.vm.setGlobal(sym_id, val) catch return 11;
+    return 0;
+}
+
+/// Zero-copy view of a dense numeric/byte/bit global array in Wasm linear memory.
+/// Materializes lazy views/ranges into a session-pinned dense buffer valid until the next eval/mutation.
+pub export fn kiwi_wasm_get_array(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    out_view: ?*WasmArrayView,
+) i32 {
+    if (out_view) |o| o.* = .{};
+    const rs = resolveWasmSession(raw) orelse return 10;
+    const dst = out_view orelse return 4;
+    if (name_ptr == null or name_len == 0) return 3;
+    const sym_id = rs.sess.symbols.lookup(name_ptr.?[0..name_len]) orelse return 3;
+    if (sym_id >= rs.sess.vm.globals.items.len) return 3;
+    const val = rs.sess.vm.globals.items[sym_id];
+    if (val.isNil() or !val.isObj()) return 2;
+
+    const hdr = val.asObj();
+    if (hdr.kind != .dense_array and hdr.kind != .strided_view and hdr.kind != .range_array) return 2;
+    const c_dtype: u32 = switch (hdr.dtype) {
+        .bit => 0,
+        .u8 => 1,
+        .i32 => 2,
+        .i64 => 3,
+        .f32 => 4,
+        .f64 => 5,
+        .i8 => 6,
+        .i16 => 7,
+        .f16 => 8,
+        .bf16 => 9,
+        else => return 2,
+    };
+
+    const dense = kiwi.array.ensureDense(&rs.sess.heap, @constCast(hdr)) catch return 11;
+    releasePinnedSlot(rs.sess, rs.pin);
+    rs.pin.* = &dense.header;
+
+    var dims_buf: [1]usize = undefined;
+    const dims = dense.dimsSlice(&dims_buf);
+    var view = WasmArrayView{
+        .dtype = c_dtype,
+        .data_ptr = if (dense.len == 0) 0 else @intCast(@intFromPtr(dense.rawBytesConst() + kiwi.heap.dense_payload_offset)),
+        .len = @intCast(dense.len),
+        .ndim = @intCast(@min(dims.len, 8)),
+    };
+    for (0..view.ndim) |i| view.dims[i] = @intCast(dims[i]);
+    dst.* = view;
+    return 0;
 }

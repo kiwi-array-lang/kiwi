@@ -151,6 +151,8 @@ _RELEASE_ARRAY_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
 _CAP_NAME_SCHEMA = ctypes.create_string_buffer(b"arrow_schema")
 _CAP_NAME_ARRAY = ctypes.create_string_buffer(b"arrow_array")
 _CAP_NAME_STREAM = ctypes.create_string_buffer(b"arrow_array_stream")
+_CAP_NAME_DLTENSOR = ctypes.create_string_buffer(b"dltensor")
+_CAP_NAME_USED_DLTENSOR = ctypes.create_string_buffer(b"used_dltensor")
 
 # IMPORTANT: PyCapsule destructors run during dealloc when ob_refcnt == 0, so the
 # capsule parameter MUST be `c_void_p` (never `py_object`, which would INCREF/DECREF to 0!).
@@ -161,11 +163,67 @@ _PyCapsule_New.restype = ctypes.py_object
 _PyCapsule_GetPointer = ctypes.pythonapi.PyCapsule_GetPointer
 _PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
 _PyCapsule_GetPointer.restype = ctypes.c_void_p
+_PyCapsule_SetName = ctypes.pythonapi.PyCapsule_SetName
+_PyCapsule_SetName.argtypes = [ctypes.py_object, ctypes.c_char_p]
+_PyCapsule_SetName.restype = ctypes.c_int
+_PyCapsule_IsValidRaw = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_char_p)(
+    ctypes.cast(ctypes.pythonapi.PyCapsule_IsValid, ctypes.c_void_p).value
+)
 _PyCapsule_GetPointerRaw = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p, ctypes.c_char_p)(
     ctypes.cast(ctypes.pythonapi.PyCapsule_GetPointer, ctypes.c_void_p).value
 )
 
 _CAPSULE_KEEPALIVE: dict[int, Any] = {}
+
+
+class _CDLDevice(ctypes.Structure):
+    _fields_ = [("device_type", ctypes.c_int32), ("device_id", ctypes.c_int32)]
+
+
+class _CDLDataType(ctypes.Structure):
+    _fields_ = [("code", ctypes.c_uint8), ("bits", ctypes.c_uint8), ("lanes", ctypes.c_uint16)]
+
+
+class _CDLTensor(ctypes.Structure):
+    _fields_ = [
+        ("data", ctypes.c_void_p),
+        ("device", _CDLDevice),
+        ("ndim", ctypes.c_int32),
+        ("dtype", _CDLDataType),
+        ("shape", ctypes.POINTER(ctypes.c_int64)),
+        ("strides", ctypes.POINTER(ctypes.c_int64)),
+        ("byte_offset", ctypes.c_uint64),
+    ]
+
+
+class _CDLManagedTensor(ctypes.Structure):
+    pass
+
+
+_DLPACK_DELETER_FN = ctypes.CFUNCTYPE(None, ctypes.c_void_p)
+_CDLManagedTensor._fields_ = [
+    ("dl_tensor", _CDLTensor),
+    ("manager_ctx", ctypes.c_void_p),
+    ("deleter", ctypes.c_void_p),
+]
+
+
+def _release_dlpack_managed_ptr(m_ptr: int) -> None:
+    if not m_ptr:
+        return
+    m = _CDLManagedTensor.from_address(m_ptr)
+    if m.deleter:
+        _DLPACK_DELETER_FN(m.deleter)(m_ptr)
+
+
+@_PyCapsule_Destructor
+def _destroy_dlpack_capsule(cap_ptr: int) -> None:
+    # Per DLPack spec, consumers rename consumed capsules to "used_dltensor".
+    # PyCapsule_IsValid checks the name without setting a CPython exception!
+    if _PyCapsule_IsValidRaw(cap_ptr, _CAP_NAME_DLTENSOR):
+        m_ptr = _PyCapsule_GetPointerRaw(cap_ptr, _CAP_NAME_DLTENSOR)
+        if m_ptr:
+            _release_dlpack_managed_ptr(m_ptr)
 
 
 @_PyCapsule_Destructor
@@ -313,11 +371,37 @@ class EvalResult:
 class ArrowExport:
     """Zero-copy Arrow PyCapsule view of a Kiwi global (works directly with Polars, DuckDB, PyArrow, Pandas)."""
 
-    def __init__(self, session: "Session", name: str) -> None:
+    def __init__(
+        self,
+        session: "Session",
+        name: str,
+        cached_pair: Optional[tuple[_CArrowSchema, _CArrowArray]] = None,
+    ) -> None:
         self._session = session
         self._name = name
+        self._cached_pair: Optional[tuple[_CArrowSchema, _CArrowArray]] = cached_pair
+
+    def close(self) -> None:
+        pair = self._cached_pair
+        self._cached_pair = None
+        if pair is not None:
+            schema, array = pair
+            if schema.release:
+                _RELEASE_SCHEMA_FN(schema.release)(ctypes.addressof(schema))
+            if array.release:
+                _RELEASE_ARRAY_FN(array.release)(ctypes.addressof(array))
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
 
     def _export_pair(self) -> tuple[_CArrowSchema, _CArrowArray]:
+        pair = self._cached_pair
+        if pair is not None:
+            self._cached_pair = None
+            return pair
         schema = _CArrowSchema()
         array = _CArrowArray()
         raw_name = self._name.encode("utf-8")
@@ -475,6 +559,21 @@ def _load_cdll(lib_path: Path) -> ctypes.CDLL:
         ctypes.POINTER(_CArrowArray),
     ]
     lib.kiwi_export_arrow.restype = ctypes.c_int
+    lib.kiwi_export_dlpack.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    lib.kiwi_export_dlpack.restype = ctypes.c_int
+    lib.kiwi_import_dlpack.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_char_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+    ]
+    lib.kiwi_import_dlpack.restype = ctypes.c_int
     lib.kiwi_status_name.argtypes = [ctypes.c_int]
     lib.kiwi_status_name.restype = ctypes.c_char_p
     lib.kiwi_runtime_info.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t)]
@@ -603,6 +702,77 @@ def _maybe_hint_cuda_library() -> None:
 # ---------------------------------------------------------------------------
 # Clean-Slate Session API
 # ---------------------------------------------------------------------------
+
+
+class DLPackTensor:
+    """Zero-copy DLPack handle (`__dlpack__` / `__dlpack_device__`) for NumPy, PyTorch, JAX, CuPy, MLX, and ONNX Runtime."""
+
+    def __init__(self, session: "Session", name: str, allow_gpu: bool = True, cached_ptr: int = 0) -> None:
+        self._session = session
+        self.name = name
+        self._allow_gpu = allow_gpu
+        self._cached_ptr = cached_ptr
+
+    def close(self) -> None:
+        if self._cached_ptr:
+            ptr = self._cached_ptr
+            self._cached_ptr = 0
+            _release_dlpack_managed_ptr(ptr)
+
+    def __del__(self) -> None:
+        try:
+            self.close()
+        except Exception:
+            pass
+
+    def _export_ptr(self, allow_gpu: bool) -> int:
+        if self._cached_ptr:
+            m = _CDLManagedTensor.from_address(self._cached_ptr)
+            if allow_gpu or m.dl_tensor.device.device_type == 1:
+                ptr = self._cached_ptr
+                self._cached_ptr = 0
+                return ptr
+            self.close()
+        out_ptr = ctypes.c_void_p(0)
+        raw_name = self.name.encode("utf-8")
+        rc = self._session._lib.kiwi_export_dlpack(
+            self._session._require_handle(), raw_name, len(raw_name), 1 if allow_gpu else 0, ctypes.byref(out_ptr)
+        )
+        if rc != 0 or not out_ptr.value:
+            raise BridgeError(f"to_dlpack({self.name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+        return out_ptr.value
+
+    def __dlpack_device__(self) -> tuple[int, int]:
+        if not self._cached_ptr:
+            self._cached_ptr = self._export_ptr(self._allow_gpu)
+        m = _CDLManagedTensor.from_address(self._cached_ptr)
+        return (int(m.dl_tensor.device.device_type), int(m.dl_tensor.device.device_id))
+
+    def __dlpack__(
+        self,
+        *,
+        stream: Any = None,
+        max_version: Any = None,
+        dl_device: Optional[tuple[int, int]] = None,
+        copy: Optional[bool] = None,
+    ) -> Any:
+        _ = (stream, max_version, copy)
+        want_gpu = self._allow_gpu
+        if dl_device is not None:
+            req_type, req_id = dl_device
+            if req_id != 0:
+                raise BufferError(f"Unsupported DLPack device_id: {dl_device}")
+            if req_type == 1:
+                want_gpu = False
+            elif req_type not in (2, 10):
+                raise BufferError(f"Unsupported DLPack target device: {dl_device}")
+        ptr = self._export_ptr(want_gpu)
+        if dl_device is not None:
+            m = _CDLManagedTensor.from_address(ptr)
+            if int(m.dl_tensor.device.device_type) != dl_device[0]:
+                _release_dlpack_managed_ptr(ptr)
+                raise BufferError(f"Tensor {self.name!r} is not resident on requested DLPack device {dl_device}")
+        return _PyCapsule_New(ptr, _CAP_NAME_DLTENSOR, _destroy_dlpack_capsule)
 
 
 class Session:
@@ -742,7 +912,13 @@ class Session:
         if hasattr(value, "__arrow_c_array__"):
             self._import_arrow_array(name, value)
             return
-        if hasattr(value, "__array_interface__") or hasattr(value, "__array__"):
+        if hasattr(value, "__array_interface__"):
+            self._set_numpy(name, value)
+            return
+        if hasattr(value, "__dlpack__"):
+            self.from_dlpack(name, value)
+            return
+        if hasattr(value, "__array__"):
             self._set_numpy(name, value)
             return
         # Fallback for older Pandas DataFrames without __arrow_c_stream__
@@ -782,6 +958,28 @@ class Session:
         buf = (ctype * view.len).from_address(view.data)
         return np.ctypeslib.as_array(buf).reshape(shape).copy()
 
+    def to_dlpack(self, name: str, *, allow_gpu: bool = True) -> DLPackTensor:
+        """Return a zero-copy DLPack handle (`np.from_dlpack(k.to_dlpack('X'))`, `torch.from_dlpack(k.to_dlpack('X'))`)."""
+        out_ptr = ctypes.c_void_p(0)
+        raw_name = name.encode("utf-8")
+        rc = self._lib.kiwi_export_dlpack(
+            self._require_handle(), raw_name, len(raw_name), 1 if allow_gpu else 0, ctypes.byref(out_ptr)
+        )
+        if rc != 0 or not out_ptr.value:
+            raise BridgeError(f"to_dlpack({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+        return DLPackTensor(self, name, allow_gpu=allow_gpu, cached_ptr=out_ptr.value)
+
+    def from_dlpack(self, name: str, obj: Any) -> None:
+        """Import any DLPack tensor (`__dlpack__` producer or `dltensor` PyCapsule, CPU or CUDA/ROCm VRAM) into global `name`."""
+        cap = obj.__dlpack__() if hasattr(obj, "__dlpack__") else obj
+        m_ptr = _PyCapsule_GetPointer(cap, b"dltensor")
+        raw_name = name.encode("utf-8")
+        rc = self._lib.kiwi_import_dlpack(self._require_handle(), raw_name, len(raw_name), m_ptr)
+        if rc != 0:
+            raise BridgeError(f"from_dlpack({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
+        # Ownership transferred and deleter already run by kiwi_import_dlpack; mark capsule consumed per DLPack spec.
+        _PyCapsule_SetName(cap, _CAP_NAME_USED_DLTENSOR)
+
     def to_arrow(self, name: str) -> ArrowExport:
         """Return a zero-copy Arrow PyCapsule handle (ArrowTable for tables -> __arrow_c_stream__, ArrowArray for 1D vectors -> __arrow_c_array__)."""
         schema = _CArrowSchema()
@@ -793,11 +991,8 @@ class Session:
         if rc != 0:
             raise BridgeError(f"to_arrow({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
         is_struct = schema.format == b"+s"
-        if schema.release:
-            _RELEASE_SCHEMA_FN(schema.release)(ctypes.addressof(schema))
-        if array.release:
-            _RELEASE_ARRAY_FN(array.release)(ctypes.addressof(array))
-        return ArrowTable(self, name) if is_struct else ArrowArray(self, name)
+        cls = ArrowTable if is_struct else ArrowArray
+        return cls(self, name, cached_pair=(schema, array))
 
     def get(self, name: str) -> Any:
         """Fetch a Kiwi global in its most natural Python form (NumPy array for dense numerics, ArrowExport for tables/symbols/strings, or Python scalar)."""
@@ -811,18 +1006,11 @@ class Session:
                 return self.to_numpy(name)
             except ImportError:
                 return self.to_arrow(name)
-        # Try Arrow export (tables, symbol vectors, string lists, bool vectors)
-        schema = _CArrowSchema()
-        array = _CArrowArray()
-        rc_a = self._lib.kiwi_export_arrow(
-            self._require_handle(), raw_name, len(raw_name), ctypes.byref(schema), ctypes.byref(array)
-        )
-        if rc_a == 0:
-            if schema.release:
-                _RELEASE_SCHEMA_FN(schema.release)(ctypes.addressof(schema))
-            if array.release:
-                _RELEASE_ARRAY_FN(array.release)(ctypes.addressof(array))
+        # Try Arrow export once (tables, symbol vectors, string lists, bool vectors)
+        try:
             return self.to_arrow(name)
+        except BridgeError:
+            pass
         # Fallback: scalar via eval
         res = self.eval(name)
         if res.status != "ok":

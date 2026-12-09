@@ -83,6 +83,10 @@ pub const Opcode = enum(u8) {
     fast_topk_desc,
     fast_masked_sum,
     fast_masked_dot,
+    fast_where_index,
+    fast_where_project,
+    fast_where_project_sum,
+    fast_masked_gb,
     fast_fused,
     jmp,
     jmp_if_false,
@@ -430,7 +434,7 @@ const Compiler = struct {
         try self.compileExpr(root, dst);
         _ = try self.emit(.{ .op = .ret, .dst = dst, .a = 0, .b = 0 });
 
-        const move_flags = try computeMoveFlags(self.allocator, self.insts.items, self.fused_plans.items, @intCast(self.locals.items.len));
+        const move_flags = try computeMoveFlags(self.allocator, self.insts.items, self.fused_plans.items, self.children.items, @intCast(self.locals.items.len));
 
         const out = self.allocator.create(Code) catch |err| {
             self.allocator.free(move_flags);
@@ -626,6 +630,30 @@ const Compiler = struct {
                 _ = try self.emit(.{ .op = .monad_verb, .dst = dst, .a = rhs_reg, .b = @backingInt(m.verb) });
             },
             .dyad => |d| {
+                if (d.verb == .at) {
+                    if (self.matchWhereProject(idx)) |wp| {
+                        const mark = self.next_reg;
+                        defer self.freeRegTo(mark);
+                        const base = try self.allocReg();
+                        _ = try self.allocReg();
+                        _ = try self.allocReg();
+                        try self.compileExpr(wp.col, @intCast(base + 2));
+                        try self.compileExpr(wp.mask, @intCast(base + 1));
+                        try self.compileExpr(wp.arr, base);
+                        _ = try self.emit(.{ .op = .fast_where_project, .dst = dst, .a = base, .b = 0 });
+                        return;
+                    }
+                    if (self.matchIndexedWhere(idx)) |wm| {
+                        const mark = self.next_reg;
+                        defer self.freeRegTo(mark);
+                        const x_reg = try self.allocReg();
+                        const m_reg = try self.allocReg();
+                        try self.compileExpr(wm.mask, m_reg);
+                        try self.compileExpr(wm.arr, x_reg);
+                        _ = try self.emit(.{ .op = .fast_where_index, .dst = dst, .a = x_reg, .b = m_reg });
+                        return;
+                    }
+                }
                 if (d.verb == .hash) {
                     const rhs_node = self.ast.nodes.items[d.rhs];
                     if (rhs_node == .monad and (rhs_node.monad.verb == .lt or rhs_node.monad.verb == .gt)) {
@@ -643,6 +671,16 @@ const Compiler = struct {
                             .b = x_reg,
                         });
                         return;
+                    }
+                }
+                if (d.verb == .dollar) {
+                    const lhs_node = self.ast.nodes.items[d.lhs];
+                    if (lhs_node == .sym_lit) {
+                        const s = lhs_node.sym_lit.slice(self.ast.src);
+                        if (std.mem.eql(u8, s, "`f16") or std.mem.eql(u8, s, "`bf16")) {
+                            const out_dt: DType = if (s.len == 4) .f16 else .bf16;
+                            if (try self.tryCompileFusedOut(d.rhs, dst, out_dt)) return;
+                        }
                     }
                 }
                 if (verbToFusedOp(d.verb) != null) {
@@ -723,6 +761,16 @@ const Compiler = struct {
                                 _ = try self.emit(.{ .op = .fast_dot, .dst = dst, .a = l_reg, .b = r_reg });
                                 return;
                             }
+                            if (self.matchWhereProject(args[0])) |wp| {
+                                const base = try self.allocReg();
+                                _ = try self.allocReg();
+                                _ = try self.allocReg();
+                                try self.compileExpr(wp.col, @intCast(base + 2));
+                                try self.compileExpr(wp.mask, @intCast(base + 1));
+                                try self.compileExpr(wp.arr, base);
+                                _ = try self.emit(.{ .op = .fast_where_project_sum, .dst = dst, .a = base, .b = 0 });
+                                return;
+                            }
                             if (self.matchIndexedWhere(args[0])) |wm| {
                                 const m_reg = try self.allocReg();
                                 const x_reg = try self.allocReg();
@@ -750,6 +798,48 @@ const Compiler = struct {
                             _ = try self.emit(.{ .op = fg.op, .dst = dst, .a = v_reg, .b = k_reg });
                         }
                         return;
+                    }
+                    if (self.matchWhereProject(idx)) |wp| {
+                        const mark = self.next_reg;
+                        defer self.freeRegTo(mark);
+                        const base = try self.allocReg();
+                        _ = try self.allocReg();
+                        _ = try self.allocReg();
+                        try self.compileExpr(wp.col, @intCast(base + 2));
+                        try self.compileExpr(wp.mask, @intCast(base + 1));
+                        try self.compileExpr(wp.arr, base);
+                        _ = try self.emit(.{ .op = .fast_where_project, .dst = dst, .a = base, .b = 0 });
+                        return;
+                    }
+                    if (self.matchIndexedWhere(idx)) |wm| {
+                        const mark = self.next_reg;
+                        defer self.freeRegTo(mark);
+                        const x_reg = try self.allocReg();
+                        const m_reg = try self.allocReg();
+                        try self.compileExpr(wm.mask, m_reg);
+                        try self.compileExpr(wm.arr, x_reg);
+                        _ = try self.emit(.{ .op = .fast_where_index, .dst = dst, .a = x_reg, .b = m_reg });
+                        return;
+                    }
+                } else if (args.len == 3) {
+                    const callee_node = self.ast.nodes.items[a.callee];
+                    if (callee_node == .ident) {
+                        const cname = callee_node.ident.slice(self.ast.src);
+                        if (std.mem.eql(u8, cname, "gb") and !self.isLexicalVar(cname)) {
+                            if (self.matchIndexedWhere(args[1])) |wm| {
+                                const mark = self.next_reg;
+                                defer self.freeRegTo(mark);
+                                const base = try self.allocReg();
+                                for (0..4) |_| _ = try self.allocReg();
+                                try self.compileExpr(args[2], @intCast(base + 3));
+                                try self.compileExpr(wm.mask, @intCast(base + 4));
+                                try self.compileExpr(wm.arr, @intCast(base + 2));
+                                try self.compileExpr(args[0], @intCast(base + 1));
+                                try self.compileExpr(a.callee, base);
+                                _ = try self.emit(.{ .op = .fast_masked_gb, .dst = dst, .a = base, .b = 0 });
+                                return;
+                            }
+                        }
                     }
                 }
 
@@ -1042,6 +1132,29 @@ const Compiler = struct {
         return null;
     }
 
+    const WhereProjectMatch = struct {
+        arr: NodeIdx,
+        mask: NodeIdx,
+        col: NodeIdx,
+    };
+
+    fn matchWhereProject(self: *const Compiler, idx: NodeIdx) ?WhereProjectMatch {
+        const node = self.ast.nodes.items[idx];
+        if (node == .dyad and node.dyad.verb == .at) {
+            if (self.matchIndexedWhere(node.dyad.lhs)) |wm| {
+                return .{ .arr = wm.arr, .mask = wm.mask, .col = node.dyad.rhs };
+            }
+        } else if (node == .apply) {
+            const sub_args = self.ast.extraSlice(node.apply.args_start, node.apply.args_len);
+            if (sub_args.len == 1) {
+                if (self.matchIndexedWhere(node.apply.callee)) |wm| {
+                    return .{ .arr = wm.arr, .mask = wm.mask, .col = sub_args[0] };
+                }
+            }
+        }
+        return null;
+    }
+
     const FastGroupMatch = struct {
         op: Opcode,
         v_node: NodeIdx,
@@ -1101,6 +1214,10 @@ const Compiler = struct {
     }
 
     fn tryCompileFused(self: *Compiler, root_idx: NodeIdx, dst: u8) KError!bool {
+        return self.tryCompileFusedOut(root_idx, dst, .f32);
+    }
+
+    fn tryCompileFusedOut(self: *Compiler, root_idx: NodeIdx, dst: u8, out_dt: DType) KError!bool {
         if (self.fused_plans.items.len >= 255) return false;
 
         var reduce: FusedReduce = .none;
@@ -1111,6 +1228,7 @@ const Compiler = struct {
             const args = self.ast.extraSlice(root_node.apply.args_start, root_node.apply.args_len);
             if (args.len != 1) return false;
             if (self.matchFastAdverb1(root_node.apply.callee)) |fop| {
+                if (out_dt != .f32) return false;
                 reduce = switch (fop) {
                     .sum_over => .sum,
                     .min_over => .min,
@@ -1125,17 +1243,56 @@ const Compiler = struct {
                 const cname = callee_node.ident.slice(self.ast.src);
                 if (matchMathBuiltinName(cname) == null or self.isLexicalVar(cname)) return false;
             }
+        } else if (out_dt != .f32) {
+            switch (root_node) {
+                .dyad => |d| if (verbToFusedOp(d.verb) == null) return false,
+                .monad => |m| if (m.verb != .minus and m.verb != .percent) return false,
+                else => return false,
+            }
         }
 
         var builder = FusedBuilder{ .comp = self };
         builder.plan.reduce = reduce;
+        builder.plan.out_dtype = out_dt;
+
+        // First try boolean multi-predicate fusion (`&`/`|` over `<`/`>`/`=` comparisons, optional `+/`)
+        if (out_dt == .f32 and (reduce == .none or reduce == .sum)) {
+            if (builder.isBoolPredCandidate(expr_idx)) {
+                if (builder.lowerPredBool(expr_idx) != null) {
+                    const pred_ops: u8 = builder.op_count + @as(u8, @intFromBool(reduce != .none));
+                    if (pred_ops >= 2 and builder.op_count >= 1 and builder.plan.num_inputs >= 1) {
+                        builder.plan.is_bool_pred = true;
+                        builder.plan.computeHash();
+                        const plan_idx: u8 = @intCast(self.fused_plans.items.len);
+                        try self.fused_plans.append(self.allocator, builder.plan);
+
+                        const mark = self.next_reg;
+                        defer self.freeRegTo(mark);
+                        const num_in: usize = builder.plan.num_inputs;
+                        const base = try self.allocReg();
+                        for (1..num_in) |_| _ = try self.allocReg();
+                        for (0..num_in) |ii| {
+                            try self.compileExpr(builder.input_nodes[ii], @intCast(base + ii));
+                        }
+                        _ = try self.emit(.{ .op = .fast_fused, .dst = dst, .a = base, .b = plan_idx });
+                        return true;
+                    }
+                }
+                builder = FusedBuilder{ .comp = self };
+                builder.plan.reduce = reduce;
+            }
+        }
 
         const root_ni = builder.lowerNode(expr_idx) orelse return false;
         _ = root_ni;
 
-        // Require at least 2 total ops (elementwise ops + optional reduction) and >= 1 runtime input.
-        const total_ops: u8 = builder.op_count + @as(u8, @intFromBool(reduce != .none));
+        // Require at least 2 total ops (elementwise ops + optional reduction / downcast) and >= 1 runtime input.
+        const total_ops: u8 = builder.op_count + @as(u8, @intFromBool(reduce != .none)) + @as(u8, @intFromBool(out_dt != .f32));
         if (total_ops < 2 or builder.op_count == 0 or builder.plan.num_inputs == 0) return false;
+
+        if (out_dt != .f32) {
+            builder.plan.out_cast_sym = try self.symbols.intern(if (out_dt == .f16) "f16" else "bf16");
+        }
 
         // Keep bare `+/ (leaf * leaf)` on `fast_dot` (Apple Accelerate BLAS sdot/ddot & exact SIMD i32 dot).
         if (reduce == .sum and builder.op_count == 1 and builder.plan.nodes[builder.plan.node_count - 1].op == .mul) {
@@ -1292,6 +1449,60 @@ const Compiler = struct {
                 .assign, .index_assign, .cond, .seq, .lambda => return null,
                 else => return self.addLeaf(idx),
             }
+        }
+
+        fn isBoolPredCandidate(self: *const FusedBuilder, idx: NodeIdx) bool {
+            const node = self.comp.ast.nodes.items[idx];
+            if (node != .dyad) return false;
+            return switch (node.dyad.verb) {
+                .lt, .gt, .eq => true,
+                .amp, .pipe => self.isBoolPredCandidate(node.dyad.lhs) or self.isBoolPredCandidate(node.dyad.rhs),
+                else => false,
+            };
+        }
+
+        fn lowerPredAtom(self: *FusedBuilder, idx: NodeIdx) ?u8 {
+            const node = self.comp.ast.nodes.items[idx];
+            return switch (node) {
+                .float_lit => |f| self.pushConst(f, false, false),
+                .float32_lit => |f| self.pushConst(@floatCast(f), false, true),
+                .int_lit => |v| if (v != value_mod.int_null and v >= std.math.minInt(i32) and v <= std.math.maxInt(i32))
+                    self.pushConst(@floatFromInt(v), true, false)
+                else
+                    self.addLeaf(idx),
+                .assign, .index_assign, .cond, .seq, .lambda => null,
+                else => self.addLeaf(idx),
+            };
+        }
+
+        fn lowerPredBool(self: *FusedBuilder, idx: NodeIdx) ?u8 {
+            const node = self.comp.ast.nodes.items[idx];
+            if (node == .dyad) {
+                const d = node.dyad;
+                switch (d.verb) {
+                    .amp, .pipe => {
+                        const r_ni = self.lowerPredBool(d.rhs) orelse return null;
+                        const l_ni = self.lowerPredBool(d.lhs) orelse return null;
+                        self.op_count += 1;
+                        return self.pushNode(.{ .op = if (d.verb == .amp) .min else .max, .a = l_ni, .b = r_ni });
+                    },
+                    .lt, .gt, .eq => {
+                        const r_ni = self.lowerPredAtom(d.rhs) orelse return null;
+                        const l_ni = self.lowerPredAtom(d.lhs) orelse return null;
+                        self.op_count += 1;
+                        const cop: FusedOp = switch (d.verb) {
+                            .lt => .cmp_lt,
+                            .gt => .cmp_gt,
+                            .eq => .cmp_eq,
+                            else => unreachable,
+                        };
+                        return self.pushNode(.{ .op = cop, .a = l_ni, .b = r_ni });
+                    },
+                    else => {},
+                }
+            }
+            if (node == .assign or node == .index_assign or node == .cond or node == .seq or node == .lambda) return null;
+            return self.addLeaf(idx);
         }
     };
 
@@ -1450,9 +1661,9 @@ const Compiler = struct {
 };
 
 /// Single backward liveness pass computing `move_a`/`move_b` ownership transfer hints.
-/// Conservatively keeps all local variable registers (`reg < num_locals`) and
-/// any live registers across control-flow barriers retained.
-fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_plans: []const FusedPlan, num_locals: u8) KError![]u8 {
+/// Tracks `make_closure` local captures explicitly so dead locals/parameters can also move in place!
+fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_plans: []const FusedPlan, children: []const *Code, num_locals: u8) KError![]u8 {
+    _ = num_locals;
     const flags = try allocator.alloc(u8, insts.len);
     errdefer allocator.free(flags);
     @memset(flags, 0);
@@ -1490,20 +1701,26 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
         var f: u8 = 0;
         switch (inst.op) {
             .move, .make_adverb, .monad_verb, .fast_adverb_1, .fast_group_count => {
-                if (inst.a >= num_locals and !live[inst.a]) f |= MoveFlags.move_a;
+                if (!live[inst.a]) f |= MoveFlags.move_a;
                 live[inst.a] = true;
             },
-            .add, .sub, .mul, .div, .min, .max, .less, .more, .equal, .concat, .take, .drop, .cast, .find, .at, .dot, .match, .bang, .caret, .make_left_proj, .make_compose, .fast_dot, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_topk_asc, .fast_topk_desc, .fast_masked_sum => {
+            .add, .sub, .mul, .div, .min, .max, .less, .more, .equal, .concat, .take, .drop, .cast, .find, .at, .dot, .match, .bang, .caret, .make_left_proj, .make_compose, .fast_dot, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_topk_asc, .fast_topk_desc, .fast_masked_sum, .fast_where_index => {
                 if (inst.a != inst.b) {
-                    if (inst.a >= num_locals and !live[inst.a]) f |= MoveFlags.move_a;
-                    if (inst.b >= num_locals and !live[inst.b]) f |= MoveFlags.move_b;
+                    if (!live[inst.a]) f |= MoveFlags.move_a;
+                    if (!live[inst.b]) f |= MoveFlags.move_b;
                 }
                 live[inst.a] = true;
                 live[inst.b] = true;
             },
             .store_global, .ret => {
-                if (inst.dst >= num_locals and !live[inst.dst]) f |= MoveFlags.move_a;
+                if (!live[inst.dst]) f |= MoveFlags.move_a;
                 live[inst.dst] = true;
+            },
+            .make_closure => {
+                const child = children[inst.uimm16()];
+                for (child.upvalues) |spec| {
+                    if (spec.is_local) live[spec.index] = true;
+                }
             },
             .call => {
                 const count: usize = @as(usize, inst.b) + 1;
@@ -1516,10 +1733,13 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
             .make_list => {
                 for (0..inst.b) |k| live[inst.a + k] = true;
             },
-            .index_assign, .fast_masked_dot => {
+            .index_assign, .fast_masked_dot, .fast_where_project, .fast_where_project_sum => {
                 live[inst.a] = true;
                 live[inst.a + 1] = true;
                 live[inst.a + 2] = true;
+            },
+            .fast_masked_gb => {
+                for (0..5) |k| live[inst.a + k] = true;
             },
             else => {},
         }

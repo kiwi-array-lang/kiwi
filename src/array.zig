@@ -11,6 +11,7 @@ const ObjHeader = heap_mod.ObjHeader;
 const DenseHeader = heap_mod.DenseHeader;
 const StridedView = heap_mod.StridedView;
 const RangeArray = heap_mod.RangeArray;
+const StringArray = heap_mod.StringArray;
 const max_rank = heap_mod.max_rank;
 
 pub inline fn bitGet(words: []const u64, idx: usize) bool {
@@ -37,7 +38,7 @@ pub inline fn asArrayHeader(v: Value) ?*ObjHeader {
     if (v.tag() != .obj) return null;
     const hdr = v.asObj();
     return switch (hdr.kind) {
-        .dense_array, .strided_view, .range_array => hdr,
+        .dense_array, .strided_view, .range_array, .string_array => hdr,
         else => null,
     };
 }
@@ -47,6 +48,7 @@ pub inline fn arrayLen(hdr: *const ObjHeader) usize {
         .dense_array => @as(*const DenseHeader, @fieldParentPtr("header", hdr)).len,
         .strided_view => @as(*const StridedView, @fieldParentPtr("header", hdr)).len,
         .range_array => @as(*const RangeArray, @fieldParentPtr("header", hdr)).len,
+        .string_array => @as(*const StringArray, @fieldParentPtr("header", hdr)).len,
         else => unreachable,
     };
 }
@@ -63,21 +65,26 @@ pub inline fn arrayDims(hdr: *const ObjHeader, scratch: *[1]usize) []const usize
             scratch[0] = @as(*const RangeArray, @fieldParentPtr("header", hdr)).len;
             break :blk scratch[0..1];
         },
+        .string_array => blk: {
+            scratch[0] = @as(*const StringArray, @fieldParentPtr("header", hdr)).len;
+            break :blk scratch[0..1];
+        },
         else => unreachable,
     };
+}
+
+noinline fn axis0LenRankN(hdr: *const ObjHeader) usize {
+    var scratch: [1]usize = undefined;
+    return arrayDims(hdr, &scratch)[0];
 }
 
 /// Length along axis 0 (element count for 1D arrays, row count `dims[0]` for rank >= 2 arrays).
 pub inline fn axis0Len(hdr: *const ObjHeader) usize {
     if (hdr.rank == 1) return arrayLen(hdr);
-    var scratch: [1]usize = undefined;
-    return arrayDims(hdr, &scratch)[0];
+    return axis0LenRankN(hdr);
 }
 
-/// O(1) axis-0 item access: returns scalar element for rank-1 arrays, or a zero-copy
-/// flat `StridedView` of row/slice `idx` (rank - 1) for rank >= 2 arrays.
-pub fn getAxis0Item(heap: *Heap, hdr: *const ObjHeader, idx: usize) KError!Value {
-    if (hdr.rank == 1) return getElement(heap, hdr, idx);
+noinline fn getAxis0ItemRankN(heap: *Heap, hdr: *const ObjHeader, idx: usize) KError!Value {
     const p = extractStridedParams(@constCast(hdr));
     if (idx >= p.shape[0]) return error.Index;
     const new_off_i128 = @as(i128, @intCast(p.elem_offset)) + @as(i128, @intCast(idx)) * @as(i128, p.strides[0]);
@@ -85,6 +92,13 @@ pub fn getAxis0Item(heap: *Heap, hdr: *const ObjHeader, idx: usize) KError!Value
     const sub_len = if (p.shape[0] == 0) 0 else p.len / p.shape[0];
     const view = try heap.allocStrided(p.base, new_off, sub_len, p.shape[1..p.rank], p.strides[1..p.rank]);
     return Value.obj(&view.header);
+}
+
+/// O(1) axis-0 item access: returns scalar element for rank-1 arrays, or a zero-copy
+/// flat `StridedView` of row/slice `idx` (rank - 1) for rank >= 2 arrays.
+pub inline fn getAxis0Item(heap: *Heap, hdr: *const ObjHeader, idx: usize) KError!Value {
+    if (hdr.rank == 1) return getElement(heap, hdr, idx);
+    return getAxis0ItemRankN(heap, hdr, idx);
 }
 
 pub fn rowMajorStrides(dims: []const usize, out: *[max_rank]isize) void {
@@ -138,7 +152,7 @@ pub fn contiguousSlice(comptime dt: DType, hdr: *const ObjHeader) ?[]const dt.El
             }
             return view.base.payloadConst(dt)[view.elem_offset .. view.elem_offset + view.len];
         },
-        .range_array => return null,
+        .range_array, .string_array => return null,
         else => unreachable,
     }
 }
@@ -247,6 +261,10 @@ pub fn getElement(heap: *Heap, hdr: *const ObjHeader, flat_idx: usize) KError!Va
             const val_i128 = @as(i128, r.start) + @as(i128, @intCast(flat_idx)) * @as(i128, r.step);
             const val_i64 = std.math.cast(i64, val_i128) orelse return error.Domain;
             break :blk heap.intValue(val_i64);
+        },
+        .string_array => blk: {
+            const sa: *const StringArray = @fieldParentPtr("header", hdr);
+            break :blk fromSlice(heap, .u8, sa.sliceAt(flat_idx));
         },
         else => unreachable,
     };
@@ -386,6 +404,48 @@ fn extractStridedParams(hdr: *ObjHeader) StridedParams {
 /// O(rank) axis-0 slice with signed step. Composes directly onto flat `StridedView`
 /// (never nesting views) or into a new `RangeArray` for ranges.
 pub fn sliceAxis0(heap: *Heap, hdr: *ObjHeader, start: usize, count: usize, step: isize) KError!Value {
+    if (hdr.kind == .string_array) {
+        const sa: *const StringArray = @fieldParentPtr("header", hdr);
+        if (count == 0) {
+            const empty = try heap.allocStringArray(0, 0);
+            return Value.obj(&empty.header);
+        }
+        if (start >= sa.len) return error.Index;
+        const last_i128 = @as(i128, @intCast(start)) + @as(i128, @intCast(count - 1)) * @as(i128, step);
+        if (last_i128 < 0 or last_i128 >= @as(i128, @intCast(sa.len))) return error.Index;
+        if (step == 1) {
+            const o0: usize = sa.offsets[start];
+            const o1: usize = sa.offsets[start + count];
+            const nbytes = o1 - o0;
+            const out_sa = try heap.allocStringArray(count, nbytes);
+            const base32: u32 = @intCast(o0);
+            for (0..count + 1) |i| out_sa.offsets[i] = sa.offsets[start + i] - base32;
+            if (nbytes > 0) @memcpy(out_sa.bytes, sa.bytes[o0..o1]);
+            return Value.obj(&out_sa.header);
+        }
+        var total_bytes: usize = 0;
+        var cur: isize = @intCast(start);
+        for (0..count) |_| {
+            const idx: usize = @intCast(cur);
+            total_bytes += sa.offsets[idx + 1] - sa.offsets[idx];
+            cur += step;
+        }
+        const out_sa = try heap.allocStringArray(count, total_bytes);
+        var bpos: usize = 0;
+        cur = @intCast(start);
+        out_sa.offsets[0] = 0;
+        for (0..count) |i| {
+            const s = sa.sliceAt(@intCast(cur));
+            if (s.len > 0) {
+                @memcpy(out_sa.bytes[bpos .. bpos + s.len], s);
+                bpos += s.len;
+            }
+            out_sa.offsets[i + 1] = @intCast(bpos);
+            cur += step;
+        }
+        return Value.obj(&out_sa.header);
+    }
+
     if (hdr.kind == .range_array) {
         const r: *RangeArray = @fieldParentPtr("header", hdr);
         if (count == 0) return initRange(heap, 0, 1, 0);
@@ -477,7 +537,7 @@ pub fn reshape(heap: *Heap, hdr: *ObjHeader, new_dims: []const usize) KError!Val
             const materialized = try materializeFreshWithShape(heap, hdr, new_dims);
             return Value.obj(&materialized.header);
         },
-        .range_array => {
+        .range_array, .string_array => {
             const materialized = try materializeFreshWithShape(heap, hdr, new_dims);
             return Value.obj(&materialized.header);
         },
@@ -534,6 +594,12 @@ pub fn materializeFreshWithShape(heap: *Heap, hdr: *ObjHeader, dims: []const usi
             } else {
                 copyStridedElements(heap, out, view);
             }
+        },
+        .string_array => {
+            const sa: *const StringArray = @fieldParentPtr("header", hdr);
+            const dst = out.payloadMut(.val);
+            @memset(dst, Value.nil());
+            for (0..len) |i| dst[i] = try fromSlice(heap, .u8, sa.sliceAt(i));
         },
         else => unreachable,
     }
@@ -653,6 +719,23 @@ pub fn concatSameDType(heap: *Heap, left: *Value, right: Value) KError!void {
     if (rlen == 0) return;
 
     const new_len = std.math.add(usize, llen, rlen) catch return error.OutOfMemory;
+    if (lhdr.kind == .string_array and rhdr.kind == .string_array) {
+        const lsa: *const StringArray = @fieldParentPtr("header", lhdr);
+        const rsa: *const StringArray = @fieldParentPtr("header", rhdr);
+        const total_bytes = std.math.add(usize, lsa.bytes.len, rsa.bytes.len) catch return error.OutOfMemory;
+        if (total_bytes <= std.math.maxInt(u32)) {
+            const out_sa = try heap.allocStringArray(new_len, total_bytes);
+            @memcpy(out_sa.offsets[0 .. llen + 1], lsa.offsets[0 .. llen + 1]);
+            const base_off: u32 = @intCast(lsa.bytes.len);
+            for (0..rlen) |i| out_sa.offsets[llen + 1 + i] = base_off + rsa.offsets[1 + i];
+            if (lsa.bytes.len > 0) @memcpy(out_sa.bytes[0..lsa.bytes.len], lsa.bytes);
+            if (rsa.bytes.len > 0) @memcpy(out_sa.bytes[lsa.bytes.len..total_bytes], rsa.bytes);
+            const old = left.*;
+            left.* = Value.obj(&out_sa.header);
+            heap.release(old);
+            return;
+        }
+    }
     const needed_bytes = try dt.payloadBytes(new_len);
 
     // Self-concat (`x,x`) must not alias during memcpy.
@@ -726,6 +809,15 @@ fn appendArrayIntoDense(heap: *Heap, dst: *DenseHeader, dst_offset: usize, src_h
                 copyIntoDenseAt(heap, dst, dst_offset, view.base, view.elem_offset, count);
             } else {
                 copyStridedIntoDenseAt(heap, dst, dst_offset, view);
+            }
+        },
+        .string_array => {
+            const sa: *const StringArray = @fieldParentPtr("header", src_hdr);
+            const out_slots = dst.payloadCapacityMut(.val)[dst_offset .. dst_offset + count];
+            @memset(out_slots, Value.nil());
+            for (0..count) |i| {
+                out_slots[i] = try fromSlice(heap, .u8, sa.sliceAt(i));
+                dst.len = dst_offset + i + 1;
             }
         },
         else => unreachable,

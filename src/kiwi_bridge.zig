@@ -76,11 +76,7 @@ pub const CKiwiArrayView = extern struct {
     dims: [8]i64 = .{ 0, 0, 0, 0, 0, 0, 0, 0 },
 };
 
-pub const CKiwiTok = extern struct {
-    kind: u32 = 0,
-    start: u32 = 0,
-    end: u32 = 0,
-};
+pub const CKiwiTok = kiwi.lexer.SyntaxToken;
 
 fn errorToStatus(err: kiwi.KError) c_int {
     return switch (err) {
@@ -123,7 +119,7 @@ pub export fn kiwi_create(device: c_int) ?*anyopaque {
     const h = c_alloc.create(BridgeHandle) catch return null;
     const s = kiwi.Session.create(c_alloc, .{
         .pool_budget_bytes = 64 * 1024 * 1024,
-        .max_workers = 8,
+        .max_workers = kiwi.morsel.defaultWorkerCount(),
         .gpu_mode = gpu_mode,
     }) catch {
         c_alloc.destroy(h);
@@ -181,13 +177,29 @@ fn renderTableHtml(h: *BridgeHandle, tbl: *const kiwi.heap.TableObj) !void {
     }
     try h.display_buf.appendSlice(alloc, "</tr></thead><tbody>");
 
+    var cols = try alloc.alloc(kiwi.Value, ncols);
+    var loaded_cols: usize = 0;
+    defer {
+        for (cols[0..loaded_cols]) |cv| heap.release(cv);
+        alloc.free(cols);
+    }
+    for (0..ncols) |c| {
+        cols[c] = try kiwi.array.getElement(heap, vh, c);
+        loaded_cols += 1;
+    }
+
     for (0..max_rows) |r| {
         try h.display_buf.appendSlice(alloc, "<tr>");
         for (0..ncols) |c| {
             try h.display_buf.appendSlice(alloc, "<td style=\"padding:2px 8px\">");
-            const col = try kiwi.array.getElement(heap, vh, c);
-            defer heap.release(col);
-            const cell = try kiwi.array.getElement(heap, col.asObj(), r);
+            const col_hdr = cols[c].asObj();
+            if (col_hdr.kind == .string_array) {
+                const sa: *const kiwi.StringArray = @fieldParentPtr("header", col_hdr);
+                try appendHtmlEscaped(alloc, &h.display_buf, sa.sliceAt(r));
+                try h.display_buf.appendSlice(alloc, "</td>");
+                continue;
+            }
+            const cell = try kiwi.array.getElement(heap, col_hdr, r);
             defer heap.release(cell);
             if (cell.isObj() and cell.asObj().dtype == .u8 and (cell.asObj().kind == .dense_array or cell.asObj().kind == .strided_view)) {
                 const cd = try kiwi.array.ensureDense(heap, @constCast(cell.asObj()));
@@ -546,25 +558,6 @@ pub export fn kiwi_runtime_info(raw: ?*anyopaque, out_len: ?*usize) [*:0]const u
     return @ptrCast(&h.info_buf);
 }
 
-fn emitCommentInGap(src: []const u8, gap_start: usize, gap_end: usize, out_tokens: ?[*]CKiwiTok, out_cap: usize, total: *usize) void {
-    var i = gap_start;
-    while (i < gap_end) {
-        if (src[i] == '/' and (i == 0 or src[i - 1] == ' ' or src[i - 1] == '\t' or src[i - 1] == '\n' or src[i - 1] == '\r')) {
-            var end = i;
-            while (end < gap_end and src[end] != '\n' and src[end] != '\r') : (end += 1) {}
-            if (out_tokens) |dst| {
-                if (total.* < out_cap) {
-                    dst[total.*] = .{ .kind = 7, .start = @intCast(i), .end = @intCast(end) };
-                }
-            }
-            total.* += 1;
-            i = end;
-        } else {
-            i += 1;
-        }
-    }
-}
-
 /// Stateless syntax tokenizer returning total token count needed (always writes up to `out_cap`,
 /// so callers with a pre-sized buffer lex in a single FFI call and only retry if ret > out_cap).
 pub export fn kiwi_tokenize(
@@ -574,43 +567,304 @@ pub export fn kiwi_tokenize(
     out_capacity: usize,
 ) usize {
     const raw = if (src_ptr) |p| p[0..src_len] else return 0;
-    if (raw.len == 0) return 0;
+    return kiwi.lexer.syntaxTokenize(c_alloc, raw, out_tokens, out_capacity);
+}
 
-    const toks = kiwi.lexer.tokenize(c_alloc, raw) catch return 0;
-    defer c_alloc.free(toks);
+// ---------------------------------------------------------------------------
+// DLPack Zero-Copy N-D Tensor Bridge (CPU, Unified Memory & CUDA/ROCm VRAM)
+// ---------------------------------------------------------------------------
 
-    var total: usize = 0;
-    var cursor: usize = 0;
+pub const DLDevice = extern struct {
+    device_type: i32 = 1, // 1=kDLCPU, 2=kDLCUDA, 8=kDLMetal, 10=kDLROCM
+    device_id: i32 = 0,
+};
 
-    for (toks) |t| {
-        const t_start: usize = t.start;
-        const t_end: usize = t_start + t.len;
-        if (t_start > cursor) {
-            emitCommentInGap(raw, cursor, @min(t_start, raw.len), out_tokens, out_capacity, &total);
+pub const DLDataType = extern struct {
+    code: u8 = 2, // 0=kDLInt, 1=kDLUInt, 2=kDLFloat, 4=kDLBfloat, 6=kDLBool
+    bits: u8 = 32,
+    lanes: u16 = 1,
+};
+
+pub const DLTensor = extern struct {
+    data: ?*anyopaque = null,
+    device: DLDevice = .{},
+    ndim: i32 = 0,
+    dtype: DLDataType = .{},
+    shape: ?[*]i64 = null,
+    strides: ?[*]i64 = null,
+    byte_offset: u64 = 0,
+};
+
+pub const DLManagedTensor = extern struct {
+    dl_tensor: DLTensor = .{},
+    manager_ctx: ?*anyopaque = null,
+    deleter: ?*const fn (*DLManagedTensor) callconv(.c) void = null,
+};
+
+const DLPackExportBox = struct {
+    managed: DLManagedTensor,
+    shape: [8]i64,
+    handle: *BridgeHandle,
+    dense: *kiwi.DenseHeader,
+};
+
+fn releaseDLPackExport(m_ptr: *DLManagedTensor) callconv(.c) void {
+    const ctx_ptr = m_ptr.manager_ctx orelse return;
+    const box: *DLPackExportBox = @ptrCast(@alignCast(ctx_ptr));
+    m_ptr.manager_ctx = null;
+    const h = box.handle;
+    const alloc = h.allocator;
+    h.session.heap.releaseHeader(&box.dense.header);
+    alloc.destroy(box);
+    h.release();
+}
+
+pub export fn kiwi_export_dlpack(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    allow_gpu: c_int,
+    out_managed: ?*?*DLManagedTensor,
+) c_int {
+    if (out_managed) |om| om.* = null;
+    const ptr = raw orelse return 10;
+    const dst_out = out_managed orelse return 4;
+    if (name_ptr == null or name_len == 0) return 3;
+    const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
+    const sym_id = h.session.symbols.lookup(name_ptr.?[0..name_len]) orelse return 3;
+    if (sym_id >= h.session.vm.globals.items.len) return 3;
+    const val = h.session.vm.globals.items[sym_id];
+    if (val.isNil() or !val.isObj()) return 2;
+
+    const hdr = val.asObj();
+    if (hdr.kind != .dense_array and hdr.kind != .strided_view and hdr.kind != .range_array) return 2;
+    const dl_dtype: DLDataType = switch (hdr.dtype) {
+        .i8 => .{ .code = 0, .bits = 8, .lanes = 1 },
+        .i16 => .{ .code = 0, .bits = 16, .lanes = 1 },
+        .i32 => .{ .code = 0, .bits = 32, .lanes = 1 },
+        .i64 => .{ .code = 0, .bits = 64, .lanes = 1 },
+        .u8 => .{ .code = 1, .bits = 8, .lanes = 1 },
+        .f16 => .{ .code = 2, .bits = 16, .lanes = 1 },
+        .f32 => .{ .code = 2, .bits = 32, .lanes = 1 },
+        .f64 => .{ .code = 2, .bits = 64, .lanes = 1 },
+        .bf16 => .{ .code = 4, .bits = 16, .lanes = 1 },
+        else => return 2,
+    };
+
+    const dense = kiwi.array.ensureDense(&h.session.heap, @constCast(hdr)) catch |err| return errorToStatus(err);
+    const box = h.allocator.create(DLPackExportBox) catch {
+        h.session.heap.releaseHeader(&dense.header);
+        return 11;
+    };
+    h.retain();
+
+    var data_ptr: ?*anyopaque = null;
+    var device = DLDevice{ .device_type = 1, .device_id = 0 };
+    if ((comptime kiwi.heap.is_cuda_host) and allow_gpu != 0 and dense.header.flags.gpu_cached) {
+        if (kiwi.gpu_cuda.exportResidentDevicePtr(dense)) |info| {
+            data_ptr = if (dense.len == 0) null else @ptrFromInt(@as(usize, @intCast(info.dptr)));
+            device = .{ .device_type = info.dl_device_type, .device_id = 0 };
         }
-        if (t.kind != .eof and t.kind != .newline) {
-            const kind: u32 = switch (t.kind) {
-                .int_lit, .float_lit, .bool_lit, .bytes_lit => 1,
-                .string_lit => 2,
-                .sym_lit => 3,
-                .ident => 4,
-                .verb, .double_colon => 5,
-                .adverb_over, .adverb_scan, .adverb_each, .adverb_each_right, .adverb_each_left, .adverb_each_prior => 6,
-                .lbrace, .rbrace => 9,
-                .lparen, .rparen, .lbracket, .rbracket, .semicolon => 8,
-                else => 0,
-            };
-            if (out_tokens) |dst| {
-                if (total < out_capacity) {
-                    dst[total] = .{ .kind = kind, .start = @intCast(t_start), .end = @intCast(t_end) };
+    }
+    if (device.device_type == 1) {
+        if (comptime kiwi.heap.is_gpu_host) {
+            if (dense.header.flags.gpu_dirty) {
+                if (kiwi.heap.gpu_sync_fn) |sync_f| sync_f(dense);
+            }
+        }
+        data_ptr = if (dense.len == 0) null else @ptrCast(@constCast(dense.rawBytesConst() + kiwi.heap.dense_payload_offset));
+    }
+
+    var dims_scratch: [1]usize = undefined;
+    const dims = dense.dimsSlice(&dims_scratch);
+    const ndim: usize = @min(dims.len, 8);
+    box.* = .{
+        .managed = .{},
+        .shape = @splat(0),
+        .handle = h,
+        .dense = dense,
+    };
+    for (0..ndim) |i| box.shape[i] = @intCast(dims[i]);
+    box.managed = .{
+        .dl_tensor = .{
+            .data = data_ptr,
+            .device = device,
+            .ndim = @intCast(ndim),
+            .dtype = dl_dtype,
+            .shape = &box.shape,
+            .strides = null,
+            .byte_offset = 0,
+        },
+        .manager_ctx = @ptrCast(box),
+        .deleter = releaseDLPackExport,
+    };
+    dst_out.* = &box.managed;
+    return 0;
+}
+
+fn dlDataTypeToKiwi(dt: DLDataType) ?kiwi.DType {
+    if (dt.lanes != 1) return null;
+    return switch (dt.code) {
+        0 => switch (dt.bits) {
+            8 => .i8,
+            16 => .i16,
+            32 => .i32,
+            64 => .i64,
+            else => null,
+        },
+        1 => if (dt.bits == 8) .u8 else null,
+        2 => switch (dt.bits) {
+            16 => .f16,
+            32 => .f32,
+            64 => .f64,
+            else => null,
+        },
+        4 => if (dt.bits == 16) .bf16 else null,
+        6 => if (dt.bits == 8) .bit else null,
+        else => null,
+    };
+}
+
+pub export fn kiwi_import_dlpack(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    managed_opt: ?*DLManagedTensor,
+) c_int {
+    const ptr = raw orelse return 10;
+    const managed = managed_opt orelse return 4;
+    if (name_ptr == null or name_len == 0) return 3;
+    const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
+    const t = managed.dl_tensor;
+    if (t.ndim < 0 or t.ndim > 8) return 5;
+    const kdt = dlDataTypeToKiwi(t.dtype) orelse return 2;
+
+    const dev_type = t.device.device_type;
+    const is_host_ptr = (dev_type == 1 or dev_type == 3 or dev_type == 8 or dev_type == 11);
+    const is_vram_ptr = (comptime kiwi.heap.is_cuda_host) and (dev_type == 2 or dev_type == 10);
+    if (!is_host_ptr and !is_vram_ptr) return 9;
+
+    const ndim: usize = @intCast(t.ndim);
+    var dims_buf: [8]usize = undefined;
+    const total = parseDims(t.shape, ndim, &dims_buf) catch |err| return errorToStatus(err);
+    if (total > 0 and t.data == null) return 4;
+
+    var is_compact = true;
+    if (ndim > 0 and t.strides != null and total > 1) {
+        const st = t.strides.?;
+        var expected: i64 = 1;
+        var ax = ndim;
+        while (ax > 0) {
+            ax -= 1;
+            const d = dims_buf[ax];
+            if (d <= 1) continue;
+            if (st[ax] < 0) return 6;
+            if (st[ax] != expected) is_compact = false;
+            expected *= @intCast(d);
+        }
+    }
+    if (is_vram_ptr and (!is_compact or kdt == .bit or ndim == 0)) return 6;
+
+    const sym_id = h.session.symbols.intern(name_ptr.?[0..name_len]) catch |err| return errorToStatus(err);
+    h.releasePinned();
+
+    const base_addr: usize = if (t.data) |dp| @intFromPtr(dp) + @as(usize, @intCast(t.byte_offset)) else 0;
+
+    if (ndim == 0) {
+        const sp: [*]const u8 = @ptrFromInt(base_addr);
+        const v: kiwi.Value = switch (kdt) {
+            .bit => kiwi.Value.fromBool(sp[0] != 0),
+            .u8 => kiwi.Value.char(sp[0]),
+            .i8 => kiwi.Value.inlineInt(@as(i8, @bitCast(sp[0]))),
+            .i16 => kiwi.Value.inlineInt(@as(*align(1) const i16, @ptrCast(sp)).*),
+            .i32 => kiwi.Value.inlineInt(@as(*align(1) const i32, @ptrCast(sp)).*),
+            .i64 => h.session.heap.intValue(@as(*align(1) const i64, @ptrCast(sp)).*) catch |err| return errorToStatus(err),
+            .f16 => kiwi.Value.float32(@floatCast(@as(*align(1) const f16, @ptrCast(sp)).*)),
+            .bf16 => kiwi.Value.float32(kiwi.heap.bf16ToF32(@as(*align(1) const u16, @ptrCast(sp)).*)),
+            .f32 => kiwi.Value.float32(@as(*align(1) const f32, @ptrCast(sp)).*),
+            .f64 => kiwi.Value.float(@as(*align(1) const f64, @ptrCast(sp)).*),
+            else => return 2,
+        };
+        defer h.session.heap.release(v);
+        h.session.vm.setGlobal(sym_id, v) catch |err| return errorToStatus(err);
+        if (managed.deleter) |del| del(managed);
+        return 0;
+    }
+
+    const shape_opt: ?[]const usize = if (ndim >= 2) dims_buf[0..ndim] else null;
+    const arr = h.session.heap.allocDense(kdt, total, shape_opt) catch |err| return errorToStatus(err);
+    errdefer h.session.heap.releaseHeader(&arr.header);
+
+    if (total > 0) {
+        if (comptime kiwi.heap.is_cuda_host) {
+            if (is_vram_ptr) {
+                const g = h.session.vm.ensureGpu() orelse {
+                    h.session.heap.releaseHeader(&arr.header);
+                    return 9;
+                };
+                const ok_vram = if (comptime kiwi.gpu.is_tpu) switch (g.backend) {
+                    .cuda => |c_ctx| kiwi.gpu_cuda.importFromDevicePtr(c_ctx, arr, @intCast(base_addr), total * kdt.elemBytes(), dev_type == 10),
+                    .tpu => false,
+                } else kiwi.gpu_cuda.importFromDevicePtr(g, arr, @intCast(base_addr), total * kdt.elemBytes(), dev_type == 10);
+                if (!ok_vram) {
+                    h.session.heap.releaseHeader(&arr.header);
+                    return 9;
                 }
             }
-            total += 1;
         }
-        if (t_end > cursor) cursor = @min(t_end, raw.len);
+        if (is_host_ptr) {
+            const src_bytes: [*]const u8 = @ptrFromInt(base_addr);
+            if (kdt == .bit) {
+                const dst = arr.payloadMut(.bit);
+                @memset(dst, 0);
+                if (is_compact) {
+                    for (src_bytes[0..total], 0..) |b, i| {
+                        if (b != 0) dst[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
+                    }
+                } else {
+                    const st = t.strides.?;
+                    var coord: [8]usize = @splat(0);
+                    for (0..total) |i| {
+                        var off: usize = 0;
+                        for (0..ndim) |ax| off += coord[ax] * @as(usize, @intCast(st[ax]));
+                        if (src_bytes[off] != 0) dst[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
+                        var ax = ndim;
+                        while (ax > 0) {
+                            ax -= 1;
+                            coord[ax] += 1;
+                            if (coord[ax] < dims_buf[ax]) break;
+                            coord[ax] = 0;
+                        }
+                    }
+                }
+            } else {
+                const eb = kdt.elemBytes();
+                const dst_bytes = arr.rawBytes() + kiwi.heap.dense_payload_offset;
+                if (is_compact) {
+                    @memcpy(dst_bytes[0 .. total * eb], src_bytes[0 .. total * eb]);
+                } else {
+                    const st = t.strides.?;
+                    var coord: [8]usize = @splat(0);
+                    for (0..total) |i| {
+                        var elem_off: usize = 0;
+                        for (0..ndim) |ax| elem_off += coord[ax] * @as(usize, @intCast(st[ax]));
+                        @memcpy(dst_bytes[i * eb .. (i + 1) * eb], src_bytes[elem_off * eb .. (elem_off + 1) * eb]);
+                        var ax = ndim;
+                        while (ax > 0) {
+                            ax -= 1;
+                            coord[ax] += 1;
+                            if (coord[ax] < dims_buf[ax]) break;
+                            coord[ax] = 0;
+                        }
+                    }
+                }
+            }
+        }
     }
-    if (cursor < raw.len) {
-        emitCommentInGap(raw, cursor, raw.len, out_tokens, out_capacity, &total);
-    }
-    return total;
+
+    const val = kiwi.Value.obj(&arr.header);
+    defer h.session.heap.release(val);
+    h.session.vm.setGlobal(sym_id, val) catch |err| return errorToStatus(err);
+    if (managed.deleter) |del| del(managed);
+    return 0;
 }

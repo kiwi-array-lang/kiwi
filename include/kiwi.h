@@ -157,6 +157,44 @@ const char*   kiwi_runtime_info(kiwi_t* s, size_t* out_len);
 size_t        kiwi_tokenize(const char* src, size_t src_len,
                             kiwi_tok_t* out, size_t out_cap);
 
+/* DLPack C ABI (standard zero-dep CPU & CUDA/ROCm VRAM N-D tensor exchange) */
+#ifndef DLPACK_VERSION
+typedef struct {
+  int32_t device_type; /* 1=kDLCPU, 2=kDLCUDA, 8=kDLMetal, 10=kDLROCM */
+  int32_t device_id;
+} DLDevice;
+
+typedef struct {
+  uint8_t  code;  /* 0=kDLInt, 1=kDLUInt, 2=kDLFloat, 4=kDLBfloat, 6=kDLBool */
+  uint8_t  bits;
+  uint16_t lanes;
+} DLDataType;
+
+typedef struct {
+  void*      data;
+  DLDevice   device;
+  int32_t    ndim;
+  DLDataType dtype;
+  int64_t*   shape;
+  int64_t*   strides;
+  uint64_t   byte_offset;
+} DLTensor;
+
+struct DLManagedTensor {
+  DLTensor   dl_tensor;
+  void*      manager_ctx;
+  void     (*deleter)(struct DLManagedTensor* self);
+};
+#endif
+
+/* Exports a Kiwi dense tensor zero-copy via DLPack (retains buffer + session until deleter runs;
+ * when allow_gpu != 0 and the tensor is resident in CUDA/ROCm VRAM, exports the VRAM pointer directly).
+ * kiwi_import_dlpack consumes `managed` and invokes `managed->deleter(managed)` on success. */
+kiwi_status_t kiwi_export_dlpack(kiwi_t* s, const char* name, size_t name_len,
+                                 int allow_gpu, struct DLManagedTensor** out_managed);
+kiwi_status_t kiwi_import_dlpack(kiwi_t* s, const char* name, size_t name_len,
+                                 struct DLManagedTensor* managed);
+
 #ifdef __cplusplus
 }
 #endif

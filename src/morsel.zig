@@ -8,11 +8,52 @@ pub const Range = struct {
 
 pub const default_grain: usize = 65_536;
 pub const max_workers: usize = 16;
+pub const default_max_workers: usize = 8;
+pub const InitError = error{ OutOfMemory, Unsupported };
 
 pub const supported: bool = !builtin.single_threaded and
     builtin.target.cpu.arch != .wasm32 and
     builtin.target.os.tag != .freestanding and
     builtin.target.os.tag != .windows;
+
+/// Empirically calibrated default worker count: respects OS / container CPU affinity
+/// (e.g. 2 on Colab, 4 on Kaggle / Pi 4) and caps at 8 where M4 / desktop scaling peaks
+/// without contending for the final OS efficiency cores or exceeding kernel job caps.
+pub fn defaultWorkerCount() usize {
+    if (comptime !supported) return 1;
+    const cpus: usize = switch (builtin.os.tag) {
+        .macos, .ios, .watchos, .tvos, .visionos, .freebsd => blk: {
+            var count: c_int = 0;
+            var len: usize = @sizeOf(c_int);
+            const name: [*:0]const u8 = if (comptime builtin.os.tag == .freebsd) "hw.ncpu" else "hw.logicalcpu";
+            if (std.c.sysctlbyname(name, &count, &len, null, 0) == 0 and count > 0) {
+                break :blk @intCast(count);
+            }
+            break :blk 4;
+        },
+        .openbsd => blk: {
+            var count: c_int = 0;
+            var len: usize = @sizeOf(c_int);
+            var mib = [_]c_int{ std.c.CTL.HW, std.c.HW.NCPUONLINE };
+            if (std.c.sysctl(&mib, 2, &count, &len, null, 0) == 0 and count > 0) {
+                break :blk @intCast(count);
+            }
+            break :blk 4;
+        },
+        .linux => blk: {
+            var set: std.os.linux.cpu_set_t = @splat(0);
+            const rc = std.os.linux.syscall3(.sched_getaffinity, 0, @sizeOf(std.os.linux.cpu_set_t), @intFromPtr(&set));
+            if (std.os.linux.errno(rc) == .SUCCESS) {
+                var sum: usize = 0;
+                for (set) |w| sum += @popCount(w);
+                if (sum > 0) break :blk sum;
+            }
+            break :blk 4;
+        },
+        else => 4,
+    };
+    return @min(@max(cpus, 1), default_max_workers);
+}
 
 fn futexWait(atom: *const std.atomic.Value(u32), expect: u32) void {
     if (comptime !supported) return;
@@ -95,6 +136,7 @@ fn futexWake(atom: *const std.atomic.Value(u32), all: bool) void {
 }
 
 const KernelFn = *const fn (ctx: *anyopaque, worker_idx: usize, range: Range) void;
+pub const MainFn = *const fn (ctx: *anyopaque) void;
 
 /// Persistent Futex-parked morsel work-stealing pool.
 ///
@@ -112,6 +154,8 @@ pub const MorselPool = if (supported) struct {
     threads: []std.c.pthread_t,
     worker_ctxs: []WorkerCtx,
     bg_count: usize,
+    spawned_count: usize = 0,
+    spawned: bool = false,
 
     // Read-mostly job descriptor published before bumping `generation` (.release).
     job_ctx: ?*anyopaque = null,
@@ -127,7 +171,7 @@ pub const MorselPool = if (supported) struct {
     next_morsel: std.atomic.Value(usize) align(std.atomic.cache_line) = .init(0),
     remaining_bg: std.atomic.Value(u32) align(std.atomic.cache_line) = .init(0),
 
-    pub fn init(allocator: std.mem.Allocator, total_workers: usize) !*MorselPool {
+    pub fn init(allocator: std.mem.Allocator, total_workers: usize) InitError!*MorselPool {
         const clamped = @min(@max(total_workers, 1), max_workers);
         const bg_count = clamped - 1;
         const pool = try allocator.create(MorselPool);
@@ -143,31 +187,31 @@ pub const MorselPool = if (supported) struct {
             .worker_ctxs = ctxs,
             .bg_count = bg_count,
         };
-
-        var spawned: usize = 0;
-        errdefer {
-            pool.shutdown.store(1, .release);
-            _ = pool.generation.fetchAdd(1, .release);
-            futexWake(&pool.generation, true);
-            for (pool.threads[0..spawned]) |t| _ = std.c.pthread_join(t, null);
-        }
-        while (spawned < bg_count) : (spawned += 1) {
-            pool.worker_ctxs[spawned] = .{ .pool = pool, .worker_idx = spawned + 1 };
-            var tid: std.c.pthread_t = undefined;
-            if (std.c.pthread_create(&tid, null, &workerMainC, @ptrCast(&pool.worker_ctxs[spawned])) != .SUCCESS) {
-                return error.ThreadQuotaExceeded;
-            }
-            pool.threads[spawned] = tid;
-        }
         return pool;
     }
 
+    noinline fn ensureSpawned(self: *MorselPool) void {
+        if (self.spawned or self.bg_count == 0) return;
+        self.spawned = true;
+        var s: usize = 0;
+        while (s < self.bg_count) : (s += 1) {
+            self.worker_ctxs[s] = .{ .pool = self, .worker_idx = s + 1 };
+            var tid: std.c.pthread_t = undefined;
+            if (std.c.pthread_create(&tid, null, &workerMainC, @ptrCast(&self.worker_ctxs[s])) != .SUCCESS) {
+                break;
+            }
+            self.threads[s] = tid;
+        }
+        self.spawned_count = s;
+        self.bg_count = s;
+    }
+
     pub fn deinit(self: *MorselPool, allocator: std.mem.Allocator) void {
-        if (self.bg_count > 0) {
+        if (self.spawned_count > 0) {
             self.shutdown.store(1, .release);
             _ = self.generation.fetchAdd(1, .release);
             futexWake(&self.generation, true);
-            for (self.threads) |t| _ = std.c.pthread_join(t, null);
+            for (self.threads[0..self.spawned_count]) |t| _ = std.c.pthread_join(t, null);
         }
         allocator.free(self.threads);
         allocator.free(self.worker_ctxs);
@@ -178,23 +222,40 @@ pub const MorselPool = if (supported) struct {
         return self.bg_count + 1;
     }
 
-    noinline fn runErased(
+    pub noinline fn runErasedWithMain(
         self: *MorselPool,
         len: usize,
         grain_in: usize,
         max_job_workers: usize,
         ctx_ptr: *anyopaque,
         func: KernelFn,
+        main_ctx: ?*anyopaque,
+        main_fn: ?MainFn,
     ) usize {
-        if (len == 0) return 0;
+        if (len == 0) {
+            if (main_fn) |mf| mf(main_ctx.?);
+            return if (main_fn != null) 1 else 0;
+        }
         const grain = if (grain_in == 0) default_grain else @min(grain_in, len);
         const total_morsels = (len - 1) / grain + 1;
-        const cap_workers = @min(@max(max_job_workers, 1), self.workerCount());
-        const effective = @min(cap_workers, total_morsels);
+        const demand = if (main_fn != null) total_morsels + 1 else total_morsels;
+        var cap_workers = @min(@max(max_job_workers, 1), self.workerCount());
+        var effective = @min(cap_workers, demand);
 
         if (effective <= 1 or self.bg_count == 0) {
+            if (main_fn) |mf| mf(main_ctx.?);
             func(ctx_ptr, 0, .{ .start = 0, .end = len });
             return 1;
+        }
+        if (!self.spawned) {
+            self.ensureSpawned();
+            cap_workers = @min(@max(max_job_workers, 1), self.workerCount());
+            effective = @min(cap_workers, demand);
+            if (effective <= 1 or self.bg_count == 0) {
+                if (main_fn) |mf| mf(main_ctx.?);
+                func(ctx_ptr, 0, .{ .start = 0, .end = len });
+                return 1;
+            }
         }
 
         const active_bg = effective - 1;
@@ -210,7 +271,9 @@ pub const MorselPool = if (supported) struct {
         _ = self.generation.fetchAdd(1, .release);
         futexWake(&self.generation, true);
 
-        // Caller participates directly as worker 0!
+        // Run main-thread-only work (e.g. single-threaded Heap `.val` columns) concurrently
+        // with background workers, then join the steal loop as worker 0!
+        if (main_fn) |mf| mf(main_ctx.?);
         self.stealLoop(0);
 
         // Park on futex until background workers acknowledge completion.
@@ -220,6 +283,17 @@ pub const MorselPool = if (supported) struct {
             futexWait(&self.remaining_bg, rem);
         }
         return effective;
+    }
+
+    noinline fn runErased(
+        self: *MorselPool,
+        len: usize,
+        grain_in: usize,
+        max_job_workers: usize,
+        ctx_ptr: *anyopaque,
+        func: KernelFn,
+    ) usize {
+        return self.runErasedWithMain(len, grain_in, max_job_workers, ctx_ptr, func, null, null);
     }
 
     /// Execute `kernel(ctx, worker_idx, range)` across `[0, len)`.
@@ -289,13 +363,29 @@ pub const MorselPool = if (supported) struct {
         }
     }
 } else struct {
-    pub fn init(_: std.mem.Allocator, _: usize) !*MorselPool {
+    pub fn init(_: std.mem.Allocator, _: usize) InitError!*MorselPool {
         return error.Unsupported;
     }
 
     pub fn deinit(_: *MorselPool, _: std.mem.Allocator) void {}
 
     pub inline fn workerCount(_: *const MorselPool) usize {
+        return 1;
+    }
+
+    pub fn runErasedWithMain(
+        _: *MorselPool,
+        len: usize,
+        _: usize,
+        _: usize,
+        ctx_ptr: *anyopaque,
+        func: KernelFn,
+        main_ctx: ?*anyopaque,
+        main_fn: ?MainFn,
+    ) usize {
+        if (main_fn) |mf| mf(main_ctx.?);
+        if (len == 0) return if (main_fn != null) 1 else 0;
+        func(ctx_ptr, 0, .{ .start = 0, .end = len });
         return 1;
     }
 
@@ -355,4 +445,30 @@ test "Futex MorselPool parallel map and partial reduction match serial across wo
     var serial_sum: i64 = 0;
     for (0..n) |i| serial_sum += @as(i64, @intCast(i)) * 3 + 7;
     try std.testing.expectEqual(serial_sum, parallel_sum);
+}
+
+test "defaultWorkerCount bounds and lazy thread spawn" {
+    const def_w = defaultWorkerCount();
+    try std.testing.expect(def_w >= 1 and def_w <= default_max_workers);
+    if (comptime !supported) return;
+
+    // Unused pool spawns 0 OS pthreads and frees cleanly.
+    const idle_pool = try MorselPool.init(std.testing.allocator, def_w);
+    try std.testing.expect(!idle_pool.spawned);
+    try std.testing.expectEqual(@as(usize, 0), idle_pool.spawned_count);
+    idle_pool.deinit(std.testing.allocator);
+
+    // Single-morsel job also keeps OS pthreads unspawned.
+    const pool = try MorselPool.init(std.testing.allocator, 4);
+    defer pool.deinit(std.testing.allocator);
+    const noopFn = struct {
+        fn run(_: void, _: usize, _: Range) void {}
+    }.run;
+    _ = pool.run(100, 1024, 4, {}, noopFn);
+    try std.testing.expect(!pool.spawned);
+
+    // Multi-morsel job lazily spawns background workers on first demand.
+    _ = pool.run(4096, 256, 4, {}, noopFn);
+    try std.testing.expect(pool.spawned);
+    try std.testing.expectEqual(@as(usize, 3), pool.spawned_count);
 }

@@ -13,6 +13,7 @@ const DType = heap_mod.DType;
 const Heap = heap_mod.Heap;
 const ObjHeader = heap_mod.ObjHeader;
 const DenseHeader = heap_mod.DenseHeader;
+const StringArray = heap_mod.StringArray;
 const TableObj = heap_mod.TableObj;
 const MorselPool = morsel_mod.MorselPool;
 const Session = session_mod.Session;
@@ -28,9 +29,19 @@ inline fn canParallel(pool: ?*MorselPool, n: usize) bool {
 // Table Column Extraction & Key Classification
 // ---------------------------------------------------------------------------
 
+inline fn asDense(col: *const ObjHeader) *const DenseHeader {
+    std.debug.assert(col.kind == .dense_array);
+    return @fieldParentPtr("header", col);
+}
+
+inline fn asStringArray(col: *const ObjHeader) *const StringArray {
+    std.debug.assert(col.kind == .string_array);
+    return @fieldParentPtr("header", col);
+}
+
 const TableView = struct {
     syms: []const u32,
-    cols: []*DenseHeader,
+    cols: []*ObjHeader,
     nrows: usize,
 
     fn findCol(self: *const TableView, sym_id: u32) ?usize {
@@ -41,8 +52,8 @@ const TableView = struct {
     }
 };
 
-noinline fn releaseTableCols(heap: *Heap, cols: []*DenseHeader) void {
-    for (cols) |c| heap.releaseHeader(&c.header);
+noinline fn releaseTableCols(heap: *Heap, cols: []*ObjHeader) void {
+    for (cols) |c| heap.releaseHeader(c);
 }
 
 noinline fn materializeTable(arena: std.mem.Allocator, heap: *Heap, val: Value) KError!TableView {
@@ -54,12 +65,19 @@ noinline fn materializeTable(arena: std.mem.Allocator, heap: *Heap, val: Value) 
     const vslots = vals_d.payloadConst(.val);
     const nrows = table_mod.tableRowCount(tbl);
 
-    const cols = try arena.alloc(*DenseHeader, ncols);
+    const cols = try arena.alloc(*ObjHeader, ncols);
     var filled: usize = 0;
     errdefer releaseTableCols(heap, cols[0..filled]);
     for (0..ncols) |c| {
         if (!table_mod.isArray(vslots[c])) return error.Type;
-        cols[c] = try array_mod.ensureDense(heap, @constCast(vslots[c].asObj()));
+        const ch = @constCast(vslots[c].asObj());
+        if (ch.kind == .string_array) {
+            heap.retainHeader(ch);
+            cols[c] = ch;
+        } else {
+            const d = try array_mod.ensureDense(heap, ch);
+            cols[c] = &d.header;
+        }
         filled += 1;
     }
     return .{ .syms = syms, .cols = cols, .nrows = nrows };
@@ -102,8 +120,9 @@ noinline fn readKeyFloatBits(col: *const DenseHeader, row: usize) u64 {
     return @bitCast(f);
 }
 
-inline fn readKeyStr(col: *const DenseHeader, row: usize) ?[]const u8 {
-    const v = col.payloadConst(.val)[row];
+inline fn readKeyStr(col: *const ObjHeader, row: usize) ?[]const u8 {
+    if (col.kind == .string_array) return asStringArray(col).sliceAt(row);
+    const v = asDense(col).payloadConst(.val)[row];
     if (v.isObj() and v.asObj().kind == .dense_array and v.asObj().dtype == .u8) {
         const d: *const DenseHeader = @fieldParentPtr("header", v.asObj());
         return d.payloadConst(.u8);
@@ -122,17 +141,15 @@ inline fn hashU64(x: u64) u64 {
 }
 
 inline fn hashBytes(bytes: []const u8) u64 {
-    var h: u64 = 0xcbf29ce484222325;
-    for (bytes) |b| h = (h ^ b) *% 0x100000001b3;
-    return hashU64(h);
+    return std.hash.Wyhash.hash(0, bytes);
 }
 
-fn hashRowKeys(cols: []const *DenseHeader, classes: []const KeyClass, row: usize) u64 {
+fn hashRowKeys(cols: []const *ObjHeader, classes: []const KeyClass, row: usize) u64 {
     var h: u64 = 0x9e3779b97f4a7c15;
     for (cols, classes) |col, cls| {
         const part: u64 = switch (cls) {
-            .int_like, .sym => hashU64(@bitCast(readKeyInt(col, row))),
-            .float_like => hashU64(readKeyFloatBits(col, row)),
+            .int_like, .sym => hashU64(@bitCast(readKeyInt(asDense(col), row))),
+            .float_like => hashU64(readKeyFloatBits(asDense(col), row)),
             .str_val => if (readKeyStr(col, row)) |s| hashBytes(s) else 0x517cc1b727220a95,
         };
         h = hashU64(h ^ (part +% 0x9e3779b97f4a7c15));
@@ -141,20 +158,20 @@ fn hashRowKeys(cols: []const *DenseHeader, classes: []const KeyClass, row: usize
 }
 
 fn rowKeysEqual(
-    a_cols: []const *DenseHeader,
-    b_cols: []const *DenseHeader,
+    a_cols: []const *ObjHeader,
+    b_cols: []const *ObjHeader,
     classes: []const KeyClass,
     a_row: usize,
     b_row: usize,
 ) bool {
     for (a_cols, b_cols, classes) |ac, bc, cls| {
         const eq = switch (cls) {
-            .int_like, .sym => readKeyInt(ac, a_row) == readKeyInt(bc, b_row),
-            .float_like => readKeyFloatBits(ac, a_row) == readKeyFloatBits(bc, b_row),
+            .int_like, .sym => readKeyInt(asDense(ac), a_row) == readKeyInt(asDense(bc), b_row),
+            .float_like => readKeyFloatBits(asDense(ac), a_row) == readKeyFloatBits(asDense(bc), b_row),
             .str_val => blk: {
                 const sa = readKeyStr(ac, a_row);
                 const sb = readKeyStr(bc, b_row);
-                if (sa == null and sb == null) break :blk ac.payloadConst(.val)[a_row].raw == bc.payloadConst(.val)[b_row].raw;
+                if (sa == null and sb == null) break :blk asDense(ac).payloadConst(.val)[a_row].raw == asDense(bc).payloadConst(.val)[b_row].raw;
                 if (sa == null or sb == null) break :blk false;
                 break :blk std.mem.eql(u8, sa.?, sb.?);
             },
@@ -164,11 +181,88 @@ fn rowKeysEqual(
     return true;
 }
 
+const BitRowIter = struct {
+    mw: []const u64,
+    wi: usize,
+    last_wi: usize,
+    end: usize,
+    cur_w: u64,
+
+    inline fn init(mw: []const u64, start: usize, end: usize) BitRowIter {
+        if (start >= end) return .{ .mw = mw, .wi = 1, .last_wi = 0, .end = end, .cur_w = 0 };
+        const wi = start >> 6;
+        const last_wi = (end - 1) >> 6;
+        var w = mw[wi] & ((~@as(u64, 0)) << @intCast(start & 63));
+        if (wi == last_wi and (end & 63) != 0) w &= (@as(u64, 1) << @intCast(end & 63)) - 1;
+        return .{ .mw = mw, .wi = wi, .last_wi = last_wi, .end = end, .cur_w = w };
+    }
+
+    inline fn next(self: *BitRowIter) ?usize {
+        while (self.cur_w == 0) {
+            if (self.wi >= self.last_wi) return null;
+            self.wi += 1;
+            var w = self.mw[self.wi];
+            if (self.wi == self.last_wi and (self.end & 63) != 0) {
+                w &= (@as(u64, 1) << @intCast(self.end & 63)) - 1;
+            }
+            self.cur_w = w;
+        }
+        const w = self.cur_w;
+        self.cur_w = w & (w - 1);
+        return (self.wi << 6) + @ctz(w);
+    }
+};
+
+inline fn forEachActiveRow(
+    mask_words: ?[]const u64,
+    start: usize,
+    end: usize,
+    ctx: anytype,
+    comptime body: anytype,
+) void {
+    if (mask_words) |mw| {
+        if (start >= end) return;
+        var wi = start >> 6;
+        const last_wi = (end - 1) >> 6;
+        while (wi <= last_wi) : (wi += 1) {
+            var w = mw[wi];
+            if (wi == (start >> 6)) w &= (~@as(u64, 0)) << @intCast(start & 63);
+            if (wi == last_wi and (end & 63) != 0) w &= (@as(u64, 1) << @intCast(end & 63)) - 1;
+            const base = wi << 6;
+            while (w != 0) {
+                const r = base + @ctz(w);
+                w &= w - 1;
+                body(ctx, r);
+            }
+        }
+    } else {
+        for (start..end) |r| body(ctx, r);
+    }
+}
+
+const IntKeySpan = struct { min_v: i64, span: usize };
+
 /// Computes `(min_v, span)` if a single integer/sym key column fits in a direct LUT (`span <= max_span`).
-noinline fn singleIntKeySpan(col: *const DenseHeader, nrows: usize, max_span: usize) ?struct { min_v: i64, span: usize } {
+noinline fn singleIntKeySpanMasked(col: *const DenseHeader, nrows: usize, max_span: usize, mask_words: ?[]const u64) ?IntKeySpan {
     if (nrows == 0) return null;
     const dt = col.header.dtype;
     if (dt != .i8 and dt != .i16 and dt != .i32 and dt != .i64 and dt != .sym) return null;
+    if (mask_words) |mw| {
+        const SpanAcc = struct { col: *const DenseHeader, lo: i64 = std.math.maxInt(i64), hi: i64 = std.math.minInt(i64), any: bool = false };
+        var acc = SpanAcc{ .col = col };
+        forEachActiveRow(mw, 0, nrows, &acc, struct {
+            inline fn step(a: *SpanAcc, r: usize) void {
+                const xi = readKeyInt(a.col, r);
+                if (xi < a.lo) a.lo = xi;
+                if (xi > a.hi) a.hi = xi;
+                a.any = true;
+            }
+        }.step);
+        if (!acc.any) return null;
+        const diff_ov = @subWithOverflow(acc.hi, acc.lo);
+        if (diff_ov[1] != 0 or diff_ov[0] < 0 or @as(u64, @intCast(diff_ov[0])) >= max_span) return null;
+        return .{ .min_v = acc.lo, .span = @intCast(diff_ov[0] + 1) };
+    }
     var lo: i64 = readKeyInt(col, 0);
     var hi: i64 = lo;
     switch (dt) {
@@ -185,6 +279,97 @@ noinline fn singleIntKeySpan(col: *const DenseHeader, nrows: usize, max_span: us
     const diff_ov = @subWithOverflow(hi, lo);
     if (diff_ov[1] != 0 or diff_ov[0] < 0 or @as(u64, @intCast(diff_ov[0])) >= max_span) return null;
     return .{ .min_v = lo, .span = @intCast(diff_ov[0] + 1) };
+}
+
+noinline fn singleIntKeySpan(col: *const DenseHeader, nrows: usize, max_span: usize) ?IntKeySpan {
+    return singleIntKeySpanMasked(col, nrows, max_span, null);
+}
+
+inline fn canPack32Key(col: *const DenseHeader) bool {
+    return switch (col.header.dtype) {
+        .bit, .i8, .i16, .i32, .sym => true,
+        else => false,
+    };
+}
+
+inline fn pack32KeyAt(col: *const DenseHeader, row: usize) u32 {
+    return switch (col.header.dtype) {
+        .i32 => @bitCast(col.payloadConst(.i32)[row]),
+        .sym => col.payloadConst(.sym)[row],
+        .i16 => @bitCast(@as(i32, col.payloadConst(.i16)[row])),
+        .i8 => @bitCast(@as(i32, col.payloadConst(.i8)[row])),
+        .bit => @intFromBool(array_mod.bitGet(col.payloadConst(.bit), row)),
+        else => unreachable,
+    };
+}
+
+inline fn pack2KeysAt(c0: *const DenseHeader, c1: *const DenseHeader, row: usize) u64 {
+    return (@as(u64, pack32KeyAt(c0, row)) << 32) | @as(u64, pack32KeyAt(c1, row));
+}
+
+const PackedKeyEntry = struct {
+    key: u64,
+    val: i32, // -1 = empty
+};
+
+noinline fn probe2KeyLutRange(
+    c0: *const DenseHeader,
+    c1: *const DenseHeader,
+    lut: []const i32,
+    min0: i64,
+    span0: usize,
+    min1: i64,
+    span1: usize,
+    start: usize,
+    end: usize,
+    match: []i32,
+) void {
+    const fast0 = (c0.header.dtype == .i32);
+    const fast1 = (c1.header.dtype == .i32);
+    const s0 = if (fast0) c0.payloadConst(.i32) else &[_]i32{};
+    const s1 = if (fast1) c1.payloadConst(.i32) else &[_]i32{};
+    var i = start;
+    while (i < end) : (i += 1) {
+        const k0: i64 = if (fast0) s0[i] else readKeyInt(c0, i);
+        const k1: i64 = if (fast1) s1[i] else readKeyInt(c1, i);
+        const d0 = @subWithOverflow(k0, min0);
+        const d1 = @subWithOverflow(k1, min1);
+        if (d0[1] == 0 and d1[1] == 0 and d0[0] >= 0 and d1[0] >= 0 and @as(u64, @intCast(d0[0])) < span0 and @as(u64, @intCast(d1[0])) < span1) {
+            match[i] = lut[@as(usize, @intCast(d0[0])) * span1 + @as(usize, @intCast(d1[0]))];
+        } else {
+            match[i] = -1;
+        }
+    }
+}
+
+noinline fn probe2KeyPackedHashRange(
+    c0: *const DenseHeader,
+    c1: *const DenseHeader,
+    tbl: []const PackedKeyEntry,
+    mask: usize,
+    start: usize,
+    end: usize,
+    match: []i32,
+) void {
+    const both_32 = (c0.header.dtype == .i32 or c0.header.dtype == .sym) and (c1.header.dtype == .i32 or c1.header.dtype == .sym);
+    const s0: []const u32 = if (both_32) c0.payloadConst(.sym) else &[_]u32{};
+    const s1: []const u32 = if (both_32) c1.payloadConst(.sym) else &[_]u32{};
+    var i = start;
+    while (i < end) : (i += 1) {
+        const pk: u64 = if (both_32) ((@as(u64, s0[i]) << 32) | @as(u64, s1[i])) else pack2KeysAt(c0, c1, i);
+        var slot = @as(usize, @truncate(hashU64(pk))) & mask;
+        var found: i32 = -1;
+        while (true) {
+            const e = tbl[slot];
+            if (e.val < 0) break;
+            if (e.key == pk) {
+                found = e.val;
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+        match[i] = found;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -234,10 +419,36 @@ fn hasAnySentinel(indices: []const i32) bool {
     return false;
 }
 
-/// Gathers `src` at `indices` (where `-1` produces the typed K null for `src.header.dtype`).
-/// Uses 4 byte-width kernels (`u8`/`u16`/`u32`/`u64`) + `MorselPool` for zero template bloat.
-noinline fn gatherColumn(heap: *Heap, pool: ?*MorselPool, src: *const DenseHeader, indices: []const i32) KError!Value {
+/// Gathers `src` at `indices` (where `-1` produces the typed K null for `src.dtype`).
+/// Uses 4 byte-width kernels (`u8`/`u16`/`u32`/`u64`) + `MorselPool` + 2-pass `StringArray` gather.
+noinline fn gatherColumn(heap: *Heap, pool: ?*MorselPool, src_hdr: *const ObjHeader, indices: []const i32) KError!Value {
     const n = indices.len;
+    if (src_hdr.kind == .string_array) {
+        const sa = asStringArray(src_hdr);
+        var total_bytes: usize = 0;
+        for (indices) |ri| {
+            if (ri >= 0) {
+                const u: usize = @intCast(ri);
+                total_bytes = std.math.add(usize, total_bytes, sa.offsets[u + 1] - sa.offsets[u]) catch return error.OutOfMemory;
+            }
+        }
+        const out_sa = try heap.allocStringArray(n, total_bytes);
+        var bpos: usize = 0;
+        out_sa.offsets[0] = 0;
+        for (indices, 0..) |ri, i| {
+            if (ri >= 0) {
+                const s = sa.sliceAt(@intCast(ri));
+                if (s.len > 0) {
+                    @memcpy(out_sa.bytes[bpos .. bpos + s.len], s);
+                    bpos += s.len;
+                }
+            }
+            out_sa.offsets[i + 1] = @intCast(bpos);
+        }
+        return Value.obj(&out_sa.header);
+    }
+
+    const src = asDense(src_hdr);
     const dt = src.header.dtype;
     if (src.header.flags.gpu_dirty) _ = src.payloadConst(.u8);
 
@@ -346,9 +557,32 @@ noinline fn gatherColumn(heap: *Heap, pool: ?*MorselPool, src: *const DenseHeade
 
 /// Overlay gather for colliding non-key columns in `lj` / `aj`:
 /// takes `right[match[i]]` when matched (and non-null per kdb `^` overlay), else keeps `left[i]`.
-noinline fn gatherOverlayColumn(heap: *Heap, left: *const DenseHeader, right: *const DenseHeader, match: []const i32) KError!Value {
+noinline fn gatherOverlayColumn(heap: *Heap, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader, match: []const i32) KError!Value {
     const n = match.len;
-    if (left.header.dtype == right.header.dtype) {
+    if (left_hdr.kind == .string_array and right_hdr.kind == .string_array) {
+        const lsa = asStringArray(left_hdr);
+        const rsa = asStringArray(right_hdr);
+        var total_bytes: usize = 0;
+        for (match, 0..) |ri, i| {
+            const s = if (ri >= 0) rsa.sliceAt(@intCast(ri)) else lsa.sliceAt(i);
+            total_bytes = std.math.add(usize, total_bytes, s.len) catch return error.OutOfMemory;
+        }
+        const out_sa = try heap.allocStringArray(n, total_bytes);
+        var bpos: usize = 0;
+        out_sa.offsets[0] = 0;
+        for (match, 0..) |ri, i| {
+            const s = if (ri >= 0) rsa.sliceAt(@intCast(ri)) else lsa.sliceAt(i);
+            if (s.len > 0) {
+                @memcpy(out_sa.bytes[bpos .. bpos + s.len], s);
+                bpos += s.len;
+            }
+            out_sa.offsets[i + 1] = @intCast(bpos);
+        }
+        return Value.obj(&out_sa.header);
+    }
+    if (left_hdr.kind == .dense_array and right_hdr.kind == .dense_array and left_hdr.dtype == right_hdr.dtype) {
+        const left = asDense(left_hdr);
+        const right = asDense(right_hdr);
         if (left.header.dtype == .i32 or left.header.dtype == .sym) {
             const out = try heap.allocDense(left.header.dtype, n, null);
             errdefer heap.releaseHeader(&out.header);
@@ -390,16 +624,16 @@ noinline fn gatherOverlayColumn(heap: *Heap, left: *const DenseHeader, right: *c
     @memset(dst, Value.nil());
     for (match, 0..) |ri, i| {
         if (ri >= 0) {
-            const rv = try array_mod.getElement(heap, &right.header, @intCast(ri));
+            const rv = try array_mod.getElement(heap, right_hdr, @intCast(ri));
             const is_n = (rv.isInt() and rv.asInt() == value_mod.int_null) or (rv.isFloat() and std.math.isNan(rv.asFloat()));
             if (is_n) {
                 heap.release(rv);
-                dst[i] = try array_mod.getElement(heap, &left.header, i);
+                dst[i] = try array_mod.getElement(heap, left_hdr, i);
             } else {
                 dst[i] = rv;
             }
         } else {
-            dst[i] = try array_mod.getElement(heap, &left.header, i);
+            dst[i] = try array_mod.getElement(heap, left_hdr, i);
         }
     }
     return table_mod.tightenList(heap, Value.obj(&out.header));
@@ -484,7 +718,7 @@ noinline fn buildLeftPreservingOutput(
                 vslots[c] = try gatherOverlayColumn(heap, left.cols[li], right.cols[ri], match);
             } else {
                 // Untouched left column: zero-copy retain!
-                vslots[c] = heap.retain(Value.obj(&left.cols[li].header));
+                vslots[c] = heap.retain(Value.obj(left.cols[li]));
             }
         } else {
             const ri = schema.right_src[c].?;
@@ -507,7 +741,7 @@ const HashEntry = struct {
 
 fn buildRightHash(
     alloc: std.mem.Allocator,
-    r_keys: []const *DenseHeader,
+    r_keys: []const *ObjHeader,
     classes: []const KeyClass,
     r_rows: usize,
     track_dups: bool,
@@ -559,8 +793,8 @@ fn buildRightHash(
 }
 
 noinline fn probeHashRange(
-    l_keys: []const *DenseHeader,
-    r_keys: []const *DenseHeader,
+    l_keys: []const *ObjHeader,
+    r_keys: []const *ObjHeader,
     classes: []const KeyClass,
     tbl: []const HashEntry,
     mask: usize,
@@ -569,11 +803,11 @@ noinline fn probeHashRange(
     match: []i32,
 ) void {
     // Fast direct loop for single i32/sym join key (avoids per-row slice loop & readKeyInt calls)
-    if (l_keys.len == 1 and l_keys[0].header.dtype == r_keys[0].header.dtype) {
-        const dt = l_keys[0].header.dtype;
+    if (l_keys.len == 1 and l_keys[0].dtype == r_keys[0].dtype) {
+        const dt = l_keys[0].dtype;
         if (dt == .i32 or dt == .sym) {
-            const ls = l_keys[0].payloadConst(.sym); // u32 bit-identical to i32 for equality & hashing
-            const rs = r_keys[0].payloadConst(.sym);
+            const ls = asDense(l_keys[0]).payloadConst(.sym); // u32 bit-identical to i32 for equality & hashing
+            const rs = asDense(r_keys[0]).payloadConst(.sym);
             var i = start;
             while (i < end) : (i += 1) {
                 const lv = ls[i];
@@ -595,8 +829,39 @@ noinline fn probeHashRange(
             return;
         }
         if (comptime morsel_mod.supported) {
-            if (dt == .val) {
-                const ls = l_keys[0].payloadConst(.val);
+            if (dt == .val and l_keys[0].kind == .string_array) {
+                const lsa = asStringArray(l_keys[0]);
+                var prev_s: []const u8 = &.{};
+                var have_prev = false;
+                var prev_res: i32 = -1;
+                var i = start;
+                while (i < end) : (i += 1) {
+                    const s = lsa.sliceAt(i);
+                    if (have_prev and std.mem.eql(u8, s, prev_s)) {
+                        match[i] = prev_res;
+                        continue;
+                    }
+                    const h = hashU64(0x9e3779b97f4a7c15 ^ (hashBytes(s) +% 0x9e3779b97f4a7c15));
+                    var slot = @as(usize, @truncate(h)) & mask;
+                    var found: i32 = -1;
+                    while (true) {
+                        const cur = tbl[slot].first_row;
+                        if (cur < 0) break;
+                        if (tbl[slot].hash == h and rowKeysEqual(l_keys, r_keys, classes, i, @intCast(cur))) {
+                            found = cur;
+                            break;
+                        }
+                        slot = (slot + 1) & mask;
+                    }
+                    match[i] = found;
+                    prev_s = s;
+                    prev_res = found;
+                    have_prev = true;
+                }
+                return;
+            }
+            if (dt == .val and l_keys[0].kind == .dense_array) {
+                const ls = asDense(l_keys[0]).payloadConst(.val);
                 var cache_raw: [512]u64 = undefined;
                 @memset(&cache_raw, 0);
                 var cache_res: [512]i32 = undefined;
@@ -716,16 +981,16 @@ noinline fn evalEquiJoinInner(
 
     const klen = key_names.len;
     const key_syms = try arena.alloc(u32, klen);
-    const l_keys = try arena.alloc(*DenseHeader, klen);
-    const r_keys = try arena.alloc(*DenseHeader, klen);
+    const l_keys = try arena.alloc(*ObjHeader, klen);
+    const r_keys = try arena.alloc(*ObjHeader, klen);
     const classes = try arena.alloc(KeyClass, klen);
 
     for (key_names, 0..) |kn, ki| {
         const sid = session.symbols.lookup(kn) orelse return error.Domain;
         const li = left.findCol(sid) orelse return error.Domain;
         const ri = right.findCol(sid) orelse return error.Domain;
-        const lc = try classifyKeyDType(left.cols[li].header.dtype);
-        const rc = try classifyKeyDType(right.cols[ri].header.dtype);
+        const lc = try classifyKeyDType(left.cols[li].dtype);
+        const rc = try classifyKeyDType(right.cols[ri].dtype);
         if (lc != rc) return error.Type;
         key_syms[ki] = sid;
         l_keys[ki] = left.cols[li];
@@ -747,11 +1012,13 @@ noinline fn evalEquiJoinInner(
                 @min(@max(@as(usize, 65_536), right.nrows *| 4), 262_144)
             else
                 65_536;
-            if (singleIntKeySpan(r_keys[0], right.nrows, lut_cap)) |sp| {
+            const rk0 = asDense(r_keys[0]);
+            const lk0 = asDense(l_keys[0]);
+            if (singleIntKeySpan(rk0, right.nrows, lut_cap)) |sp| {
                 const lut = try arena.alloc(i32, sp.span);
                 @memset(lut, -1);
                 for (0..right.nrows) |r| {
-                    const off: usize = @intCast(readKeyInt(r_keys[0], r) - sp.min_v);
+                    const off: usize = @intCast(readKeyInt(rk0, r) - sp.min_v);
                     if (lut[off] < 0) lut[off] = @intCast(r);
                 }
                 if (canParallel(pool, left.nrows)) {
@@ -761,9 +1028,79 @@ noinline fn evalEquiJoinInner(
                             probeLutRange(ctx.lc, ctx.lut, ctx.mv, ctx.sp, r.start, r.end, ctx.m);
                         }
                     }.run;
-                    _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = l_keys[0], .lut = lut, .mv = sp.min_v, .sp = sp.span, .m = match }, w);
+                    _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = lk0, .lut = lut, .mv = sp.min_v, .sp = sp.span, .m = match }, w);
                 } else {
-                    probeLutRange(l_keys[0], lut, sp.min_v, sp.span, 0, left.nrows, match);
+                    probeLutRange(lk0, lut, sp.min_v, sp.span, 0, left.nrows, match);
+                }
+                return buildLeftPreservingOutput(heap, pool, &schema, left, right, match);
+            }
+        }
+
+        // Fast 2-key direct 2D LUT or 64-bit inline packed-key hash table (`<= 32-bit` int/sym pairs)
+        if (klen == 2 and (classes[0] == .int_like or classes[0] == .sym) and (classes[1] == .int_like or classes[1] == .sym)) {
+            const lut_cap: usize = if (comptime morsel_mod.supported)
+                @min(@max(@as(usize, 65_536), right.nrows *| 4), 262_144)
+            else
+                65_536;
+            const rk0 = asDense(r_keys[0]);
+            const rk1 = asDense(r_keys[1]);
+            const lk0 = asDense(l_keys[0]);
+            const lk1 = asDense(l_keys[1]);
+            if (singleIntKeySpan(rk0, right.nrows, lut_cap)) |sp0| {
+                if (singleIntKeySpan(rk1, right.nrows, lut_cap / @max(sp0.span, 1))) |sp1| {
+                    const prod = sp0.span *| sp1.span;
+                    if (prod > 0 and prod <= lut_cap) {
+                        const lut = try arena.alloc(i32, prod);
+                        @memset(lut, -1);
+                        for (0..right.nrows) |r| {
+                            const off0: usize = @intCast(readKeyInt(rk0, r) - sp0.min_v);
+                            const off1: usize = @intCast(readKeyInt(rk1, r) - sp1.min_v);
+                            const off = off0 * sp1.span + off1;
+                            if (lut[off] < 0) lut[off] = @intCast(r);
+                        }
+                        if (canParallel(pool, left.nrows)) {
+                            const Ctx = struct { c0: *const DenseHeader, c1: *const DenseHeader, lut: []const i32, m0: i64, s0: usize, m1: i64, s1: usize, m: []i32 };
+                            const w = struct {
+                                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                                    probe2KeyLutRange(ctx.c0, ctx.c1, ctx.lut, ctx.m0, ctx.s0, ctx.m1, ctx.s1, r.start, r.end, ctx.m);
+                                }
+                            }.run;
+                            _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .c0 = lk0, .c1 = lk1, .lut = lut, .m0 = sp0.min_v, .s0 = sp0.span, .m1 = sp1.min_v, .s1 = sp1.span, .m = match }, w);
+                        } else {
+                            probe2KeyLutRange(lk0, lk1, lut, sp0.min_v, sp0.span, sp1.min_v, sp1.span, 0, left.nrows, match);
+                        }
+                        return buildLeftPreservingOutput(heap, pool, &schema, left, right, match);
+                    }
+                }
+            }
+            if (canPack32Key(lk0) and canPack32Key(lk1) and canPack32Key(rk0) and canPack32Key(rk1)) {
+                var cap: usize = 16;
+                while (cap < right.nrows * 2) cap <<= 1;
+                const mask = cap - 1;
+                const ptbl = try arena.alloc(PackedKeyEntry, cap);
+                for (ptbl) |*e| e.* = .{ .key = 0, .val = -1 };
+                for (0..right.nrows) |r| {
+                    const pk = pack2KeysAt(rk0, rk1, r);
+                    var slot = @as(usize, @truncate(hashU64(pk))) & mask;
+                    while (true) {
+                        if (ptbl[slot].val < 0) {
+                            ptbl[slot] = .{ .key = pk, .val = @intCast(r) };
+                            break;
+                        }
+                        if (ptbl[slot].key == pk) break;
+                        slot = (slot + 1) & mask;
+                    }
+                }
+                if (canParallel(pool, left.nrows)) {
+                    const Ctx = struct { c0: *const DenseHeader, c1: *const DenseHeader, tbl: []const PackedKeyEntry, mask: usize, m: []i32 };
+                    const w = struct {
+                        fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                            probe2KeyPackedHashRange(ctx.c0, ctx.c1, ctx.tbl, ctx.mask, r.start, r.end, ctx.m);
+                        }
+                    }.run;
+                    _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .c0 = lk0, .c1 = lk1, .tbl = ptbl, .mask = mask, .m = match }, w);
+                } else {
+                    probe2KeyPackedHashRange(lk0, lk1, ptbl, mask, 0, left.nrows, match);
                 }
                 return buildLeftPreservingOutput(heap, pool, &schema, left, right, match);
             }
@@ -771,7 +1108,7 @@ noinline fn evalEquiJoinInner(
 
         const ht = try buildRightHash(arena, r_keys, classes, right.nrows, false);
         if (canParallel(pool, left.nrows)) {
-            const Ctx = struct { lk: []const *DenseHeader, rk: []const *DenseHeader, cl: []const KeyClass, tbl: []const HashEntry, mask: usize, m: []i32 };
+            const Ctx = struct { lk: []const *ObjHeader, rk: []const *ObjHeader, cl: []const KeyClass, tbl: []const HashEntry, mask: usize, m: []i32 };
             const w = struct {
                 fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
                     probeHashRange(ctx.lk, ctx.rk, ctx.cl, ctx.tbl, ctx.mask, r.start, r.end, ctx.m);
@@ -799,12 +1136,14 @@ noinline fn evalEquiJoinInner(
                 @min(@max(@as(usize, 65_536), right.nrows *| 4), 262_144)
             else
                 65_536;
-            if (singleIntKeySpan(r_keys[0], right.nrows, lut_cap)) |sp| {
+            const rk0 = asDense(r_keys[0]);
+            const lk0 = asDense(l_keys[0]);
+            if (singleIntKeySpan(rk0, right.nrows, lut_cap)) |sp| {
                 const lut = try arena.alloc(i32, sp.span);
                 @memset(lut, -1);
                 var lut_dups = false;
                 for (0..right.nrows) |r| {
-                    const off: usize = @intCast(readKeyInt(r_keys[0], r) - sp.min_v);
+                    const off: usize = @intCast(readKeyInt(rk0, r) - sp.min_v);
                     if (lut[off] >= 0) {
                         lut_dups = true;
                         break;
@@ -820,9 +1159,9 @@ noinline fn evalEquiJoinInner(
                                 probeLutRange(ctx.lc, ctx.lut, ctx.mv, ctx.sp, r.start, r.end, ctx.m);
                             }
                         }.run;
-                        _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = l_keys[0], .lut = lut, .mv = sp.min_v, .sp = sp.span, .m = first_match }, w);
+                        _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = lk0, .lut = lut, .mv = sp.min_v, .sp = sp.span, .m = first_match }, w);
                     } else {
-                        probeLutRange(l_keys[0], lut, sp.min_v, sp.span, 0, left.nrows, first_match);
+                        probeLutRange(lk0, lut, sp.min_v, sp.span, 0, left.nrows, first_match);
                     }
                 }
             }
@@ -833,7 +1172,7 @@ noinline fn evalEquiJoinInner(
             has_dups = ht.has_dups;
             next_row = ht.next_row;
             if (canParallel(pool, left.nrows)) {
-                const Ctx = struct { lk: []const *DenseHeader, rk: []const *DenseHeader, cl: []const KeyClass, tbl: []const HashEntry, mask: usize, m: []i32 };
+                const Ctx = struct { lk: []const *ObjHeader, rk: []const *ObjHeader, cl: []const KeyClass, tbl: []const HashEntry, mask: usize, m: []i32 };
                 const w = struct {
                     fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
                         probeHashRange(ctx.lk, ctx.rk, ctx.cl, ctx.tbl, ctx.mask, r.start, r.end, ctx.m);
@@ -950,7 +1289,7 @@ noinline fn evalEquiJoinInner(
         } else {
             const li = schema.left_src[c].?;
             if (all_left_identity) {
-                vslots[c] = heap.retain(Value.obj(&left.cols[li].header));
+                vslots[c] = heap.retain(Value.obj(left.cols[li]));
             } else {
                 vslots[c] = try gatherColumn(heap, pool, left.cols[li], l_idx);
             }
@@ -1285,8 +1624,8 @@ noinline fn probeAsofPartLutRange(
 }
 
 noinline fn probeAsofPartHashRange(
-    l_pkeys: []const *DenseHeader,
-    r_pkeys: []const *DenseHeader,
+    l_pkeys: []const *ObjHeader,
+    r_pkeys: []const *ObjHeader,
     p_classes: []const KeyClass,
     l_times: []const i64,
     l_valid: []const bool,
@@ -1354,7 +1693,7 @@ const PartitionedTimeIndex = struct {
 noinline fn buildPartitionedTimeIndex(
     arena: std.mem.Allocator,
     pool: ?*MorselPool,
-    r_pkeys: []const *DenseHeader,
+    r_pkeys: []const *ObjHeader,
     p_classes: []const KeyClass,
     r_t_times: []const i64,
     r_t_valid: []const bool,
@@ -1424,13 +1763,13 @@ noinline fn buildPartitionedTimeIndex(
     var total_valid_r: usize = 0;
 
     if (plen == 1 and (p_classes[0] == .int_like or p_classes[0] == .sym)) {
-        if (singleIntKeySpan(r_pkeys[0], right_nrows, 65_536)) |sp| {
+        const rk_col = asDense(r_pkeys[0]);
+        if (singleIntKeySpan(rk_col, right_nrows, 65_536)) |sp| {
             use_lut = true;
             lut_min = sp.min_v;
             lut = try arena.alloc(i32, sp.span);
             const raw_cnt = try arena.alloc(u32, sp.span);
             @memset(raw_cnt, 0);
-            const rk_col = r_pkeys[0];
             if (r_t_valid.len == 0 and rk_col.header.dtype == .i32) {
                 for (rk_col.payloadConst(.i32)[0..right_nrows]) |x| {
                     raw_cnt[@intCast(@as(i64, x) - lut_min)] += 1;
@@ -1515,7 +1854,7 @@ noinline fn buildPartitionedTimeIndex(
     const p_rows = try arena.alloc(i32, total_valid_r);
 
     if (use_lut) {
-        const rk_col = r_pkeys[0];
+        const rk_col = asDense(r_pkeys[0]);
         const is_i32 = (rk_col.header.dtype == .i32);
         const is_sym = (rk_col.header.dtype == .sym);
         if (canParallel(pool, right_nrows) and r_t_valid.len == 0 and ng <= 4096 and (is_i32 or is_sym)) {
@@ -1679,16 +2018,16 @@ noinline fn evalAsofJoinInner(
     const klen = key_names.len;
     const plen = klen - 1;
     const key_syms = try arena.alloc(u32, klen);
-    const l_pkeys = try arena.alloc(*DenseHeader, plen);
-    const r_pkeys = try arena.alloc(*DenseHeader, plen);
+    const l_pkeys = try arena.alloc(*ObjHeader, plen);
+    const r_pkeys = try arena.alloc(*ObjHeader, plen);
     const p_classes = try arena.alloc(KeyClass, plen);
 
     for (key_names[0..plen], 0..) |kn, ki| {
         const sid = session.symbols.lookup(kn) orelse return error.Domain;
         const li = left.findCol(sid) orelse return error.Domain;
         const ri = right.findCol(sid) orelse return error.Domain;
-        const lc = try classifyKeyDType(left.cols[li].header.dtype);
-        const rc = try classifyKeyDType(right.cols[ri].header.dtype);
+        const lc = try classifyKeyDType(left.cols[li].dtype);
+        const rc = try classifyKeyDType(right.cols[ri].dtype);
         if (lc != rc) return error.Type;
         key_syms[ki] = sid;
         l_pkeys[ki] = left.cols[li];
@@ -1701,9 +2040,9 @@ noinline fn evalAsofJoinInner(
     const rt_col_idx = right.findCol(t_sid) orelse return error.Domain;
     key_syms[plen] = t_sid;
 
-    const lt_col = left.cols[lt_col_idx];
-    const rt_col = right.cols[rt_col_idx];
-    if (!lt_col.header.dtype.isNumeric() or !rt_col.header.dtype.isNumeric()) return error.Type;
+    if (!left.cols[lt_col_idx].dtype.isNumeric() or !right.cols[rt_col_idx].dtype.isNumeric()) return error.Type;
+    const lt_col = asDense(left.cols[lt_col_idx]);
+    const rt_col = asDense(right.cols[rt_col_idx]);
     const use_float = lt_col.header.dtype.isFloat() or rt_col.header.dtype.isFloat();
 
     const schema = try buildJoinSchema(arena, left, right, key_syms);
@@ -1730,6 +2069,7 @@ noinline fn evalAsofJoinInner(
             probeAsofUnpartRange(l_t.times, l_t.valid, idx.active_rt, idx.active_rr, 0, left.nrows, match);
         }
     } else if (idx.use_lut) {
+        const lpk0 = asDense(l_pkeys[0]);
         if (canParallel(pool, left.nrows)) {
             const Ctx = struct { lc: *const DenseHeader, lt: []const i64, lv: []const bool, mv: i64, lut: []const i32, sp: []const PartSpan, pt: []const i64, pr: []const i32, m: []i32 };
             const w = struct {
@@ -1737,13 +2077,13 @@ noinline fn evalAsofJoinInner(
                     probeAsofPartLutRange(ctx.lc, ctx.lt, ctx.lv, ctx.mv, ctx.lut, ctx.sp, ctx.pt, ctx.pr, r.start, r.end, ctx.m);
                 }
             }.run;
-            _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = l_pkeys[0], .lt = l_t.times, .lv = l_t.valid, .mv = idx.lut_min, .lut = idx.lut, .sp = idx.spans, .pt = idx.p_times, .pr = idx.p_rows, .m = match }, w);
+            _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = lpk0, .lt = l_t.times, .lv = l_t.valid, .mv = idx.lut_min, .lut = idx.lut, .sp = idx.spans, .pt = idx.p_times, .pr = idx.p_rows, .m = match }, w);
         } else {
-            probeAsofPartLutRange(l_pkeys[0], l_t.times, l_t.valid, idx.lut_min, idx.lut, idx.spans, idx.p_times, idx.p_rows, 0, left.nrows, match);
+            probeAsofPartLutRange(lpk0, l_t.times, l_t.valid, idx.lut_min, idx.lut, idx.spans, idx.p_times, idx.p_rows, 0, left.nrows, match);
         }
     } else {
         if (canParallel(pool, left.nrows)) {
-            const Ctx = struct { lp: []const *DenseHeader, rp: []const *DenseHeader, pc: []const KeyClass, lt: []const i64, lv: []const bool, ht: []const HashEntry, hm: usize, hg: []const i32, sp: []const PartSpan, pt: []const i64, pr: []const i32, m: []i32 };
+            const Ctx = struct { lp: []const *ObjHeader, rp: []const *ObjHeader, pc: []const KeyClass, lt: []const i64, lv: []const bool, ht: []const HashEntry, hm: usize, hg: []const i32, sp: []const PartSpan, pt: []const i64, pr: []const i32, m: []i32 };
             const w = struct {
                 fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
                     probeAsofPartHashRange(ctx.lp, ctx.rp, ctx.pc, ctx.lt, ctx.lv, ctx.ht, ctx.hm, ctx.hg, ctx.sp, ctx.pt, ctx.pr, r.start, r.end, ctx.m);
@@ -1988,8 +2328,8 @@ noinline fn probeWindowPartLutRange(
 }
 
 noinline fn probeWindowPartHashRange(
-    l_pkeys: []const *DenseHeader,
-    r_pkeys: []const *DenseHeader,
+    l_pkeys: []const *ObjHeader,
+    r_pkeys: []const *ObjHeader,
     p_classes: []const KeyClass,
     w0: []const i64,
     w1: []const i64,
@@ -2358,8 +2698,12 @@ noinline fn runWindowAggF64Range(
     }
 }
 
-noinline fn slicePermutedColumn(heap: *Heap, src: *const DenseHeader, lo: usize, hi: usize) KError!Value {
+noinline fn slicePermutedColumn(heap: *Heap, src_hdr: *const ObjHeader, lo: usize, hi: usize) KError!Value {
     const n = hi - lo;
+    if (src_hdr.kind == .string_array) {
+        return array_mod.sliceAxis0(heap, @constCast(src_hdr), lo, n, 1);
+    }
+    const src = asDense(src_hdr);
     const dt = src.header.dtype;
     if (dt == .bit) {
         const out = try heap.allocDense(.bit, n, null);
@@ -2612,6 +2956,236 @@ noinline fn parseWindowBounds(
     return .{ .w0 = t0.times, .w1 = t1.times, .valid = w_valid, .use_float = use_float };
 }
 
+// ---------------------------------------------------------------------------
+// Wide-Window O(1) Accelerators (1024-Block-Reset Prefix Sums & 32/512-Block RMQ)
+// ---------------------------------------------------------------------------
+
+const BlockPrefixF64 = struct {
+    local_num: []f64,
+    local_den: []f64,
+    blk_num: []f64,
+    blk_den: []f64,
+
+    noinline fn build(arena: std.mem.Allocator, pool: ?*MorselPool, wts_opt: ?[]const f64, vals: []const f64) KError!BlockPrefixF64 {
+        const n = vals.len;
+        const nblocks = (n + 1023) >> 10;
+        const lnum = try arena.alloc(f64, n);
+        const lden = try arena.alloc(f64, n);
+        const bnum = try arena.alloc(f64, nblocks);
+        const bden = try arena.alloc(f64, nblocks);
+
+        const worker = struct {
+            fn buildRange(w_opt: ?[]const f64, v: []const f64, ln: []f64, ld: []f64, bn: []f64, bd: []f64, b_start: usize, b_end: usize) void {
+                for (b_start..b_end) |b| {
+                    const s = b << 10;
+                    const e = @min(v.len, s + 1024);
+                    var num: f64 = 0.0;
+                    var den: f64 = 0.0;
+                    if (w_opt) |w| {
+                        for (s..e) |idx| {
+                            ln[idx] = num;
+                            ld[idx] = den;
+                            const wt = w[idx];
+                            const val = v[idx];
+                            if (wt == wt and val == val) {
+                                num += wt * val;
+                                den += wt;
+                            }
+                        }
+                    } else {
+                        for (s..e) |idx| {
+                            ln[idx] = num;
+                            ld[idx] = den;
+                            const val = v[idx];
+                            if (val == val) {
+                                num += val;
+                                den += 1.0;
+                            }
+                        }
+                    }
+                    bn[b] = num;
+                    bd[b] = den;
+                }
+            }
+        };
+
+        if (canParallel(pool, n) and nblocks >= 8) {
+            const Ctx = struct { w: ?[]const f64, v: []const f64, ln: []f64, ld: []f64, bn: []f64, bd: []f64 };
+            const run_w = struct {
+                fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                    worker.buildRange(c.w, c.v, c.ln, c.ld, c.bn, c.bd, r.start, r.end);
+                }
+            }.run;
+            _ = pool.?.run(nblocks, 32, 8, Ctx{ .w = wts_opt, .v = vals, .ln = lnum, .ld = lden, .bn = bnum, .bd = bden }, run_w);
+        } else {
+            worker.buildRange(wts_opt, vals, lnum, lden, bnum, bden, 0, nblocks);
+        }
+        return .{ .local_num = lnum, .local_den = lden, .blk_num = bnum, .blk_den = bden };
+    }
+
+    noinline fn query(self: *const BlockPrefixF64, lo: usize, hi: usize) struct { num: f64, den: f64 } {
+        if (lo >= hi) return .{ .num = 0.0, .den = 0.0 };
+        const b_lo = lo >> 10;
+        const b_hi = hi >> 10;
+        if (b_lo == b_hi) {
+            return .{
+                .num = self.local_num[hi] - self.local_num[lo],
+                .den = self.local_den[hi] - self.local_den[lo],
+            };
+        }
+        var num = (self.blk_num[b_lo] - self.local_num[lo]) + (if ((hi & 1023) != 0) self.local_num[hi] else 0.0);
+        var den = (self.blk_den[b_lo] - self.local_den[lo]) + (if ((hi & 1023) != 0) self.local_den[hi] else 0.0);
+        for (b_lo + 1 .. b_hi) |b| {
+            num += self.blk_num[b];
+            den += self.blk_den[b];
+        }
+        return .{ .num = num, .den = den };
+    }
+};
+
+fn BlockRmq(comptime T: type) type {
+    const is_f64 = (T == f64);
+    return struct {
+        const Self = @This();
+        blk32: []T,
+        any32: []u8,
+        sup512: []T,
+        anysup: []u8,
+
+        inline fn isValid(x: T) bool {
+            return if (is_f64) (x == x) else (x != value_mod.int_null);
+        }
+
+        inline fn emptySentinel() T {
+            return if (is_f64) std.math.nan(f64) else value_mod.int_null;
+        }
+
+        inline fn initExtreme(is_max: bool) T {
+            return if (is_f64)
+                (if (is_max) -std.math.inf(f64) else std.math.inf(f64))
+            else
+                (if (is_max) std.math.minInt(i64) else std.math.maxInt(i64));
+        }
+
+        noinline fn build(arena: std.mem.Allocator, pool: ?*MorselPool, vals: []const T, is_max: bool) KError!Self {
+            const n = vals.len;
+            const nb32 = (n + 31) >> 5;
+            const ns512 = (n + 511) >> 9;
+            const b32 = try arena.alloc(T, nb32);
+            const a32 = try arena.alloc(u8, nb32);
+            const s512 = try arena.alloc(T, ns512);
+            const as512 = try arena.alloc(u8, ns512);
+
+            const worker = struct {
+                fn buildSuper(v: []const T, mx: bool, b_arr: []T, a_arr: []u8, s_arr: []T, as_arr: []u8, s_start: usize, s_end: usize) void {
+                    const init_v = initExtreme(mx);
+                    const nb_total = b_arr.len;
+                    for (s_start..s_end) |sb| {
+                        const b_lo = sb << 4;
+                        const b_hi = @min(nb_total, b_lo + 16);
+                        var s_best = init_v;
+                        var s_any: u8 = 0;
+                        for (b_lo..b_hi) |b| {
+                            const lo = b << 5;
+                            const hi = @min(v.len, lo + 32);
+                            var best = init_v;
+                            var any: u8 = 0;
+                            for (v[lo..hi]) |x| {
+                                if (isValid(x) and (any == 0 or (if (mx) x > best else x < best))) {
+                                    best = x;
+                                    any = 1;
+                                }
+                            }
+                            b_arr[b] = best;
+                            a_arr[b] = any;
+                            if (any != 0 and (s_any == 0 or (if (mx) best > s_best else best < s_best))) {
+                                s_best = best;
+                                s_any = 1;
+                            }
+                        }
+                        s_arr[sb] = s_best;
+                        as_arr[sb] = s_any;
+                    }
+                }
+            };
+
+            if (canParallel(pool, n) and ns512 >= 8) {
+                const Ctx = struct { v: []const T, mx: bool, b32: []T, a32: []u8, s512: []T, as512: []u8 };
+                const run_w = struct {
+                    fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                        worker.buildSuper(c.v, c.mx, c.b32, c.a32, c.s512, c.as512, r.start, r.end);
+                    }
+                }.run;
+                _ = pool.?.run(ns512, 8, 8, Ctx{ .v = vals, .mx = is_max, .b32 = b32, .a32 = a32, .s512 = s512, .as512 = as512 }, run_w);
+            } else {
+                worker.buildSuper(vals, is_max, b32, a32, s512, as512, 0, ns512);
+            }
+            return .{ .blk32 = b32, .any32 = a32, .sup512 = s512, .anysup = as512 };
+        }
+
+        noinline fn query(self: *const Self, vals: []const T, lo: usize, hi: usize, is_max: bool) T {
+            if (lo >= hi) return emptySentinel();
+            var best = initExtreme(is_max);
+            var any = false;
+            if (hi - lo <= 64) {
+                for (vals[lo..hi]) |x| {
+                    if (isValid(x) and (!any or (if (is_max) x > best else x < best))) {
+                        best = x;
+                        any = true;
+                    }
+                }
+                return if (any) best else emptySentinel();
+            }
+            const b_first = (lo + 31) >> 5;
+            const b_last = hi >> 5;
+            for (vals[lo .. b_first << 5]) |x| {
+                if (isValid(x) and (!any or (if (is_max) x > best else x < best))) {
+                    best = x;
+                    any = true;
+                }
+            }
+            const s_first = (b_first + 15) >> 4;
+            const s_last = b_last >> 4;
+            if (s_first <= s_last) {
+                for (b_first .. s_first << 4) |b| {
+                    if (self.any32[b] != 0 and (!any or (if (is_max) self.blk32[b] > best else self.blk32[b] < best))) {
+                        best = self.blk32[b];
+                        any = true;
+                    }
+                }
+                for (s_first..s_last) |sb| {
+                    if (self.anysup[sb] != 0 and (!any or (if (is_max) self.sup512[sb] > best else self.sup512[sb] < best))) {
+                        best = self.sup512[sb];
+                        any = true;
+                    }
+                }
+                for (s_last << 4 .. b_last) |b| {
+                    if (self.any32[b] != 0 and (!any or (if (is_max) self.blk32[b] > best else self.blk32[b] < best))) {
+                        best = self.blk32[b];
+                        any = true;
+                    }
+                }
+            } else {
+                for (b_first..b_last) |b| {
+                    if (self.any32[b] != 0 and (!any or (if (is_max) self.blk32[b] > best else self.blk32[b] < best))) {
+                        best = self.blk32[b];
+                        any = true;
+                    }
+                }
+            }
+            for (vals[b_last << 5 .. hi]) |x| {
+                if (isValid(x) and (!any or (if (is_max) x > best else x < best))) {
+                    best = x;
+                    any = true;
+                }
+            }
+            return if (any) best else emptySentinel();
+        }
+    };
+}
+const BlockRmqF64 = BlockRmq(f64);
+const BlockRmqI64 = BlockRmq(i64);
+
 noinline fn evalSingleWindowAgg(
     session: *Session,
     arena: std.mem.Allocator,
@@ -2623,8 +3197,10 @@ noinline fn evalSingleWindowAgg(
     w_lo: []const u32,
     w_hi: []const u32,
     prefer_direct: bool,
+    wide_windows: bool,
     cache_f64: []?[]const f64,
     cache_i64: []?[]const i64,
+    cache_pref_f64: []?BlockPrefixF64,
 ) KError!Value {
     const heap = &session.heap;
     const pool = session.vm.pool;
@@ -2651,8 +3227,8 @@ noinline fn evalSingleWindowAgg(
         },
         .sum, .min, .max, .avg, .wavg => {
             const v_ci = if (agg.kind == .wavg) agg.col_indices[1] else agg.col_indices[0];
-            const v_col = right.cols[v_ci];
-            if (!v_col.header.dtype.isNumeric()) return error.Type;
+            if (!right.cols[v_ci].dtype.isNumeric()) return error.Type;
+            const v_col = asDense(right.cols[v_ci]);
             if ((agg.kind == .sum or agg.kind == .min or agg.kind == .max) and !v_col.header.dtype.isFloat()) {
                 const use_dir = prefer_direct and v_col.header.dtype == .i64;
                 const p_vals = if (use_dir) v_col.payloadConst(.i64) else cache_i64[v_ci] orelse cached: {
@@ -2663,6 +3239,33 @@ noinline fn evalSingleWindowAgg(
                 const pr_arg = if (use_dir) p_rows_opt else null;
                 const out = try heap.allocDense(.i64, left_nrows, null);
                 const dst = out.payloadMut(.i64);
+                if (wide_windows and pr_arg == null) {
+                    if (agg.kind == .sum) {
+                        const pref = try arena.alloc(i64, total_valid_r + 1);
+                        var acc: i64 = 0;
+                        for (p_vals, 0..) |x, idx| {
+                            pref[idx] = acc;
+                            if (x != value_mod.int_null) acc +%= x;
+                        }
+                        pref[total_valid_r] = acc;
+                        for (0..left_nrows) |i| dst[i] = pref[w_hi[i]] -% pref[w_lo[i]];
+                        return Value.obj(&out.header);
+                    }
+                    const is_mx = (agg.kind == .max);
+                    const rmq = try BlockRmqI64.build(arena, pool, p_vals, is_mx);
+                    if (canParallel(pool, left_nrows)) {
+                        const Ctx = struct { rmq: BlockRmqI64, pv: []const i64, lo: []const u32, hi: []const u32, mx: bool, d: []i64 };
+                        const w = struct {
+                            fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                                for (r.start..r.end) |i| c.d[i] = c.rmq.query(c.pv, c.lo[i], c.hi[i], c.mx);
+                            }
+                        }.run;
+                        _ = pool.?.run(left_nrows, 16_384, 8, Ctx{ .rmq = rmq, .pv = p_vals, .lo = w_lo, .hi = w_hi, .mx = is_mx, .d = dst }, w);
+                    } else {
+                        for (0..left_nrows) |i| dst[i] = rmq.query(p_vals, w_lo[i], w_hi[i], is_mx);
+                    }
+                    return Value.obj(&out.header);
+                }
                 if (canParallel(pool, left_nrows)) {
                     const Ctx = struct { k: WindowAggKind, pv: []const i64, pr: ?[]const i32, lo: []const u32, hi: []const u32, d: []i64 };
                     const w = struct {
@@ -2677,10 +3280,11 @@ noinline fn evalSingleWindowAgg(
                 return Value.obj(&out.header);
             }
 
-            const w_col_opt: ?*const DenseHeader = if (agg.kind == .wavg) right.cols[agg.col_indices[0]] else null;
-            if (w_col_opt) |wc| {
-                if (!wc.header.dtype.isNumeric()) return error.Type;
-            }
+            const w_col_opt: ?*const DenseHeader = if (agg.kind == .wavg) blk: {
+                const wh = right.cols[agg.col_indices[0]];
+                if (!wh.dtype.isNumeric()) return error.Type;
+                break :blk asDense(wh);
+            } else null;
             const use_dir = prefer_direct and v_col.header.dtype == .f64 and (w_col_opt == null or w_col_opt.?.header.dtype == .f64);
             const p_vals = if (use_dir) v_col.payloadConst(.f64) else cache_f64[v_ci] orelse cached: {
                 const v = try permuteColToF64(arena, pool, v_col, p_rows_opt, total_valid_r);
@@ -2699,6 +3303,58 @@ noinline fn evalSingleWindowAgg(
             const pr_arg = if (use_dir) p_rows_opt else null;
             const out = try heap.allocDense(.f64, left_nrows, null);
             const dst = out.payloadMut(.f64);
+            if (wide_windows and pr_arg == null) {
+                switch (agg.kind) {
+                    .sum, .avg, .wavg => {
+                        const bp = if (agg.kind == .wavg)
+                            try BlockPrefixF64.build(arena, pool, p_wts, p_vals)
+                        else
+                            (cache_pref_f64[v_ci] orelse built: {
+                                const b = try BlockPrefixF64.build(arena, pool, null, p_vals);
+                                cache_pref_f64[v_ci] = b;
+                                break :built b;
+                            });
+                        const div_den = (agg.kind != .sum);
+                        const nan = std.math.nan(f64);
+                        if (canParallel(pool, left_nrows)) {
+                            const Ctx = struct { bp: BlockPrefixF64, lo: []const u32, hi: []const u32, div_den: bool, d: []f64 };
+                            const w = struct {
+                                fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                                    const qnan = std.math.nan(f64);
+                                    for (r.start..r.end) |i| {
+                                        const q = c.bp.query(c.lo[i], c.hi[i]);
+                                        c.d[i] = if (c.div_den) (if (q.den != 0.0) q.num / q.den else qnan) else q.num;
+                                    }
+                                }
+                            }.run;
+                            _ = pool.?.run(left_nrows, 16_384, 8, Ctx{ .bp = bp, .lo = w_lo, .hi = w_hi, .div_den = div_den, .d = dst }, w);
+                        } else {
+                            for (0..left_nrows) |i| {
+                                const q = bp.query(w_lo[i], w_hi[i]);
+                                dst[i] = if (div_den) (if (q.den != 0.0) q.num / q.den else nan) else q.num;
+                            }
+                        }
+                        return Value.obj(&out.header);
+                    },
+                    .min, .max => {
+                        const is_mx = (agg.kind == .max);
+                        const rmq = try BlockRmqF64.build(arena, pool, p_vals, is_mx);
+                        if (canParallel(pool, left_nrows)) {
+                            const Ctx = struct { rmq: BlockRmqF64, pv: []const f64, lo: []const u32, hi: []const u32, mx: bool, d: []f64 };
+                            const w = struct {
+                                fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                                    for (r.start..r.end) |i| c.d[i] = c.rmq.query(c.pv, c.lo[i], c.hi[i], c.mx);
+                                }
+                            }.run;
+                            _ = pool.?.run(left_nrows, 16_384, 8, Ctx{ .rmq = rmq, .pv = p_vals, .lo = w_lo, .hi = w_hi, .mx = is_mx, .d = dst }, w);
+                        } else {
+                            for (0..left_nrows) |i| dst[i] = rmq.query(p_vals, w_lo[i], w_hi[i], is_mx);
+                        }
+                        return Value.obj(&out.header);
+                    },
+                    else => {},
+                }
+            }
             if (canParallel(pool, left_nrows)) {
                 const Ctx = struct { k: WindowAggKind, pv: []const f64, pw: []const f64, pr: ?[]const i32, lo: []const u32, hi: []const u32, d: []f64 };
                 const w = struct {
@@ -2714,17 +3370,17 @@ noinline fn evalSingleWindowAgg(
         },
         .argmax, .argmin => return error.Unsupported,
         .list, .custom => {
-            var perm_cols: [4]*DenseHeader = undefined;
+            var perm_cols: [4]*ObjHeader = undefined;
             var perm_owned: [4]bool = .{ false, false, false, false };
             var perm_built: usize = 0;
             defer for (0..perm_built) |ci| {
-                if (perm_owned[ci]) heap.releaseHeader(&perm_cols[ci].header);
+                if (perm_owned[ci]) heap.releaseHeader(perm_cols[ci]);
             };
             for (0..agg.n_cols) |ci| {
                 const rc = right.cols[agg.col_indices[ci]];
                 if (p_rows_opt) |pr| {
                     const gv = try gatherColumn(heap, pool, rc, pr);
-                    perm_cols[ci] = @fieldParentPtr("header", gv.asObj());
+                    perm_cols[ci] = gv.asObj();
                     perm_owned[ci] = true;
                 } else {
                     perm_cols[ci] = rc;
@@ -2772,16 +3428,16 @@ noinline fn evalWindowJoinInner(
     const klen = key_names.len;
     const plen = klen - 1;
     const key_syms = try arena.alloc(u32, klen);
-    const l_pkeys = try arena.alloc(*DenseHeader, plen);
-    const r_pkeys = try arena.alloc(*DenseHeader, plen);
+    const l_pkeys = try arena.alloc(*ObjHeader, plen);
+    const r_pkeys = try arena.alloc(*ObjHeader, plen);
     const p_classes = try arena.alloc(KeyClass, plen);
 
     for (key_names[0..plen], 0..) |kn, ki| {
         const sid = session.symbols.lookup(kn) orelse return error.Domain;
         const li = left.findCol(sid) orelse return error.Domain;
         const ri = right.findCol(sid) orelse return error.Domain;
-        const lc = try classifyKeyDType(left.cols[li].header.dtype);
-        const rc = try classifyKeyDType(right.cols[ri].header.dtype);
+        const lc = try classifyKeyDType(left.cols[li].dtype);
+        const rc = try classifyKeyDType(right.cols[ri].dtype);
         if (lc != rc) return error.Type;
         key_syms[ki] = sid;
         l_pkeys[ki] = left.cols[li];
@@ -2794,9 +3450,9 @@ noinline fn evalWindowJoinInner(
     const rt_col_idx = right.findCol(t_sid) orelse return error.Domain;
     key_syms[plen] = t_sid;
 
-    const lt_col = left.cols[lt_col_idx];
-    const rt_col = right.cols[rt_col_idx];
-    if (!lt_col.header.dtype.isNumeric() or !rt_col.header.dtype.isNumeric()) return error.Type;
+    if (!left.cols[lt_col_idx].dtype.isNumeric() or !right.cols[rt_col_idx].dtype.isNumeric()) return error.Type;
+    const lt_col = asDense(left.cols[lt_col_idx]);
+    const rt_col = asDense(right.cols[rt_col_idx]);
 
     const aggs = try arena.alloc(WindowAggSpec, raw_aggs.len);
     for (raw_aggs, 0..) |rv, ai| {
@@ -2829,6 +3485,7 @@ noinline fn evalWindowJoinInner(
                 probeWindowUnpartRange(wb.w0, wb.w1, wb.valid, idx.active_rt, include_prevailing, 0, left.nrows, w_lo, w_hi);
             }
         } else if (idx.use_lut) {
+            const lpk0 = asDense(l_pkeys[0]);
             if (canParallel(pool, left.nrows)) {
                 const Ctx = struct { lc: *const DenseHeader, w0: []const i64, w1: []const i64, wv: []const bool, mv: i64, lut: []const i32, sp: []const PartSpan, pt: []const i64, prev: bool, lo: []u32, hi: []u32 };
                 const w = struct {
@@ -2836,13 +3493,13 @@ noinline fn evalWindowJoinInner(
                         probeWindowPartLutRange(ctx.lc, ctx.w0, ctx.w1, ctx.wv, ctx.mv, ctx.lut, ctx.sp, ctx.pt, ctx.prev, r.start, r.end, ctx.lo, ctx.hi);
                     }
                 }.run;
-                _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = l_pkeys[0], .w0 = wb.w0, .w1 = wb.w1, .wv = wb.valid, .mv = idx.lut_min, .lut = idx.lut, .sp = idx.spans, .pt = idx.p_times, .prev = include_prevailing, .lo = w_lo, .hi = w_hi }, w);
+                _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = lpk0, .w0 = wb.w0, .w1 = wb.w1, .wv = wb.valid, .mv = idx.lut_min, .lut = idx.lut, .sp = idx.spans, .pt = idx.p_times, .prev = include_prevailing, .lo = w_lo, .hi = w_hi }, w);
             } else {
-                probeWindowPartLutRange(l_pkeys[0], wb.w0, wb.w1, wb.valid, idx.lut_min, idx.lut, idx.spans, idx.p_times, include_prevailing, 0, left.nrows, w_lo, w_hi);
+                probeWindowPartLutRange(lpk0, wb.w0, wb.w1, wb.valid, idx.lut_min, idx.lut, idx.spans, idx.p_times, include_prevailing, 0, left.nrows, w_lo, w_hi);
             }
         } else {
             if (canParallel(pool, left.nrows)) {
-                const Ctx = struct { lp: []const *DenseHeader, rp: []const *DenseHeader, pc: []const KeyClass, w0: []const i64, w1: []const i64, wv: []const bool, ht: []const HashEntry, hm: usize, hg: []const i32, sp: []const PartSpan, pt: []const i64, prev: bool, lo: []u32, hi: []u32 };
+                const Ctx = struct { lp: []const *ObjHeader, rp: []const *ObjHeader, pc: []const KeyClass, w0: []const i64, w1: []const i64, wv: []const bool, ht: []const HashEntry, hm: usize, hg: []const i32, sp: []const PartSpan, pt: []const i64, prev: bool, lo: []u32, hi: []u32 };
                 const w = struct {
                     fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
                         probeWindowPartHashRange(ctx.lp, ctx.rp, ctx.pc, ctx.w0, ctx.w1, ctx.wv, ctx.ht, ctx.hm, ctx.hg, ctx.sp, ctx.pt, ctx.prev, r.start, r.end, ctx.lo, ctx.hi);
@@ -2861,18 +3518,21 @@ noinline fn evalWindowJoinInner(
     var total_win_elems: usize = 0;
     for (w_lo, w_hi) |lo, hi| total_win_elems += hi - lo;
     const prefer_direct = (comptime morsel_mod.supported) and (p_rows_opt != null and total_win_elems * 2 < total_valid_r);
+    const wide_windows = !prefer_direct and left.nrows >= 64 and total_valid_r >= 64 and total_win_elems >= left.nrows * 16;
 
     const cache_f64 = try arena.alloc(?[]const f64, right.cols.len);
     @memset(cache_f64, null);
     const cache_i64 = try arena.alloc(?[]const i64, right.cols.len);
     @memset(cache_i64, null);
+    const cache_pref_f64 = try arena.alloc(?BlockPrefixF64, right.cols.len);
+    @memset(cache_pref_f64, null);
 
     const agg_vals = try arena.alloc(Value, aggs.len);
     var built_aggs: usize = 0;
     errdefer for (agg_vals[0..built_aggs]) |v| heap.release(v);
 
     for (aggs, 0..) |agg, ai| {
-        agg_vals[ai] = try evalSingleWindowAgg(session, arena, right, agg, left.nrows, total_valid_r, p_rows_opt, w_lo, w_hi, prefer_direct, cache_f64, cache_i64);
+        agg_vals[ai] = try evalSingleWindowAgg(session, arena, right, agg, left.nrows, total_valid_r, p_rows_opt, w_lo, w_hi, prefer_direct, wide_windows, cache_f64, cache_i64, cache_pref_f64);
         built_aggs += 1;
     }
 
@@ -2885,7 +3545,7 @@ noinline fn evalWindowJoinInner(
     var out_n: usize = left.syms.len;
     for (0..left.syms.len) |li| {
         out_syms[li] = left.syms[li];
-        out_vals[li] = Value.obj(&left.cols[li].header);
+        out_vals[li] = Value.obj(left.cols[li]);
     }
 
     for (aggs, 0..) |agg, ai| {
@@ -2963,7 +3623,7 @@ noinline fn rehashGroupTable(
 
 noinline fn insertGroupHash(
     arena: std.mem.Allocator,
-    k_cols: []const *DenseHeader,
+    k_cols: []const *ObjHeader,
     classes: []const KeyClass,
     row: usize,
     ht_tbl: *[]HashEntry,
@@ -2994,11 +3654,202 @@ noinline fn insertGroupHash(
     }
 }
 
+noinline fn assignLutParallelOrSerial(
+    arena: std.mem.Allocator,
+    pool: ?*MorselPool,
+    k_cols: []const *DenseHeader,
+    min0: i64,
+    min1: i64,
+    span1: usize,
+    total_span: usize,
+    nrows: usize,
+    mask_words: ?[]const u64,
+    gids: []u32,
+) KError![]i32 {
+    const is_2k = (k_cols.len == 2);
+    const c0 = k_cols[0];
+    const c1 = if (is_2k) k_cols[1] else c0;
+
+    if (canParallel(pool, nrows) and total_span <= 65_536) {
+        const nw: usize = 8;
+        const w_first = try arena.alloc(i32, nw * total_span);
+        @memset(w_first, std.math.maxInt(i32));
+        const Ctx = struct {
+            is_2k: bool,
+            c0: *const DenseHeader,
+            c1: *const DenseHeader,
+            m0: i64,
+            m1: i64,
+            s1: usize,
+            ts: usize,
+            mw: ?[]const u64,
+            gids: []u32,
+            wf: []i32,
+        };
+        const w = struct {
+            fn run(c: Ctx, wi: usize, r: morsel_mod.Range) void {
+                const mf = c.wf[wi * c.ts .. (wi + 1) * c.ts];
+                if (c.mw == null and !c.is_2k and (c.c0.header.dtype == .i32 or c.c0.header.dtype == .sym)) {
+                    const is_i32 = (c.c0.header.dtype == .i32);
+                    const raw = c.c0.payloadConst(.sym);
+                    for (r.start..r.end) |i| {
+                        const kv: i64 = if (is_i32) @as(i32, @bitCast(raw[i])) else raw[i];
+                        const off: usize = @intCast(kv - c.m0);
+                        c.gids[i] = @intCast(off);
+                        const ii: i32 = @intCast(i);
+                        if (ii < mf[off]) mf[off] = ii;
+                    }
+                    return;
+                }
+                if (c.mw == null and c.is_2k and c.c0.header.dtype == .i32 and c.c1.header.dtype == .i32) {
+                    const r0 = c.c0.payloadConst(.i32);
+                    const r1 = c.c1.payloadConst(.i32);
+                    for (r.start..r.end) |i| {
+                        const off: usize = @as(usize, @intCast(@as(i64, r0[i]) - c.m0)) * c.s1 + @as(usize, @intCast(@as(i64, r1[i]) - c.m1));
+                        c.gids[i] = @intCast(off);
+                        const ii: i32 = @intCast(i);
+                        if (ii < mf[off]) mf[off] = ii;
+                    }
+                    return;
+                }
+                const Sub = struct { c: Ctx, mf: []i32 };
+                forEachActiveRow(c.mw, r.start, r.end, Sub{ .c = c, .mf = mf }, struct {
+                    inline fn step(s: Sub, i: usize) void {
+                        const off: usize = if (!s.c.is_2k)
+                            @intCast(readKeyInt(s.c.c0, i) - s.c.m0)
+                        else
+                            @as(usize, @intCast(readKeyInt(s.c.c0, i) - s.c.m0)) * s.c.s1 + @as(usize, @intCast(readKeyInt(s.c.c1, i) - s.c.m1));
+                        s.c.gids[i] = @intCast(off);
+                        const ii: i32 = @intCast(i);
+                        if (ii < s.mf[off]) s.mf[off] = ii;
+                    }
+                }.step);
+            }
+        }.run;
+        const used = pool.?.run(nrows, 65_536, nw, Ctx{
+            .is_2k = is_2k,
+            .c0 = c0,
+            .c1 = c1,
+            .m0 = min0,
+            .m1 = min1,
+            .s1 = span1,
+            .ts = total_span,
+            .mw = mask_words,
+            .gids = gids,
+            .wf = w_first,
+        }, w);
+
+        const f0 = w_first[0..total_span];
+        for (1..used) |wi| {
+            const fw = w_first[wi * total_span .. (wi + 1) * total_span];
+            for (0..total_span) |off| {
+                if (fw[off] < f0[off]) f0[off] = fw[off];
+            }
+        }
+        // Collect active `(first_row << 16) | off` pairs and sort ascending by `first_row` to preserve exact K first-appearance order!
+        var pairs = try arena.alloc(u64, total_span);
+        var ng: usize = 0;
+        for (f0, 0..) |fr, off| {
+            if (fr != std.math.maxInt(i32)) {
+                pairs[ng] = (@as(u64, @as(u32, @intCast(fr))) << 32) | @as(u64, off);
+                ng += 1;
+            }
+        }
+        // Compact Ciura-gap Shell sort on `pairs[0..ng]` (~180 bytes of code vs ~28 KB `std.sort.pdq`!)
+        {
+            const gaps = [_]usize{ 16945, 7531, 3347, 1750, 701, 301, 132, 57, 23, 10, 4, 1 };
+            for (gaps) |gap| {
+                if (gap >= ng) continue;
+                var i = gap;
+                while (i < ng) : (i += 1) {
+                    const tmp = pairs[i];
+                    var j = i;
+                    while (j >= gap and pairs[j - gap] > tmp) : (j -= gap) {
+                        pairs[j] = pairs[j - gap];
+                    }
+                    pairs[j] = tmp;
+                }
+            }
+        }
+        const lut = try arena.alloc(u32, total_span);
+        const rep_rows = try arena.alloc(i32, ng);
+        for (pairs[0..ng], 0..) |p, g| {
+            const fr: i32 = @intCast(p >> 32);
+            const off: usize = @intCast(p & 0xffff_ffff);
+            lut[off] = @intCast(g);
+            rep_rows[g] = fr;
+        }
+        const MapCtx = struct { gids: []u32, lut: []const u32, mw: ?[]const u64 };
+        const map_w = struct {
+            fn run(mc: MapCtx, _: usize, r: morsel_mod.Range) void {
+                if (mc.mw) |mw| {
+                    forEachActiveRow(mw, r.start, r.end, mc, struct {
+                        inline fn step(m: MapCtx, idx: usize) void {
+                            m.gids[idx] = m.lut[m.gids[idx]];
+                        }
+                    }.step);
+                } else {
+                    for (mc.gids[r.start..r.end]) |*slot| slot.* = mc.lut[slot.*];
+                }
+            }
+        }.run;
+        _ = pool.?.run(nrows, 131_072, nw, MapCtx{ .gids = gids, .lut = lut, .mw = mask_words }, map_w);
+        return rep_rows;
+    }
+
+    const lut = try arena.alloc(i32, total_span);
+    @memset(lut, -1);
+    const rep_buf = try arena.alloc(i32, total_span);
+    var ng: usize = 0;
+    const SerCtx = struct {
+        is_2k: bool,
+        c0: *const DenseHeader,
+        c1: *const DenseHeader,
+        min0: i64,
+        min1: i64,
+        span1: usize,
+        lut: []i32,
+        rep_buf: []i32,
+        ng: *usize,
+        gids: []u32,
+    };
+    forEachActiveRow(mask_words, 0, nrows, SerCtx{
+        .is_2k = is_2k,
+        .c0 = c0,
+        .c1 = c1,
+        .min0 = min0,
+        .min1 = min1,
+        .span1 = span1,
+        .lut = lut,
+        .rep_buf = rep_buf,
+        .ng = &ng,
+        .gids = gids,
+    }, struct {
+        inline fn step(sc: SerCtx, i: usize) void {
+            const off: usize = if (!sc.is_2k)
+                @intCast(readKeyInt(sc.c0, i) - sc.min0)
+            else
+                @as(usize, @intCast(readKeyInt(sc.c0, i) - sc.min0)) * sc.span1 + @as(usize, @intCast(readKeyInt(sc.c1, i) - sc.min1));
+            var g = sc.lut[off];
+            if (g < 0) {
+                g = @intCast(sc.ng.*);
+                sc.lut[off] = g;
+                sc.rep_buf[sc.ng.*] = @intCast(i);
+                sc.ng.* += 1;
+            }
+            sc.gids[i] = @intCast(g);
+        }
+    }.step);
+    return rep_buf[0..ng];
+}
+
 noinline fn assignGroupIds(
     arena: std.mem.Allocator,
-    k_cols: []const *DenseHeader,
+    pool: ?*MorselPool,
+    k_cols: []const *ObjHeader,
     classes: []const KeyClass,
     nrows: usize,
+    mask_words: ?[]const u64,
 ) KError!struct {
     gids: []u32,
     rep_rows: []i32,
@@ -3010,29 +3861,89 @@ noinline fn assignGroupIds(
     // Global ungrouped aggregation (`keys = ()`)
     if (k_cols.len == 0) {
         @memset(gids, 0);
-        try rep_list.append(arena, 0);
+        var first_r: i32 = 0;
+        if (mask_words) |mw| {
+            var it = BitRowIter.init(mw, 0, nrows);
+            if (it.next()) |r0| first_r = @intCast(r0) else return .{ .gids = gids, .rep_rows = &.{} };
+        }
+        try rep_list.append(arena, first_r);
         return .{ .gids = gids, .rep_rows = rep_list.items };
     }
 
-    // Fast Path 1: single integer/sym key fitting in direct LUT (`span <= 65_536`)
+    // Fast Path 1a: single integer/sym key fitting in direct LUT (`span <= 65_536`, parallelized!)
     if (k_cols.len == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
-        if (singleIntKeySpan(k_cols[0], nrows, 65_536)) |sp| {
-            const lut = try arena.alloc(i32, sp.span);
-            @memset(lut, -1);
-            const col = k_cols[0];
-            const is_i32 = (comptime morsel_mod.supported) and (col.header.dtype == .i32);
-            const is_sym = (comptime morsel_mod.supported) and (col.header.dtype == .sym);
-            const raw32 = if (is_i32 or is_sym) col.payloadConst(.sym) else &[_]u32{};
-            for (0..nrows) |i| {
-                const kv: i64 = if (is_i32) @as(i32, @bitCast(raw32[i])) else if (is_sym) raw32[i] else readKeyInt(col, i);
-                const off: usize = @intCast(kv - sp.min_v);
-                var g = lut[off];
-                if (g < 0) {
-                    g = @intCast(rep_list.items.len);
-                    lut[off] = g;
-                    try rep_list.append(arena, @intCast(i));
+        const kd0 = @constCast(asDense(k_cols[0]));
+        if (singleIntKeySpanMasked(kd0, nrows, 65_536, mask_words)) |sp| {
+            const kd_arr = [_]*DenseHeader{kd0};
+            const reps = try assignLutParallelOrSerial(arena, pool, &kd_arr, sp.min_v, 0, 1, sp.span, nrows, mask_words, gids);
+            return .{ .gids = gids, .rep_rows = reps };
+        }
+    }
+
+    // Fast Path 1b: 2-column integer/sym key fitting in 2D direct LUT (`span0 * span1 <= 65_536`, parallelized!)
+    // OR 64-bit inline packed-key hash table (zero `readKeyInt`/`rowKeysEqual` overhead!)
+    if (k_cols.len == 2 and (classes[0] == .int_like or classes[0] == .sym) and (classes[1] == .int_like or classes[1] == .sym)) {
+        const kd0 = @constCast(asDense(k_cols[0]));
+        const kd1 = @constCast(asDense(k_cols[1]));
+        if (singleIntKeySpanMasked(kd0, nrows, 65_536, mask_words)) |sp0| {
+            if (singleIntKeySpanMasked(kd1, nrows, 65_536 / @max(sp0.span, 1), mask_words)) |sp1| {
+                const prod = sp0.span *| sp1.span;
+                if (prod > 0 and prod <= 65_536) {
+                    const kd_arr = [_]*DenseHeader{ kd0, kd1 };
+                    const reps = try assignLutParallelOrSerial(arena, pool, &kd_arr, sp0.min_v, sp1.min_v, sp1.span, prod, nrows, mask_words, gids);
+                    return .{ .gids = gids, .rep_rows = reps };
                 }
-                gids[i] = @intCast(g);
+            }
+        }
+        if (canPack32Key(kd0) and canPack32Key(kd1)) {
+            var p_cap: usize = 64;
+            const est = @min(nrows * 2, 1 << 20);
+            while (p_cap < est) p_cap <<= 1;
+            var ptbl = try arena.alloc(PackedKeyEntry, p_cap);
+            for (ptbl) |*e| e.* = .{ .key = 0, .val = -1 };
+            const both_32 = (kd0.header.dtype == .i32 or kd0.header.dtype == .sym) and
+                (kd1.header.dtype == .i32 or kd1.header.dtype == .sym);
+            const s0: []const u32 = if (both_32) kd0.payloadConst(.sym) else &[_]u32{};
+            const s1: []const u32 = if (both_32) kd1.payloadConst(.sym) else &[_]u32{};
+            var it = if (mask_words) |mw| BitRowIter.init(mw, 0, nrows) else undefined;
+            var plain_i: usize = 0;
+            while (if (mask_words != null) it.next() else if (plain_i < nrows) blk: {
+                const cur = plain_i;
+                plain_i += 1;
+                break :blk cur;
+            } else null) |i| {
+                if (rep_list.items.len * 2 >= ptbl.len) {
+                    const new_cap = ptbl.len * 2;
+                    const new_tbl = try arena.alloc(PackedKeyEntry, new_cap);
+                    for (new_tbl) |*e| e.* = .{ .key = 0, .val = -1 };
+                    const nmask = new_cap - 1;
+                    for (ptbl) |e| {
+                        if (e.val >= 0) {
+                            var ns = @as(usize, @truncate(hashU64(e.key))) & nmask;
+                            while (new_tbl[ns].val >= 0) ns = (ns + 1) & nmask;
+                            new_tbl[ns] = e;
+                        }
+                    }
+                    ptbl = new_tbl;
+                }
+                const pk: u64 = if (both_32) ((@as(u64, s0[i]) << 32) | @as(u64, s1[i])) else pack2KeysAt(kd0, kd1, i);
+                const mask = ptbl.len - 1;
+                var slot = @as(usize, @truncate(hashU64(pk))) & mask;
+                while (true) {
+                    const e = ptbl[slot];
+                    if (e.val < 0) {
+                        const g: i32 = @intCast(rep_list.items.len);
+                        ptbl[slot] = .{ .key = pk, .val = g };
+                        try rep_list.append(arena, @intCast(i));
+                        gids[i] = @intCast(g);
+                        break;
+                    }
+                    if (e.key == pk) {
+                        gids[i] = @intCast(e.val);
+                        break;
+                    }
+                    slot = (slot + 1) & mask;
+                }
             }
             return .{ .gids = gids, .rep_rows = rep_list.items };
         }
@@ -3045,17 +3956,71 @@ noinline fn assignGroupIds(
     var ht_gid = try arena.alloc(u32, cap);
     for (ht_tbl) |*e| e.* = .{ .hash = 0, .first_row = -1 };
 
-    // Fast Path 2: single UTF-8 string key with L1 pointer-identity cache (native)
+    // Fast Path 2a: single `StringArray` key with adjacent-run bypass & direct flat hash probe
+    if (k_cols.len == 1 and k_cols[0].kind == .string_array) {
+        const sa = asStringArray(k_cols[0]);
+        var prev_s: []const u8 = &.{};
+        var have_prev = false;
+        var prev_gid: u32 = 0;
+        var it = if (mask_words) |mw| BitRowIter.init(mw, 0, nrows) else undefined;
+        var plain_i: usize = 0;
+        while (if (mask_words != null) it.next() else if (plain_i < nrows) blk: {
+            const cur = plain_i;
+            plain_i += 1;
+            break :blk cur;
+        } else null) |i| {
+            const s = sa.sliceAt(i);
+            if (have_prev and std.mem.eql(u8, s, prev_s)) {
+                gids[i] = prev_gid;
+                continue;
+            }
+            if (rep_list.items.len * 2 >= ht_tbl.len) {
+                try rehashGroupTable(arena, &ht_tbl, &ht_gid);
+            }
+            const h = hashU64(0x9e3779b97f4a7c15 ^ (hashBytes(s) +% 0x9e3779b97f4a7c15));
+            const mask = ht_tbl.len - 1;
+            var slot = @as(usize, @truncate(h)) & mask;
+            var g: u32 = 0;
+            while (true) {
+                const rep = ht_tbl[slot].first_row;
+                if (rep < 0) {
+                    g = @intCast(rep_list.items.len);
+                    ht_tbl[slot] = .{ .hash = h, .first_row = @intCast(i) };
+                    ht_gid[slot] = g;
+                    try rep_list.append(arena, @intCast(i));
+                    break;
+                }
+                if (ht_tbl[slot].hash == h and std.mem.eql(u8, sa.sliceAt(@intCast(rep)), s)) {
+                    g = ht_gid[slot];
+                    break;
+                }
+                slot = (slot + 1) & mask;
+            }
+            gids[i] = g;
+            prev_s = s;
+            prev_gid = g;
+            have_prev = true;
+        }
+        return .{ .gids = gids, .rep_rows = rep_list.items };
+    }
+
+    // Fast Path 2b: single boxed UTF-8 string key with L1 pointer-identity cache (native)
     if (comptime morsel_mod.supported) {
-        if (k_cols.len == 1 and classes[0] == .str_val) {
+        if (k_cols.len == 1 and classes[0] == .str_val and k_cols[0].kind == .dense_array) {
             var cache_raw: [512]u64 = undefined;
             @memset(&cache_raw, 0);
             var cache_gid: [512]u32 = undefined;
             var prev_raw: u64 = 0;
             var prev_gid: u32 = 0;
-            const str_items = k_cols[0].payloadConst(.val)[0..nrows];
-            for (str_items, 0..) |it, i| {
-                const raw = it.raw;
+            const str_items = asDense(k_cols[0]).payloadConst(.val)[0..nrows];
+            var it = if (mask_words) |mw| BitRowIter.init(mw, 0, nrows) else undefined;
+            var plain_i: usize = 0;
+            while (if (mask_words != null) it.next() else if (plain_i < nrows) blk: {
+                const cur = plain_i;
+                plain_i += 1;
+                break :blk cur;
+            } else null) |i| {
+                const raw = str_items[i].raw;
                 if (raw == prev_raw) {
                     gids[i] = prev_gid;
                     continue;
@@ -3080,8 +4045,15 @@ noinline fn assignGroupIds(
     }
 
     // General Path 3: flat open-addressing hash table (multi-key, wide int, float, Wasm string)
-    for (0..nrows) |i| {
-        gids[i] = try insertGroupHash(arena, k_cols, classes, i, &ht_tbl, &ht_gid, &rep_list);
+    if (mask_words) |mw| {
+        var it = BitRowIter.init(mw, 0, nrows);
+        while (it.next()) |i| {
+            gids[i] = try insertGroupHash(arena, k_cols, classes, i, &ht_tbl, &ht_gid, &rep_list);
+        }
+    } else {
+        for (0..nrows) |i| {
+            gids[i] = try insertGroupHash(arena, k_cols, classes, i, &ht_tbl, &ht_gid, &rep_list);
+        }
     }
     return .{ .gids = gids, .rep_rows = rep_list.items };
 }
@@ -3089,6 +4061,7 @@ noinline fn assignGroupIds(
 noinline fn gbArgExtremeRange(
     col: *const DenseHeader,
     gs: []const u32,
+    mw: ?[]const u64,
     is_mx: bool,
     start: usize,
     end: usize,
@@ -3097,16 +4070,32 @@ noinline fn gbArgExtremeRange(
 ) void {
     const is_f64 = (col.header.dtype == .f64);
     const f64s = if (is_f64) col.payloadConst(.f64) else &[_]f64{};
-    for (start..end) |i| {
-        const x = if (is_f64) f64s[i] else readAsF64(col, i);
-        if (x != x) continue;
-        const g = gs[i];
-        const cur_r = br[g];
-        if (cur_r < 0 or (if (is_mx) (x > bv[g]) else (x < bv[g]))) {
-            bv[g] = x;
-            br[g] = @intCast(i);
+    if (mw == null) {
+        for (start..end) |i| {
+            const x = if (is_f64) f64s[i] else readAsF64(col, i);
+            if (x != x) continue;
+            const g = gs[i];
+            const cur_r = br[g];
+            if (cur_r < 0 or (if (is_mx) (x > bv[g]) else (x < bv[g]))) {
+                bv[g] = x;
+                br[g] = @intCast(i);
+            }
         }
+        return;
     }
+    const Ctx = struct { col: *const DenseHeader, is_f64: bool, f64s: []const f64, gs: []const u32, is_mx: bool, bv: []f64, br: []i32 };
+    forEachActiveRow(mw, start, end, Ctx{ .col = col, .is_f64 = is_f64, .f64s = f64s, .gs = gs, .is_mx = is_mx, .bv = bv, .br = br }, struct {
+        inline fn step(c: Ctx, i: usize) void {
+            const x = if (c.is_f64) c.f64s[i] else readAsF64(c.col, i);
+            if (x != x) return;
+            const g = c.gs[i];
+            const cur_r = c.br[g];
+            if (cur_r < 0 or (if (c.is_mx) (x > c.bv[g]) else (x < c.bv[g]))) {
+                c.bv[g] = x;
+                c.br[g] = @intCast(i);
+            }
+        }
+    }.step);
 }
 
 noinline fn gbArgExtremeRows(
@@ -3114,6 +4103,7 @@ noinline fn gbArgExtremeRows(
     pool: ?*MorselPool,
     ord_col: *const DenseHeader,
     gids: []const u32,
+    mask_words: ?[]const u64,
     ng: usize,
     is_max: bool,
 ) KError![]i32 {
@@ -3132,14 +4122,14 @@ noinline fn gbArgExtremeRows(
         if (use_par) {
             const w_row = try arena.alloc(i32, nw * ng);
             @memset(w_row, -1);
-            const Ctx = struct { col: *const DenseHeader, gs: []const u32, ng: usize, mx: bool, wv: []f64, wr: []i32 };
+            const Ctx = struct { col: *const DenseHeader, gs: []const u32, mw: ?[]const u64, ng: usize, mx: bool, wv: []f64, wr: []i32 };
             const w = struct {
                 fn run(ctx: Ctx, wi: usize, r: morsel_mod.Range) void {
                     const off = wi * ctx.ng;
-                    gbArgExtremeRange(ctx.col, ctx.gs, ctx.mx, r.start, r.end, ctx.wv[off .. off + ctx.ng], ctx.wr[off .. off + ctx.ng]);
+                    gbArgExtremeRange(ctx.col, ctx.gs, ctx.mw, ctx.mx, r.start, r.end, ctx.wv[off .. off + ctx.ng], ctx.wr[off .. off + ctx.ng]);
                 }
             }.run;
-            const used = pool.?.run(nrows, 65_536, nw, Ctx{ .col = ord_col, .gs = gids, .ng = ng, .mx = is_max, .wv = w_val, .wr = w_row }, w);
+            const used = pool.?.run(nrows, 65_536, nw, Ctx{ .col = ord_col, .gs = gids, .mw = mask_words, .ng = ng, .mx = is_max, .wv = w_val, .wr = w_row }, w);
             for (0..ng) |g| {
                 var bv = init_v;
                 var br: i32 = -1;
@@ -3157,7 +4147,7 @@ noinline fn gbArgExtremeRows(
             return best_rows;
         }
     }
-    gbArgExtremeRange(ord_col, gids, is_max, 0, nrows, w_val[0..ng], best_rows);
+    gbArgExtremeRange(ord_col, gids, mask_words, is_max, 0, nrows, w_val[0..ng], best_rows);
     return best_rows;
 }
 
@@ -3165,22 +4155,85 @@ noinline fn gbWorkI64Range(
     k: WindowAggKind,
     c: *const DenseHeader,
     gs: []const u32,
+    mw: ?[]const u64,
     s: usize,
     e: usize,
     acc: []i64,
     any: []u8,
 ) void {
-    for (s..e) |i| {
-        const x = readKeyInt(c, i);
-        if (x == value_mod.int_null) continue;
-        const g = gs[i];
-        if (k == .sum) {
-            acc[g] +%= x;
-        } else if (any[g] == 0 or (if (k == .min) (x < acc[g]) else (x > acc[g]))) {
-            acc[g] = x;
-            any[g] = 1;
+    if (mw == null) {
+        if (c.header.dtype == .i64) {
+            const vs = c.payloadConst(.i64);
+            if (k == .sum) {
+                for (s..e) |i| {
+                    const x = vs[i];
+                    if (x != value_mod.int_null) acc[gs[i]] +%= x;
+                }
+            } else {
+                for (s..e) |i| {
+                    const x = vs[i];
+                    if (x == value_mod.int_null) continue;
+                    const g = gs[i];
+                    if (any[g] == 0 or (if (k == .min) (x < acc[g]) else (x > acc[g]))) {
+                        acc[g] = x;
+                        any[g] = 1;
+                    }
+                }
+            }
+            return;
         }
+        if (c.header.dtype == .i32) {
+            const vs = c.payloadConst(.i32);
+            if (k == .sum) {
+                for (s..e) |i| acc[gs[i]] +%= vs[i];
+            } else {
+                for (s..e) |i| {
+                    const x: i64 = vs[i];
+                    const g = gs[i];
+                    if (any[g] == 0 or (if (k == .min) (x < acc[g]) else (x > acc[g]))) {
+                        acc[g] = x;
+                        any[g] = 1;
+                    }
+                }
+            }
+            return;
+        }
+        for (s..e) |i| {
+            const x = readKeyInt(c, i);
+            if (x == value_mod.int_null) continue;
+            const g = gs[i];
+            if (k == .sum) {
+                acc[g] +%= x;
+            } else if (any[g] == 0 or (if (k == .min) (x < acc[g]) else (x > acc[g]))) {
+                acc[g] = x;
+                any[g] = 1;
+            }
+        }
+        return;
     }
+    if (c.header.dtype == .i32 and k == .sum) {
+        const Ctx32 = struct { vs: []const i32, gs: []const u32, acc: []i64 };
+        forEachActiveRow(mw, s, e, Ctx32{ .vs = c.payloadConst(.i32), .gs = gs, .acc = acc }, struct {
+            inline fn step(ctx: Ctx32, i: usize) void {
+                ctx.acc[ctx.gs[i]] +%= ctx.vs[i];
+            }
+        }.step);
+        return;
+    }
+    const Ctx = struct { k: WindowAggKind, c: *const DenseHeader, gs: []const u32, acc: []i64, any: []u8 };
+    forEachActiveRow(mw, s, e, Ctx{ .k = k, .c = c, .gs = gs, .acc = acc, .any = any }, struct {
+        inline fn step(ctx: Ctx, i: usize) void {
+            const x = readKeyInt(ctx.c, i);
+            if (x == value_mod.int_null) return;
+            const g = ctx.gs[i];
+            if (ctx.k == .sum) {
+                ctx.acc[g] +%= x;
+            } else if (ctx.any[g] == 0 or (if (ctx.k == .min) (x < ctx.acc[g]) else (x > ctx.acc[g]))) {
+                ctx.acc[g] = x;
+                ctx.any[g] = 1;
+            }
+        }
+    }.step);
 }
 
 noinline fn gbWorkF64Range(
@@ -3188,12 +4241,13 @@ noinline fn gbWorkF64Range(
     vc: *const DenseHeader,
     wc: ?*const DenseHeader,
     gs: []const u32,
+    mw: ?[]const u64,
     s: usize,
     e: usize,
     a: []f64,
     b: []f64,
 ) void {
-    if (vc.header.dtype == .f64 and k != .wavg) {
+    if (mw == null and vc.header.dtype == .f64 and k != .wavg) {
         const vs = vc.payloadConst(.f64);
         for (s..e) |i| {
             const x = vs[i];
@@ -3214,26 +4268,52 @@ noinline fn gbWorkF64Range(
         }
         return;
     }
-    for (s..e) |i| {
-        const x = readAsF64(vc, i);
-        if (x != x) continue;
-        const g = gs[i];
-        if (k == .wavg) {
-            const wt = readAsF64(wc.?, i);
-            if (wt == wt) {
-                a[g] += wt * x;
-                b[g] += wt;
+    if (mw != null and vc.header.dtype == .f64 and k != .wavg) {
+        const CtxF = struct { k: WindowAggKind, vs: []const f64, gs: []const u32, a: []f64, b: []f64 };
+        forEachActiveRow(mw, s, e, CtxF{ .k = k, .vs = vc.payloadConst(.f64), .gs = gs, .a = a, .b = b }, struct {
+            inline fn step(ctx: CtxF, i: usize) void {
+                const x = ctx.vs[i];
+                if (x != x) return;
+                const g = ctx.gs[i];
+                switch (ctx.k) {
+                    .sum => ctx.a[g] += x,
+                    .avg => {
+                        ctx.a[g] += x;
+                        ctx.b[g] += 1.0;
+                    },
+                    .min, .max => if (ctx.b[g] == 0.0 or (if (ctx.k == .min) (x < ctx.a[g]) else (x > ctx.a[g]))) {
+                        ctx.a[g] = x;
+                        ctx.b[g] = 1.0;
+                    },
+                    else => unreachable,
+                }
             }
-        } else if (k == .sum) {
-            a[g] += x;
-        } else if (k == .avg) {
-            a[g] += x;
-            b[g] += 1.0;
-        } else if (b[g] == 0.0 or (if (k == .min) (x < a[g]) else (x > a[g]))) {
-            a[g] = x;
-            b[g] = 1.0;
-        }
+        }.step);
+        return;
     }
+    const Ctx = struct { k: WindowAggKind, vc: *const DenseHeader, wc: ?*const DenseHeader, gs: []const u32, a: []f64, b: []f64 };
+    forEachActiveRow(mw, s, e, Ctx{ .k = k, .vc = vc, .wc = wc, .gs = gs, .a = a, .b = b }, struct {
+        inline fn step(ctx: Ctx, i: usize) void {
+            const x = readAsF64(ctx.vc, i);
+            if (x != x) return;
+            const g = ctx.gs[i];
+            if (ctx.k == .wavg) {
+                const wt = readAsF64(ctx.wc.?, i);
+                if (wt == wt) {
+                    ctx.a[g] += wt * x;
+                    ctx.b[g] += wt;
+                }
+            } else if (ctx.k == .sum) {
+                ctx.a[g] += x;
+            } else if (ctx.k == .avg) {
+                ctx.a[g] += x;
+                ctx.b[g] += 1.0;
+            } else if (ctx.b[g] == 0.0 or (if (ctx.k == .min) (x < ctx.a[g]) else (x > ctx.a[g]))) {
+                ctx.a[g] = x;
+                ctx.b[g] = 1.0;
+            }
+        }
+    }.step);
 }
 
 noinline fn gbMergeI64(k: WindowAggKind, ng: usize, used: usize, w_acc: []i64, w_any: []u8, dst: []i64) void {
@@ -3287,12 +4367,191 @@ noinline fn gbMergeF64(k: WindowAggKind, ng: usize, used: usize, w_a: []f64, w_b
     }
 }
 
+/// Single-pass L1-morsel-fused multi-agg `gb` for `ng <= 4096` and `aggs.len >= 2`:
+/// scans `gids` ONCE across `MorselPool` instead of launching `A` separate pool scans!
+noinline fn tryEvalFusedMultiGroupAgg(
+    session: *Session,
+    arena: std.mem.Allocator,
+    tbl: *const TableView,
+    aggs: []const WindowAggSpec,
+    gids: []const u32,
+    mask_words: ?[]const u64,
+    ng: usize,
+    out_slots: []Value,
+) KError!bool {
+    const nrows = gids.len;
+    if (ng == 0 or ng > 4096 or nrows < 4096 or aggs.len < 2 or aggs.len > 16) return false;
+    for (aggs) |agg| {
+        switch (agg.kind) {
+            .count => {},
+            .sum, .min, .max, .avg => {
+                if (!tbl.cols[agg.col_indices[0]].dtype.isNumeric()) return false;
+            },
+            .wavg => {
+                if (!tbl.cols[agg.col_indices[0]].dtype.isNumeric() or !tbl.cols[agg.col_indices[1]].dtype.isNumeric()) return false;
+            },
+            else => return false,
+        }
+    }
+
+    const heap = &session.heap;
+    const pool = session.vm.pool;
+    const use_par = canParallel(pool, nrows);
+    const nw: usize = if (comptime morsel_mod.supported) (if (use_par) 8 else 1) else 1;
+    const na = aggs.len;
+
+    const is_i64_agg = try arena.alloc(bool, na);
+    const w_cnt = try arena.alloc(u32, nw * ng);
+    @memset(w_cnt, 0);
+    const w_ia = try arena.alloc(i64, na * nw * ng);
+    const w_if = try arena.alloc(u8, na * nw * ng);
+    const w_fa = try arena.alloc(f64, na * nw * ng);
+    const w_fb = try arena.alloc(f64, na * nw * ng);
+
+    var need_count = false;
+    for (aggs, 0..) |agg, ai| {
+        if (agg.kind == .count) {
+            need_count = true;
+            is_i64_agg[ai] = true;
+            continue;
+        }
+        const v_ci = if (agg.kind == .wavg) agg.col_indices[1] else agg.col_indices[0];
+        const v_col = tbl.cols[v_ci];
+        const int_mode = (agg.kind == .sum or agg.kind == .min or agg.kind == .max) and !v_col.dtype.isFloat();
+        is_i64_agg[ai] = int_mode;
+        const base = ai * nw * ng;
+        if (int_mode) {
+            const init_i: i64 = switch (agg.kind) {
+                .sum => 0,
+                .min => std.math.maxInt(i64),
+                .max => std.math.minInt(i64),
+                else => unreachable,
+            };
+            @memset(w_ia[base .. base + nw * ng], init_i);
+            @memset(w_if[base .. base + nw * ng], 0);
+        } else {
+            const init_f: f64 = switch (agg.kind) {
+                .min => std.math.inf(f64),
+                .max => -std.math.inf(f64),
+                else => 0.0,
+            };
+            @memset(w_fa[base .. base + nw * ng], init_f);
+            @memset(w_fb[base .. base + nw * ng], 0.0);
+        }
+    }
+
+    const FusedCtx = struct {
+        tbl: *const TableView,
+        aggs: []const WindowAggSpec,
+        is_i64: []const bool,
+        gids: []const u32,
+        mw: ?[]const u64,
+        ng: usize,
+        nw: usize,
+        need_count: bool,
+        w_cnt: []u32,
+        w_ia: []i64,
+        w_if: []u8,
+        w_fa: []f64,
+        w_fb: []f64,
+
+        fn runRange(self: @This(), wi: usize, start: usize, end: usize) void {
+            const tile: usize = 512;
+            var pos = start;
+            while (pos < end) : (pos += tile) {
+                const te = @min(end, pos + tile);
+                if (self.need_count) {
+                    const my_c = self.w_cnt[wi * self.ng .. (wi + 1) * self.ng];
+                    if (self.mw) |mw| {
+                        const CntCtx = struct { gs: []const u32, my_c: []u32 };
+                        forEachActiveRow(mw, pos, te, CntCtx{ .gs = self.gids, .my_c = my_c }, struct {
+                            inline fn step(cc: CntCtx, r: usize) void {
+                                cc.my_c[cc.gs[r]] += 1;
+                            }
+                        }.step);
+                    } else {
+                        for (self.gids[pos..te]) |g| my_c[g] += 1;
+                    }
+                }
+                for (self.aggs, 0..) |agg, ai| {
+                    if (agg.kind == .count) continue;
+                    const off = (ai * self.nw + wi) * self.ng;
+                    if (self.is_i64[ai]) {
+                        gbWorkI64Range(agg.kind, asDense(self.tbl.cols[agg.col_indices[0]]), self.gids, self.mw, pos, te, self.w_ia[off .. off + self.ng], self.w_if[off .. off + self.ng]);
+                    } else {
+                        const v_ci = if (agg.kind == .wavg) agg.col_indices[1] else agg.col_indices[0];
+                        const wc_opt = if (agg.kind == .wavg) asDense(self.tbl.cols[agg.col_indices[0]]) else null;
+                        gbWorkF64Range(agg.kind, asDense(self.tbl.cols[v_ci]), wc_opt, self.gids, self.mw, pos, te, self.w_fa[off .. off + self.ng], self.w_fb[off .. off + self.ng]);
+                    }
+                }
+            }
+        }
+    };
+
+    const fctx = FusedCtx{
+        .tbl = tbl,
+        .aggs = aggs,
+        .is_i64 = is_i64_agg,
+        .gids = gids,
+        .mw = mask_words,
+        .ng = ng,
+        .nw = nw,
+        .need_count = need_count,
+        .w_cnt = w_cnt,
+        .w_ia = w_ia,
+        .w_if = w_if,
+        .w_fa = w_fa,
+        .w_fb = w_fb,
+    };
+
+    const used: usize = if (comptime morsel_mod.supported) blk: {
+        if (use_par) {
+            const w = struct {
+                fn run(c: FusedCtx, wi: usize, r: morsel_mod.Range) void {
+                    c.runRange(wi, r.start, r.end);
+                }
+            }.run;
+            break :blk pool.?.run(nrows, 65_536, nw, fctx, w);
+        }
+        fctx.runRange(0, 0, nrows);
+        break :blk 1;
+    } else blk: {
+        fctx.runRange(0, 0, nrows);
+        break :blk 1;
+    };
+
+    for (aggs, 0..) |agg, ai| {
+        if (agg.kind == .count) {
+            const out = try heap.allocDense(.i64, ng, null);
+            const dst = out.payloadMut(.i64);
+            @memset(dst, 0);
+            for (0..used) |wi| {
+                const my = w_cnt[wi * ng .. (wi + 1) * ng];
+                for (0..ng) |g| dst[g] += my[g];
+            }
+            out_slots[ai] = Value.obj(&out.header);
+        } else if (is_i64_agg[ai]) {
+            const out = try heap.allocDense(.i64, ng, null);
+            const base = ai * nw * ng;
+            gbMergeI64(agg.kind, ng, used, w_ia[base .. base + nw * ng], w_if[base .. base + nw * ng], out.payloadMut(.i64));
+            out_slots[ai] = Value.obj(&out.header);
+        } else {
+            const out = try heap.allocDense(.f64, ng, null);
+            const base = ai * nw * ng;
+            gbMergeF64(agg.kind, ng, used, w_fa[base .. base + nw * ng], w_fb[base .. base + nw * ng], out.payloadMut(.f64));
+            out_slots[ai] = Value.obj(&out.header);
+        }
+    }
+    return true;
+}
+
 noinline fn evalSingleGroupAgg(
     session: *Session,
     arena: std.mem.Allocator,
     tbl: *const TableView,
     agg: WindowAggSpec,
     gids: []const u32,
+    mask_words: ?[]const u64,
     rep_rows: []const i32,
     argmax_cache: []?[]i32,
     argmin_cache: []?[]i32,
@@ -3309,7 +4568,16 @@ noinline fn evalSingleGroupAgg(
         .last => {
             const last_r = try arena.alloc(i32, ng);
             @memset(last_r, -1);
-            for (gids, 0..) |g, i| last_r[g] = @intCast(i);
+            if (mask_words) |mw| {
+                const LCtx = struct { gs: []const u32, last_r: []i32 };
+                forEachActiveRow(mw, 0, nrows, LCtx{ .gs = gids, .last_r = last_r }, struct {
+                    inline fn step(lc: LCtx, i: usize) void {
+                        lc.last_r[lc.gs[i]] = @intCast(i);
+                    }
+                }.step);
+            } else {
+                for (gids, 0..) |g, i| last_r[g] = @intCast(i);
+            }
             return gatherColumn(heap, pool, tbl.cols[agg.col_indices[0]], last_r);
         },
         .count => {
@@ -3321,14 +4589,23 @@ noinline fn evalSingleGroupAgg(
                 if (use_par) {
                     const w_cnt = try arena.alloc(u32, nw * ng);
                     @memset(w_cnt, 0);
-                    const Ctx = struct { gs: []const u32, ng: usize, wc: []u32 };
+                    const Ctx = struct { gs: []const u32, mw: ?[]const u64, ng: usize, wc: []u32 };
                     const w = struct {
                         fn run(ctx: Ctx, wi: usize, r: morsel_mod.Range) void {
                             const my = ctx.wc[wi * ctx.ng .. (wi + 1) * ctx.ng];
-                            for (ctx.gs[r.start..r.end]) |g| my[g] += 1;
+                            if (ctx.mw) |mw| {
+                                const Sub = struct { gs: []const u32, my: []u32 };
+                                forEachActiveRow(mw, r.start, r.end, Sub{ .gs = ctx.gs, .my = my }, struct {
+                                    inline fn step(s: Sub, idx: usize) void {
+                                        s.my[s.gs[idx]] += 1;
+                                    }
+                                }.step);
+                            } else {
+                                for (ctx.gs[r.start..r.end]) |g| my[g] += 1;
+                            }
                         }
                     }.run;
-                    const used = pool.?.run(nrows, 65_536, nw, Ctx{ .gs = gids, .ng = ng, .wc = w_cnt }, w);
+                    const used = pool.?.run(nrows, 65_536, nw, Ctx{ .gs = gids, .mw = mask_words, .ng = ng, .wc = w_cnt }, w);
                     for (0..used) |wi| {
                         const my = w_cnt[wi * ng .. (wi + 1) * ng];
                         for (0..ng) |g| dst[g] += my[g];
@@ -3336,18 +4613,28 @@ noinline fn evalSingleGroupAgg(
                     return Value.obj(&out.header);
                 }
             }
-            for (gids) |g| dst[g] += 1;
+            if (mask_words) |mw| {
+                const Sub = struct { gs: []const u32, dst: []i64 };
+                forEachActiveRow(mw, 0, nrows, Sub{ .gs = gids, .dst = dst }, struct {
+                    inline fn step(s: Sub, idx: usize) void {
+                        s.dst[s.gs[idx]] += 1;
+                    }
+                }.step);
+            } else {
+                for (gids) |g| dst[g] += 1;
+            }
             return Value.obj(&out.header);
         },
         .argmax, .argmin => {
             const val_col = tbl.cols[agg.col_indices[0]];
             const ord_ci = agg.col_indices[1];
-            const ord_col = tbl.cols[ord_ci];
-            if (!ord_col.header.dtype.isNumeric()) return error.Type;
+            const ord_hdr = tbl.cols[ord_ci];
+            if (!ord_hdr.dtype.isNumeric()) return error.Type;
+            const ord_col = asDense(ord_hdr);
             const is_max = (agg.kind == .argmax);
             const cache = if (is_max) argmax_cache else argmin_cache;
             const best_rows = cache[ord_ci] orelse blk: {
-                const r = try gbArgExtremeRows(arena, pool, ord_col, gids, ng, is_max);
+                const r = try gbArgExtremeRows(arena, pool, ord_col, gids, mask_words, ng, is_max);
                 cache[ord_ci] = r;
                 break :blk r;
             };
@@ -3355,8 +4642,9 @@ noinline fn evalSingleGroupAgg(
         },
         .sum, .min, .max, .avg, .wavg => {
             const v_ci = if (agg.kind == .wavg) agg.col_indices[1] else agg.col_indices[0];
-            const col = tbl.cols[v_ci];
-            if (!col.header.dtype.isNumeric()) return error.Type;
+            const col_hdr = tbl.cols[v_ci];
+            if (!col_hdr.dtype.isNumeric()) return error.Type;
+            const col = asDense(col_hdr);
             if ((agg.kind == .sum or agg.kind == .min or agg.kind == .max) and !col.header.dtype.isFloat()) {
                 const out = try heap.allocDense(.i64, ng, null);
                 const dst = out.payloadMut(.i64);
@@ -3376,29 +4664,30 @@ noinline fn evalSingleGroupAgg(
                 @memset(w_any, 0);
                 const used: usize = if (comptime morsel_mod.supported) blk: {
                     if (use_par) {
-                        const Ctx = struct { k: WindowAggKind, c: *const DenseHeader, gs: []const u32, ng: usize, wa: []i64, wf: []u8 };
+                        const Ctx = struct { k: WindowAggKind, c: *const DenseHeader, gs: []const u32, mw: ?[]const u64, ng: usize, wa: []i64, wf: []u8 };
                         const w = struct {
                             fn run(ctx: Ctx, wi: usize, r: morsel_mod.Range) void {
                                 const off = wi * ctx.ng;
-                                gbWorkI64Range(ctx.k, ctx.c, ctx.gs, r.start, r.end, ctx.wa[off .. off + ctx.ng], ctx.wf[off .. off + ctx.ng]);
+                                gbWorkI64Range(ctx.k, ctx.c, ctx.gs, ctx.mw, r.start, r.end, ctx.wa[off .. off + ctx.ng], ctx.wf[off .. off + ctx.ng]);
                             }
                         }.run;
-                        break :blk pool.?.run(nrows, 65_536, nw, Ctx{ .k = agg.kind, .c = col, .gs = gids, .ng = ng, .wa = w_acc, .wf = w_any }, w);
+                        break :blk pool.?.run(nrows, 65_536, nw, Ctx{ .k = agg.kind, .c = col, .gs = gids, .mw = mask_words, .ng = ng, .wa = w_acc, .wf = w_any }, w);
                     }
-                    gbWorkI64Range(agg.kind, col, gids, 0, nrows, w_acc[0..ng], w_any[0..ng]);
+                    gbWorkI64Range(agg.kind, col, gids, mask_words, 0, nrows, w_acc[0..ng], w_any[0..ng]);
                     break :blk 1;
                 } else blk: {
-                    gbWorkI64Range(agg.kind, col, gids, 0, nrows, w_acc[0..ng], w_any[0..ng]);
+                    gbWorkI64Range(agg.kind, col, gids, mask_words, 0, nrows, w_acc[0..ng], w_any[0..ng]);
                     break :blk 1;
                 };
                 gbMergeI64(agg.kind, ng, used, w_acc, w_any, dst);
                 return Value.obj(&out.header);
             }
 
-            const w_col_opt: ?*const DenseHeader = if (agg.kind == .wavg) tbl.cols[agg.col_indices[0]] else null;
-            if (w_col_opt) |wc| {
-                if (!wc.header.dtype.isNumeric()) return error.Type;
-            }
+            const w_col_opt: ?*const DenseHeader = if (agg.kind == .wavg) blk: {
+                const wh = tbl.cols[agg.col_indices[0]];
+                if (!wh.dtype.isNumeric()) return error.Type;
+                break :blk asDense(wh);
+            } else null;
             const out = try heap.allocDense(.f64, ng, null);
             const dst = out.payloadMut(.f64);
             const init_a: f64 = switch (agg.kind) {
@@ -3416,19 +4705,19 @@ noinline fn evalSingleGroupAgg(
             @memset(w_b, 0.0);
             const used: usize = if (comptime morsel_mod.supported) blk: {
                 if (use_par) {
-                    const Ctx = struct { k: WindowAggKind, vc: *const DenseHeader, wc: ?*const DenseHeader, gs: []const u32, ng: usize, wa: []f64, wb: []f64 };
+                    const Ctx = struct { k: WindowAggKind, vc: *const DenseHeader, wc: ?*const DenseHeader, gs: []const u32, mw: ?[]const u64, ng: usize, wa: []f64, wb: []f64 };
                     const w = struct {
                         fn run(ctx: Ctx, wi: usize, r: morsel_mod.Range) void {
                             const off = wi * ctx.ng;
-                            gbWorkF64Range(ctx.k, ctx.vc, ctx.wc, ctx.gs, r.start, r.end, ctx.wa[off .. off + ctx.ng], ctx.wb[off .. off + ctx.ng]);
+                            gbWorkF64Range(ctx.k, ctx.vc, ctx.wc, ctx.gs, ctx.mw, r.start, r.end, ctx.wa[off .. off + ctx.ng], ctx.wb[off .. off + ctx.ng]);
                         }
                     }.run;
-                    break :blk pool.?.run(nrows, 65_536, nw, Ctx{ .k = agg.kind, .vc = col, .wc = w_col_opt, .gs = gids, .ng = ng, .wa = w_a, .wb = w_b }, w);
+                    break :blk pool.?.run(nrows, 65_536, nw, Ctx{ .k = agg.kind, .vc = col, .wc = w_col_opt, .gs = gids, .mw = mask_words, .ng = ng, .wa = w_a, .wb = w_b }, w);
                 }
-                gbWorkF64Range(agg.kind, col, w_col_opt, gids, 0, nrows, w_a[0..ng], w_b[0..ng]);
+                gbWorkF64Range(agg.kind, col, w_col_opt, gids, mask_words, 0, nrows, w_a[0..ng], w_b[0..ng]);
                 break :blk 1;
             } else blk: {
-                gbWorkF64Range(agg.kind, col, w_col_opt, gids, 0, nrows, w_a[0..ng], w_b[0..ng]);
+                gbWorkF64Range(agg.kind, col, w_col_opt, gids, mask_words, 0, nrows, w_a[0..ng], w_b[0..ng]);
                 break :blk 1;
             };
             gbMergeF64(agg.kind, ng, used, w_a, w_b, dst);
@@ -3438,47 +4727,86 @@ noinline fn evalSingleGroupAgg(
     }
 }
 
-/// Multi-agg table group-by: `gb[keys; tbl; aggs]` (single-pass group ID assignment + parallel null-skipping aggs).
+/// Multi-agg table group-by: `gb[keys; tbl; aggs]` (and zero-materialization masked `gb[keys; tbl; aggs; mask]`).
 pub noinline fn evalGroupBy(
     session: *Session,
     key_names: []const []const u8,
     tbl_val: Value,
     aggs_val: Value,
 ) KError!Value {
+    return evalGroupByMasked(session, key_names, tbl_val, aggs_val, null);
+}
+
+pub noinline fn evalGroupByMasked(
+    session: *Session,
+    key_names: []const []const u8,
+    tbl_val: Value,
+    aggs_val: Value,
+    mask_opt: ?Value,
+) KError!Value {
     const heap = &session.heap;
+    const pool = session.vm.pool;
     var arena_state = std.heap.ArenaAllocator.init(session.allocator);
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const tbl = try materializeTable(arena, heap, tbl_val);
-    defer releaseTableCols(heap, tbl.cols);
-    return evalGroupByInner(session, arena, key_names, &tbl, aggs_val);
-}
+    if (!table_mod.isTable(tbl_val)) return error.Type;
+    const tbl_obj: *const TableObj = @fieldParentPtr("header", tbl_val.asObj());
 
-noinline fn evalGroupByInner(
-    session: *Session,
-    arena: std.mem.Allocator,
-    key_names: []const []const u8,
-    tbl: *const TableView,
-    aggs_val: Value,
-) KError!Value {
-    const heap = &session.heap;
-    const pool = session.vm.pool;
-    if (tbl.nrows > std.math.maxInt(i32)) return error.Unsupported;
+    // Validate optional mask (`gb[keys; tbl[&mask]; aggs]`). Non-`.bit` masks (e.g. `& 0 2 1`) fall back cleanly to `&mask` + table slice.
+    var mask_words: ?[]const u64 = null;
+    const full_nrows = table_mod.tableRowCount(tbl_obj);
+    var active_rows = full_nrows;
+    if (mask_opt) |mv| {
+        if (mv.isObj() and mv.asObj().kind == .dense_array and mv.asObj().dtype == .bit and mv.asObj().rank == 1) {
+            const md: *const DenseHeader = @fieldParentPtr("header", mv.asObj());
+            const mw = md.payloadConst(.bit);
+            if (kernels.hasBitSetFrom(mw, full_nrows, md.len)) return error.Index;
+            active_rows = @min(full_nrows, md.len);
+            const active_cnt = kernels.popcountBits(mw, active_rows);
+            if (active_cnt == 0) {
+                active_rows = 0;
+            } else if (active_cnt < active_rows) {
+                mask_words = mw;
+            }
+        } else {
+            const w = try session.vm.evalMonad(.amp, mv);
+            defer heap.release(w);
+            const sub_tbl = try table_mod.tableLookupWithPool(heap, pool, tbl_obj, w);
+            defer heap.release(sub_tbl);
+            return evalGroupByMasked(session, key_names, sub_tbl, aggs_val, null);
+        }
+    }
+
+    if (active_rows > std.math.maxInt(i32)) return error.Unsupported;
+    const syms = array_mod.contiguousSlice(.sym, tbl_obj.columns.asObj()) orelse return error.Internal;
+    const ncols = syms.len;
+    const vals_d: *const DenseHeader = @fieldParentPtr("header", tbl_obj.values.asObj());
+    const src_vslots = vals_d.payloadConst(.val);
+    const cols = try arena.alloc(*ObjHeader, ncols);
+    for (0..ncols) |c| {
+        if (!table_mod.isArray(src_vslots[c])) return error.Type;
+        cols[c] = @constCast(src_vslots[c].asObj());
+    }
+    var tbl = TableView{ .syms = syms, .cols = cols, .nrows = active_rows };
+
+    // Parse keys and agg specs BEFORE materializing columns so unreferenced columns stay 100% untouched!
+    const needed = try arena.alloc(bool, ncols);
+    @memset(needed, false);
 
     const klen = key_names.len;
     const key_syms = try arena.alloc(u32, klen);
-    const k_cols = try arena.alloc(*DenseHeader, klen);
+    const key_cis = try arena.alloc(usize, klen);
     const k_classes = try arena.alloc(KeyClass, klen);
     for (key_names, 0..) |kn, ki| {
         const sid = session.symbols.lookup(kn) orelse return error.Domain;
         const ci = tbl.findCol(sid) orelse return error.Domain;
         key_syms[ki] = sid;
-        k_cols[ki] = tbl.cols[ci];
-        k_classes[ki] = try classifyKeyDType(tbl.cols[ci].header.dtype);
+        key_cis[ki] = ci;
+        k_classes[ki] = try classifyKeyDType(cols[ci].dtype);
+        needed[ci] = true;
     }
 
-    // Parse `aggs_val`: either a list of agg specs `((`n; #; `x); ...)` or a single agg spec `(`n; #; `x)`.
     if (!table_mod.isArray(aggs_val)) return error.Type;
     const ad = try array_mod.ensureDense(heap, @constCast(aggs_val.asObj()));
     defer heap.releaseHeader(&ad.header);
@@ -3492,14 +4820,43 @@ noinline fn evalGroupByInner(
 
     const aggs = try arena.alloc(WindowAggSpec, raw_aggs.len);
     for (raw_aggs, 0..) |rv, ai| {
-        aggs[ai] = try parseWindowAggSpec(session, tbl, rv);
+        aggs[ai] = try parseWindowAggSpec(session, &tbl, rv);
+        if (aggs[ai].kind != .count) {
+            for (0..aggs[ai].n_cols) |ci_pos| {
+                needed[aggs[ai].col_indices[ci_pos]] = true;
+            }
+        }
     }
 
-    const grp = try assignGroupIds(arena, k_cols, k_classes, tbl.nrows);
+    // Selectively materialize ONLY referenced columns (`needed[c] == true`)!
+    const materialized = try arena.alloc(bool, ncols);
+    @memset(materialized, false);
+    defer {
+        for (0..ncols) |c| {
+            if (materialized[c]) heap.releaseHeader(cols[c]);
+        }
+    }
+    for (0..ncols) |c| {
+        if (!needed[c]) continue;
+        const ch = cols[c];
+        if (ch.kind == .string_array) {
+            heap.retainHeader(ch);
+            cols[c] = ch;
+        } else {
+            const d = try array_mod.ensureDense(heap, ch);
+            cols[c] = &d.header;
+        }
+        materialized[c] = true;
+    }
 
-    const argmax_cache = try arena.alloc(?[]i32, tbl.cols.len);
+    const k_cols = try arena.alloc(*ObjHeader, klen);
+    for (0..klen) |ki| k_cols[ki] = cols[key_cis[ki]];
+
+    const grp = try assignGroupIds(arena, pool, k_cols, k_classes, active_rows, mask_words);
+
+    const argmax_cache = try arena.alloc(?[]i32, ncols);
     @memset(argmax_cache, null);
-    const argmin_cache = try arena.alloc(?[]i32, tbl.cols.len);
+    const argmin_cache = try arena.alloc(?[]i32, ncols);
     @memset(argmin_cache, null);
 
     const out_n = klen + aggs.len;
@@ -3517,8 +4874,10 @@ noinline fn evalGroupByInner(
     for (0..klen) |ki| {
         vslots[ki] = try gatherColumn(heap, pool, k_cols[ki], grp.rep_rows);
     }
-    for (aggs, 0..) |agg, ai| {
-        vslots[klen + ai] = try evalSingleGroupAgg(session, arena, tbl, agg, grp.gids, grp.rep_rows, argmax_cache, argmin_cache);
+    if (!(try tryEvalFusedMultiGroupAgg(session, arena, &tbl, aggs, grp.gids, mask_words, grp.rep_rows.len, vslots[klen .. klen + aggs.len]))) {
+        for (aggs, 0..) |agg, ai| {
+            vslots[klen + ai] = try evalSingleGroupAgg(session, arena, &tbl, agg, grp.gids, mask_words, grp.rep_rows, argmax_cache, argmin_cache);
+        }
     }
 
     const out_tbl = try heap.allocTable(keys_arr, vals_arr);
@@ -3565,6 +4924,10 @@ test "lj, ij, aj, wj, and wj1 cover single/multi-key, collisions, nulls, duplica
             "T:+(,`v)!,10.0 20.0 0n 30.0; G:gb[(); T; ((`s; +/; `v); (`a; `avg; `v))]; (1=#G) & (60.0=G[`s][0]) & (20.0=G[`a][0])",
             // 12. fused zero-alloc `op/'v@g` (G1) + fast pointer-cached `` `$ `` cast (S2)
             "k:1 2 1 2 1; v:10.0 20.0 30.0 0n 50.0; g:=k; ((+/'(0^v)@g)~1 2!90.0 20.0) & ((|/'v@g)~1 2!50.0 20.0) & ((&/'v@.g)~10.0 20.0) & ((+/'(~^v)@.g)~3 1) & ((`$(\"aa\";\"bb\";\"aa\"))~`aa`bb`aa)",
+            // 13. zero-materialization masked `gb[keys; T[&m]; aggs]`, `(T[&m])[col]`, `+/(T[&m])[col]`, `x[&m]`
+            "T:+`k`s`px`qty`unused!(`a`b`a`b`a`c; `x`y`x`y`z`x; 10.0 20.0 30.0 40.0 50.0 60.0; 1 2 3 4 5 6; 100 200 300 400 500 600); m:T[`qty]>2; sub:T[&m]; (gb[`k; T[&m]; ((`n; #; `px); (`sp; +/; `px); (`lst; `last; `qty); (`amx; `argmax; `s; `px))] ~ gb[`k; sub; ((`n; #; `px); (`sp; +/; `px); (`lst; `last; `qty); (`amx; `argmax; `s; `px))]) & (gb[`k`s; T[&m]; ((`sp; +/; `px); (`sq; +/; `qty))] ~ gb[`k`s; sub; ((`sp; +/; `px); (`sq; +/; `qty))]) & (gb[(); T[&m]; ((`f; *; `px); (`s; +/; `px))] ~ gb[(); sub; ((`f; *; `px); (`s; +/; `px))]) & (((T[&m])[`px]) ~ 30.0 40.0 50.0 60.0) & (((T[&m])[`k`px]) ~ (sub[`k`px])) & ((+/(T[&m])[`px]) = 180.0)",
+            // 14. masked `gb` & `T[&m]` edge cases: all-zero mask, all-one mask, short mask, non-boolean count mask `& 0 2 1`, StringArray key
+            "S:fromcsv \"u,v\\naa,10\\nbb,20\\naa,30\\ncc,40\\n\"; m0:4#0b; m1:4#1b; ms:101b; mc:0 2 1 0; (gb[`u; S[&m0]; (`s; +/; `v)] ~ gb[`u; S[!0]; (`s; +/; `v)]) & (gb[`u; S[&m1]; (`s; +/; `v)] ~ gb[`u; S; (`s; +/; `v)]) & (gb[`u; S[&ms]; (`s; +/; `v)] ~ gb[`u; S[0 2]; (`s; +/; `v)]) & (gb[`u; S[&mc]; (`s; +/; `v)] ~ gb[`u; S[1 1 2]; (`s; +/; `v)]) & (((S[`u])[&ms]) ~ ((S[0 2])[`u]))",
         };
         for (checks) |expr| {
             const r = try s.eval(expr);

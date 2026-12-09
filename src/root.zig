@@ -24,6 +24,7 @@ pub const session = @import("session.zig");
 pub const arrow = @import("arrow.zig");
 pub const ipc = @import("ipc.zig");
 pub const parquet = @import("parquet.zig");
+pub const safetensors = @import("safetensors.zig");
 pub const join = @import("join.zig");
 pub const repl_eval = @import("repl_eval.zig");
 
@@ -39,6 +40,7 @@ pub const ObjHeader = heap.ObjHeader;
 pub const DenseHeader = heap.DenseHeader;
 pub const StridedView = heap.StridedView;
 pub const RangeArray = heap.RangeArray;
+pub const StringArray = heap.StringArray;
 pub const MorselPool = morsel.MorselPool;
 pub const MetalContext = gpu_metal.MetalContext;
 pub const CudaContext = gpu_cuda.CudaContext;

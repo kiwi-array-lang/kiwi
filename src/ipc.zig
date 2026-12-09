@@ -6,6 +6,7 @@ const array_mod = @import("array.zig");
 const table_mod = @import("table.zig");
 const session_mod = @import("session.zig");
 const arrow_mod = @import("arrow.zig");
+const morsel_mod = @import("morsel.zig");
 const accounting = @import("accounting_allocator.zig");
 
 const Value = value_mod.Value;
@@ -209,6 +210,12 @@ pub fn decompressLz4Frame(alloc: std.mem.Allocator, src: []const u8) KError![]u8
 
     var out: std.ArrayListUnmanaged(u8) = .empty;
     errdefer out.deinit(alloc);
+    if (has_content_size and src.len >= 14) {
+        const csz = try readLe(u64, src, 6);
+        if (csz > 0 and csz <= 1024 * 1024 * 1024) {
+            try out.ensureTotalCapacity(alloc, @intCast(csz));
+        }
+    }
 
     while (pos + 4 <= src.len) {
         const blk_hdr = try readLe(u32, src, pos);
@@ -255,9 +262,19 @@ pub fn decompressLz4Frame(alloc: std.mem.Allocator, src: []const u8) KError![]u8
                     }
                 }
                 try out.ensureUnusedCapacity(alloc, match_len);
-                for (0..match_len) |_| {
-                    const b = out.items[out.items.len - match_off];
-                    out.appendAssumeCapacity(b);
+                const old_len = out.items.len;
+                out.items.len = old_len + match_len;
+                if (match_off == 1) {
+                    @memset(out.items[old_len .. old_len + match_len], out.items[old_len - 1]);
+                } else {
+                    var cur = old_len;
+                    var rem = match_len;
+                    while (rem > 0) {
+                        const chunk = @min(rem, match_off);
+                        @memcpy(out.items[cur .. cur + chunk], out.items[cur - match_off .. cur - match_off + chunk]);
+                        cur += chunk;
+                        rem -= chunk;
+                    }
                 }
             }
         }
@@ -865,6 +882,9 @@ noinline fn decodeBatchInto(
     fields: []const IpcField,
     dict_map: *std.AutoHashMapUnmanaged(i64, []u32),
     batch: BatchRef,
+    batch_idx: usize,
+    nbatches: usize,
+    var_chunks: []Value,
     vslots: []Value,
     mode: DecodeColMode,
     bit_on_main: bool,
@@ -912,14 +932,12 @@ noinline fn decodeBatchInto(
         if (dt == .val) {
             const sess = session_opt orelse return error.Internal;
             const batch_col = try decodeColumnFromBatch(alloc, sess, f, nodes.items[ci], bufs.items, &bi, var_counts.items, &vi, batch.body, codec);
-            defer sess.heap.release(batch_col);
-            const src_d: *DenseHeader = @fieldParentPtr("header", batch_col.asObj());
-            const dst_d: *DenseHeader = @fieldParentPtr("header", vslots[ci].asObj());
-            const src_vals = src_d.payloadMut(.val);
-            const dst_vals = dst_d.payloadMut(.val)[batch.row_offset .. batch.row_offset + src_vals.len];
-            // Transfer ownership from temporary batch array directly into pre-allocated target column
-            @memcpy(dst_vals, src_vals);
-            @memset(src_vals, Value.nil());
+            if (nbatches == 1) {
+                sess.heap.release(vslots[ci]);
+                vslots[ci] = batch_col;
+            } else {
+                var_chunks[ci * nbatches + batch_idx] = batch_col;
+            }
         } else {
             if (bi + 2 > bufs.items.len) return error.Parse;
             const val_b = try decodeBodyBuffer(alloc, batch.body, bufs.items[bi], codec, &owned);
@@ -1024,109 +1042,161 @@ pub fn decodeIpc(session: *Session, bytes: []const u8) KError!Value {
         }
     }
 
+    var has_var_cols = false;
     for (fields.items, 0..) |f, c| {
         kslots[c] = try session.symbols.intern(f.name);
         const dt = fieldTargetDType(f, col_has_nulls.items[c]);
-        const col = try array_mod.initDense(heap, dt, total_rows);
         if (dt == .val) {
-            @memset(@as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.val), Value.nil());
+            const empty_sa = try heap.allocStringArray(0, 0);
+            vslots[c] = Value.obj(&empty_sa.header);
             has_heap_cols = true;
-        } else if (dt == .bit) {
-            @memset(@as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.bit), 0);
-            if (bit_on_main) has_heap_cols = true;
+            has_var_cols = true;
+        } else {
+            const col = try array_mod.initDense(heap, dt, total_rows);
+            if (dt == .bit) {
+                @memset(@as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.bit), 0);
+                if (bit_on_main) has_heap_cols = true;
+            }
+            vslots[c] = col;
         }
-        vslots[c] = col;
     }
+
+    const nbatches = batches.items.len;
+    const var_chunks: []Value = if (has_var_cols and nbatches > 1) try alloc.alloc(Value, ncols * nbatches) else &.{};
+    if (var_chunks.len > 0) @memset(var_chunks, Value.nil());
+    defer if (var_chunks.len > 0) {
+        for (var_chunks) |cv| heap.release(cv);
+        alloc.free(var_chunks);
+    };
+
+    const stitchVarCols = struct {
+        noinline fn run(h: *Heap, nc: usize, nb: usize, total_r: usize, vc: []Value, vs: []Value) KError!void {
+            if (vc.len == 0) return;
+            for (0..nc) |ci| {
+                const c0 = vc[ci * nb];
+                if (c0.isNil()) continue;
+                if (c0.isObj() and c0.asObj().kind == .string_array) {
+                    var sum_bytes: usize = 0;
+                    for (0..nb) |bi| {
+                        const sa_b: *const heap_mod.StringArray = @fieldParentPtr("header", vc[ci * nb + bi].asObj());
+                        sum_bytes = std.math.add(usize, sum_bytes, sa_b.bytes.len) catch return error.OutOfMemory;
+                    }
+                    const out_sa = try h.allocStringArray(total_r, sum_bytes);
+                    var r_off: usize = 0;
+                    var b_off: usize = 0;
+                    out_sa.offsets[0] = 0;
+                    for (0..nb) |bi| {
+                        const sa_b: *const heap_mod.StringArray = @fieldParentPtr("header", vc[ci * nb + bi].asObj());
+                        const base32: u32 = @intCast(b_off);
+                        for (0..sa_b.len) |ri| out_sa.offsets[r_off + 1 + ri] = base32 + sa_b.offsets[1 + ri];
+                        if (sa_b.bytes.len > 0) {
+                            @memcpy(out_sa.bytes[b_off .. b_off + sa_b.bytes.len], sa_b.bytes);
+                            b_off += sa_b.bytes.len;
+                        }
+                        r_off += sa_b.len;
+                    }
+                    h.release(vs[ci]);
+                    vs[ci] = Value.obj(&out_sa.header);
+                } else {
+                    var acc = h.retain(c0);
+                    errdefer h.release(acc);
+                    for (1..nb) |bi| try array_mod.concatSameDType(h, &acc, vc[ci * nb + bi]);
+                    h.release(vs[ci]);
+                    vs[ci] = acc;
+                }
+            }
+        }
+    }.run;
 
     const empty_sym = try session.symbols.intern("");
 
-    if (comptime builtin.os.tag != .freestanding and builtin.os.tag != .windows) {
-        if (batches.items.len >= 2 and total_rows >= 32_768) {
-            const IpcPool = struct {
-                fields: []const IpcField,
-                dict_map: *std.AutoHashMapUnmanaged(i64, []u32),
-                batches: []const BatchRef,
-                vslots: []Value,
-                empty_sym: u32,
-                bit_on_main: bool,
-                next_batch: std.atomic.Value(usize) = .init(0),
-                first_err: std.atomic.Value(u8) = .init(0),
-                err_val: KError = error.Parse,
+    if (comptime morsel_mod.supported) {
+        if (session.pool) |mpool| {
+            if (nbatches >= 2 and total_rows >= 32_768) {
+                const IpcCtx = struct {
+                    alloc: std.mem.Allocator,
+                    session: *Session,
+                    fields: []const IpcField,
+                    dict_map: *std.AutoHashMapUnmanaged(i64, []u32),
+                    batches: []const BatchRef,
+                    var_chunks: []Value,
+                    vslots: []Value,
+                    empty_sym: u32,
+                    bit_on_main: bool,
+                    first_err: std.atomic.Value(u8) = .init(0),
+                    err_val: KError = error.Parse,
+                    main_err: ?KError = null,
 
-                fn entry(raw_ptr: ?*anyopaque) callconv(.c) ?*anyopaque {
-                    const self: *@This() = @ptrCast(@alignCast(raw_ptr.?));
-                    self.drain();
-                    return null;
-                }
-
-                fn drain(self: *@This()) void {
-                    while (true) {
-                        if (self.first_err.load(.monotonic) != 0) return;
-                        const bi = self.next_batch.fetchAdd(1, .monotonic);
-                        if (bi >= self.batches.len) return;
-                        decodeBatchInto(
-                            std.heap.c_allocator,
-                            null,
-                            self.empty_sym,
-                            self.fields,
-                            self.dict_map,
-                            self.batches[bi],
-                            self.vslots,
-                            .non_heap,
-                            self.bit_on_main,
-                        ) catch |e| {
-                            if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
-                            return;
-                        };
+                    fn runBatch(raw: *anyopaque, _: usize, range: morsel_mod.Range) void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        for (range.start..range.end) |bi| {
+                            if (self.first_err.load(.monotonic) != 0) return;
+                            decodeBatchInto(
+                                std.heap.c_allocator,
+                                null,
+                                self.empty_sym,
+                                self.fields,
+                                self.dict_map,
+                                self.batches[bi],
+                                bi,
+                                self.batches.len,
+                                self.var_chunks,
+                                self.vslots,
+                                .non_heap,
+                                self.bit_on_main,
+                            ) catch |e| {
+                                if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
+                                return;
+                            };
+                        }
                     }
-                }
-            };
 
-            var pool = IpcPool{
-                .fields = fields.items,
-                .dict_map = &dict_map,
-                .batches = batches.items,
-                .vslots = vslots,
-                .empty_sym = empty_sym,
-                .bit_on_main = bit_on_main,
-            };
-            const max_workers: usize = @min(
-                if (!has_heap_cols) batches.items.len - 1 else batches.items.len,
-                10,
-            );
-            var tids: [10]std.c.pthread_t = undefined;
-            var started: [10]bool = @splat(false);
-            for (0..max_workers) |t| {
-                if (std.c.pthread_create(&tids[t], null, IpcPool.entry, &pool) == .SUCCESS) {
-                    started[t] = true;
-                }
+                    fn runMain(raw: *anyopaque) void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        for (self.batches, 0..) |b, bi| {
+                            decodeBatchInto(self.alloc, self.session, self.empty_sym, self.fields, self.dict_map, b, bi, self.batches.len, self.var_chunks, self.vslots, .heap_only, self.bit_on_main) catch |e| {
+                                self.main_err = e;
+                                self.first_err.store(1, .release);
+                                break;
+                            };
+                        }
+                    }
+                };
+
+                var ctx = IpcCtx{
+                    .alloc = alloc,
+                    .session = session,
+                    .fields = fields.items,
+                    .dict_map = &dict_map,
+                    .batches = batches.items,
+                    .var_chunks = var_chunks,
+                    .vslots = vslots,
+                    .empty_sym = empty_sym,
+                    .bit_on_main = bit_on_main,
+                };
+                _ = mpool.runErasedWithMain(
+                    batches.items.len,
+                    1,
+                    morsel_mod.default_max_workers,
+                    @ptrCast(&ctx),
+                    IpcCtx.runBatch,
+                    if (has_heap_cols) @ptrCast(&ctx) else null,
+                    if (has_heap_cols) IpcCtx.runMain else null,
+                );
+                if (ctx.main_err) |e| return e;
+                if (ctx.first_err.load(.acquire) != 0) return ctx.err_val;
+                try stitchVarCols(heap, ncols, nbatches, total_rows, var_chunks, vslots);
+
+                const tbl = try heap.allocTable(keys, vals);
+                return Value.obj(&tbl.header);
             }
-
-            var main_err: ?KError = null;
-            if (has_heap_cols) {
-                for (batches.items) |b| {
-                    decodeBatchInto(alloc, session, empty_sym, fields.items, &dict_map, b, vslots, .heap_only, bit_on_main) catch |e| {
-                        main_err = e;
-                        break;
-                    };
-                }
-            }
-            if (main_err == null) pool.drain();
-
-            for (0..max_workers) |t| {
-                if (started[t]) _ = std.c.pthread_join(tids[t], null);
-            }
-            if (main_err) |e| return e;
-            if (pool.first_err.load(.acquire) != 0) return pool.err_val;
-
-            const tbl = try heap.allocTable(keys, vals);
-            return Value.obj(&tbl.header);
         }
     }
 
-    for (batches.items) |b| {
-        try decodeBatchInto(alloc, session, empty_sym, fields.items, &dict_map, b, vslots, .all, bit_on_main);
+    for (batches.items, 0..) |b, bi| {
+        try decodeBatchInto(alloc, session, empty_sym, fields.items, &dict_map, b, bi, nbatches, var_chunks, vslots, .all, bit_on_main);
     }
+    try stitchVarCols(heap, ncols, nbatches, total_rows, var_chunks, vslots);
 
     const tbl = try heap.allocTable(keys, vals);
     return Value.obj(&tbl.header);
@@ -1255,7 +1325,7 @@ noinline fn writeTypeTable(w: *FbWriter, dt: DType) KError!struct { type_id: u8,
 
 noinline fn writeIpcSchemaMsg(
     alloc: std.mem.Allocator,
-    cols: []const *DenseHeader,
+    cols: []const *heap_mod.ObjHeader,
     col_names: []const []const u8,
     out: *std.ArrayListUnmanaged(u8),
 ) KError!void {
@@ -1310,7 +1380,7 @@ noinline fn writeIpcSchemaMsg(
         const name_off = try w.writeString(col_names[c]);
         w.writeIntAt(u32, name_slot, @intCast(name_off - name_slot));
 
-        const tt = try writeTypeTable(&w, cols[c].header.dtype);
+        const tt = try writeTypeTable(&w, cols[c].dtype);
         w.buf.items[type_id_pos] = tt.type_id;
         w.writeIntAt(u32, type_slot, @intCast(tt.off - type_slot));
 
@@ -1366,7 +1436,7 @@ noinline fn fillIpcValidityBitmap(dense: *const DenseHeader, nrows_n: usize, vsl
 
 noinline fn buildIpcVarBody(
     session: *Session,
-    cols: []const *DenseHeader,
+    cols: []const *heap_mod.ObjHeader,
     nrows: usize,
     node_descs: []IpcNodeDesc,
     buf_descs: *std.ArrayListUnmanaged(IpcBufferDesc),
@@ -1375,13 +1445,18 @@ noinline fn buildIpcVarBody(
     const alloc = session.allocator;
     const heap = &session.heap;
     var est_body: usize = 0;
-    for (cols) |dense| {
-        const dt = dense.header.dtype;
-        if (dt == .sym or dt == .val) {
-            est_body += (nrows + 1) * 4 + nrows * 8 + 64;
+    for (cols) |col_hdr| {
+        if (col_hdr.kind == .string_array) {
+            const sa: *const heap_mod.StringArray = @fieldParentPtr("header", col_hdr);
+            est_body += (nrows + 1) * 4 + sa.bytes.len + 64;
         } else {
-            const d_bytes = if (dt == .bit) (nrows + 7) / 8 else nrows * dt.elemBytes();
-            est_body += d_bytes + 32;
+            const dt = col_hdr.dtype;
+            if (dt == .sym or dt == .val) {
+                est_body += (nrows + 1) * 4 + nrows * 8 + 64;
+            } else {
+                const d_bytes = if (dt == .bit) (nrows + 7) / 8 else nrows * dt.elemBytes();
+                est_body += d_bytes + 32;
+            }
         }
     }
     try body.ensureTotalCapacity(alloc, est_body);
@@ -1392,7 +1467,34 @@ noinline fn buildIpcVarBody(
         }
     }.run;
 
-    for (cols, 0..) |dense, c| {
+    for (cols, 0..) |col_hdr, c| {
+        if (col_hdr.kind == .string_array) {
+            const sa: *const heap_mod.StringArray = @fieldParentPtr("header", col_hdr);
+            if (sa.bytes.len > std.math.maxInt(i32)) return error.OutOfMemory;
+            try buf_descs.append(alloc, .{ .offset = body.items.len, .length = 0 });
+            try padBody8(alloc, body);
+            const off_start = body.items.len;
+            const off_bytes = (nrows + 1) * 4;
+            if (comptime @import("builtin").cpu.arch.endian() == .little) {
+                try body.appendSlice(alloc, std.mem.sliceAsBytes(sa.offsets[0 .. nrows + 1]));
+            } else {
+                var raw4: [4]u8 = undefined;
+                for (sa.offsets[0 .. nrows + 1]) |o| {
+                    std.mem.writeInt(u32, &raw4, o, .little);
+                    try body.appendSlice(alloc, &raw4);
+                }
+            }
+            try buf_descs.append(alloc, .{ .offset = off_start, .length = off_bytes });
+            try padBody8(alloc, body);
+            const data_start = body.items.len;
+            try body.appendSlice(alloc, sa.bytes);
+            try buf_descs.append(alloc, .{ .offset = data_start, .length = sa.bytes.len });
+            try padBody8(alloc, body);
+            node_descs[c] = .{ .length = nrows, .null_count = 0 };
+            continue;
+        }
+
+        const dense: *const DenseHeader = @fieldParentPtr("header", col_hdr);
         const dt = dense.header.dtype;
         if (dense.header.flags.gpu_dirty) _ = dense.payloadConst(.u8);
 
@@ -1540,10 +1642,10 @@ pub noinline fn encodeIpcStream(session: *Session, val: Value) KError!Value {
     const ncols = array_mod.arrayLen(kh);
     const nrows = table_mod.tableRowCount(tbl);
 
-    var cols = try alloc.alloc(*DenseHeader, ncols);
+    var cols = try alloc.alloc(*heap_mod.ObjHeader, ncols);
     var col_filled: usize = 0;
     defer {
-        for (cols[0..col_filled]) |c| heap.releaseHeader(&c.header);
+        for (cols[0..col_filled]) |ch| heap.releaseHeader(ch);
         alloc.free(cols);
     }
 
@@ -1557,7 +1659,14 @@ pub noinline fn encodeIpcStream(session: *Session, val: Value) KError!Value {
         const cv = try array_mod.getElement(heap, vh, c);
         defer heap.release(cv);
         if (!table_mod.isArray(cv)) return error.Type;
-        cols[c] = try array_mod.ensureDense(heap, @constCast(cv.asObj()));
+        const cv_hdr = @constCast(cv.asObj());
+        if (cv_hdr.kind == .string_array) {
+            heap.retainHeader(cv_hdr);
+            cols[c] = cv_hdr;
+        } else {
+            const d = try array_mod.ensureDense(heap, cv_hdr);
+            cols[c] = &d.header;
+        }
         col_filled += 1;
     }
 
@@ -1572,8 +1681,8 @@ pub noinline fn encodeIpcStream(session: *Session, val: Value) KError!Value {
     try buf_descs.ensureTotalCapacity(alloc, ncols * 3);
 
     var has_var_cols = false;
-    for (cols) |dense| {
-        if (dense.header.dtype == .sym or dense.header.dtype == .val) {
+    for (cols) |ch| {
+        if (ch.kind == .string_array or ch.dtype == .sym or ch.dtype == .val) {
             has_var_cols = true;
             break;
         }
@@ -1586,7 +1695,7 @@ pub noinline fn encodeIpcStream(session: *Session, val: Value) KError!Value {
     if (!has_var_cols) {
         var body_off: usize = 0;
         for (0..ncols) |c| {
-            const dense = cols[c];
+            const dense: *DenseHeader = @fieldParentPtr("header", cols[c]);
             const dt = dense.header.dtype;
             if (dense.header.flags.gpu_dirty) _ = dense.payloadConst(.u8);
             const nc = countIpcColNulls(dense, nrows);
@@ -1620,7 +1729,7 @@ pub noinline fn encodeIpcStream(session: *Session, val: Value) KError!Value {
 
     if (!has_var_cols) {
         for (0..ncols) |c| {
-            const dense = cols[c];
+            const dense: *DenseHeader = @fieldParentPtr("header", cols[c]);
             const v_desc = buf_descs.items[c * 2];
             const d_desc = buf_descs.items[c * 2 + 1];
             if (v_desc.length > 0) {

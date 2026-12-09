@@ -57,6 +57,7 @@ pub const Vm = struct {
     gpu_mode: gpu_mod.GpuMode = .off,
     gpu_tried_init: bool = false,
     default_math_fns: [6]?*const anyopaque = @splat(null),
+    default_gb_fn: ?*const anyopaque = null,
     globals: std.ArrayListUnmanaged(Value) = .empty,
     /// Keeps compiled chunks that define child closures alive across REPL turns.
     retained_codes: std.ArrayListUnmanaged(*Code) = .empty,
@@ -156,6 +157,12 @@ pub const Vm = struct {
     /// Uses an explicit call-frame stack for bytecode-to-bytecode calls (zero native recursion!).
     /// Returns an owned `Value` (caller must `heap.release`).
     pub fn runCode(self: *Vm, init_code: *const Code, init_args: []const Value, init_upvalues: []const Value) KError!Value {
+        return self.runCodeOpts(init_code, init_args, init_upvalues, false);
+    }
+
+    fn runCodeOpts(self: *Vm, init_code: *const Code, init_args: []const Value, init_upvalues: []const Value, move_arg0: bool) KError!Value {
+        var moved0 = false;
+        errdefer if (move_arg0 and !moved0 and init_args.len > 0 and init_args[0].isHeap()) self.heap.release(init_args[0]);
         if (self.call_depth >= max_call_frames) return error.Domain;
         const init_needed: usize = @max(@as(usize, init_code.num_regs), @max(@as(usize, init_code.arity), init_args.len));
         if (self.reg_top + init_needed > self.regs.len) return error.Domain;
@@ -184,7 +191,14 @@ pub const Vm = struct {
 
         var frame = self.regs[base .. base + needed];
         for (init_args, 0..) |arg, i| {
-            if (i < frame.len) frame[i] = if (arg.isHeap()) self.heap.retain(arg) else arg;
+            if (i < frame.len) {
+                if (i == 0 and move_arg0) {
+                    frame[0] = arg;
+                    moved0 = true;
+                } else {
+                    frame[i] = if (arg.isHeap()) self.heap.retain(arg) else arg;
+                }
+            }
         }
 
         var insts = code.code;
@@ -406,12 +420,82 @@ pub const Vm = struct {
                 try self.tick();
                 continue :dispatch insts[pc].op;
             },
+            .fast_where_index => {
+                const inst = insts[pc];
+                const res = try self.evalFastWhereIndex(frame[inst.a], frame[inst.b]);
+                const old_dst = frame[inst.dst];
+                frame[inst.dst] = Value.nil();
+                if (frame[inst.a].isHeap()) self.heap.release(frame[inst.a]);
+                frame[inst.a] = Value.nil();
+                if (frame[inst.b].isHeap()) self.heap.release(frame[inst.b]);
+                frame[inst.b] = Value.nil();
+                if (old_dst.isHeap()) self.heap.release(old_dst);
+                frame[inst.dst] = res;
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_where_project => {
+                const inst = insts[pc];
+                const inputs = frame[inst.a .. inst.a + 3];
+                const res = try self.evalFastWhereProject(inputs[0], inputs[1], inputs[2]);
+                const old_dst = frame[inst.dst];
+                frame[inst.dst] = Value.nil();
+                for (inputs) |*slot| {
+                    if (slot.isHeap()) self.heap.release(slot.*);
+                    slot.* = Value.nil();
+                }
+                if (old_dst.isHeap()) self.heap.release(old_dst);
+                frame[inst.dst] = res;
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_where_project_sum => {
+                const inst = insts[pc];
+                const inputs = frame[inst.a .. inst.a + 3];
+                const res = try self.evalFastWhereProjectSum(inputs[0], inputs[1], inputs[2]);
+                const old_dst = frame[inst.dst];
+                frame[inst.dst] = Value.nil();
+                for (inputs) |*slot| {
+                    if (slot.isHeap()) self.heap.release(slot.*);
+                    slot.* = Value.nil();
+                }
+                if (old_dst.isHeap()) self.heap.release(old_dst);
+                frame[inst.dst] = res;
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_masked_gb => {
+                const inst = insts[pc];
+                const inputs = frame[inst.a .. inst.a + 5];
+                const res = try self.evalFastMaskedGb(inputs[0], inputs[1..5]);
+                const old_dst = frame[inst.dst];
+                frame[inst.dst] = Value.nil();
+                for (inputs) |*slot| {
+                    if (slot.isHeap()) self.heap.release(slot.*);
+                    slot.* = Value.nil();
+                }
+                if (old_dst.isHeap()) self.heap.release(old_dst);
+                frame[inst.dst] = res;
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
             .fast_fused => {
                 const inst = insts[pc];
                 const plan = &code.fused_plans[inst.b];
                 const inputs = frame[inst.a .. inst.a + plan.num_inputs];
                 const res = try @call(.never_inline, Vm.evalFastFused, .{ self, plan, inputs });
-                self.writeReg(frame, inst.dst, res);
+                const old_dst = frame[inst.dst];
+                frame[inst.dst] = Value.nil();
+                for (inputs) |*slot| {
+                    if (slot.isHeap()) self.heap.release(slot.*);
+                    slot.* = Value.nil();
+                }
+                if (old_dst.isHeap()) self.heap.release(old_dst);
+                frame[inst.dst] = res;
                 pc += 1;
                 try self.tick();
                 continue :dispatch insts[pc].op;
@@ -808,6 +892,27 @@ pub const Vm = struct {
         }
     }
 
+    /// Calls `callee` with a single owned argument `owned_arg`, transferring ownership (`ref_count` stays 1!)
+    /// directly into `frame[0]` for 1-arg bytecode lambdas so COW in-place buffer reuse triggers on loops like `n f/ x`.
+    pub fn callValueMove1(self: *Vm, callee: Value, owned_arg: Value) KError!Value {
+        if (callee.tag() == .closure and !owned_arg.isNil()) {
+            const clos: *ClosureObj = @fieldParentPtr("header", callee.asHeapHeader());
+            if (clos.payload == .bytecode) {
+                const bc = clos.payload.bytecode;
+                const target: *const Code = @ptrCast(@alignCast(bc.code));
+                if (target.arity == 1) {
+                    self.tick() catch |err| {
+                        if (owned_arg.isHeap()) self.heap.release(owned_arg);
+                        return err;
+                    };
+                    return self.runCodeOpts(target, &.{owned_arg}, bc.upvalues, true);
+                }
+            }
+        }
+        defer if (owned_arg.isHeap()) self.heap.release(owned_arg);
+        return self.callValue(callee, &.{owned_arg});
+    }
+
     pub fn callValue(self: *Vm, callee: Value, args: []const Value) KError!Value {
         try self.tick();
         switch (callee.tag()) {
@@ -902,6 +1007,15 @@ pub const Vm = struct {
                         return self.callValue(comp.f, &.{mid});
                     },
                     .native => |nat| {
+                        if (args.len < nat.arity) {
+                            var bound: [16]Value = undefined;
+                            if (nat.arity > bound.len) return error.Arity;
+                            for (0..nat.arity) |i| {
+                                bound[i] = if (i < args.len) args[i] else Value.nil();
+                            }
+                            const p = try self.heap.allocClosureProjection(callee, bound[0..nat.arity]);
+                            return Value.closurePtr(&p.header);
+                        }
                         const fn_ptr: NativeFn = @ptrCast(@alignCast(nat.fn_ptr));
                         return fn_ptr(nat.user_ctx, self, args);
                     },
@@ -1028,7 +1142,7 @@ pub const Vm = struct {
     fn evalFastAdverb1(self: *Vm, fop: FastAdverbOp, arg: Value) KError!Value {
         if (arg.isObj()) {
             const hdr = arg.asObj();
-            if (hdr.kind == .dense_array or hdr.kind == .strided_view or hdr.kind == .range_array) {
+            if ((hdr.kind == .dense_array or hdr.kind == .strided_view or hdr.kind == .range_array) and hdr.rank == 1) {
                 if (hdr.dtype.isNumeric()) {
                     const gpu_rop: ?gpu_mod.ReduceOp = switch (fop) {
                         .sum_over => .sum,
@@ -1043,9 +1157,9 @@ pub const Vm = struct {
                         .sum_over => kernels.reduceFlat(self.heap, self.pool, .sum, hdr),
                         .min_over => kernels.reduceFlat(self.heap, self.pool, .min, hdr),
                         .max_over => kernels.reduceFlat(self.heap, self.pool, .max, hdr),
-                        .sum_scan => kernels.scanFlat(self.heap, .add, hdr),
-                        .min_scan => kernels.scanFlat(self.heap, .min, hdr),
-                        .max_scan => kernels.scanFlat(self.heap, .max, hdr),
+                        .sum_scan => kernels.scanFlatWithPool(self.heap, self.pool, .add, hdr),
+                        .min_scan => kernels.scanFlatWithPool(self.heap, self.pool, .min, hdr),
+                        .max_scan => kernels.scanFlatWithPool(self.heap, self.pool, .max, hdr),
                     };
                 }
             }
@@ -1143,6 +1257,82 @@ pub const Vm = struct {
         return self.evalFastDot(sx, sy);
     }
 
+    noinline fn evalFastWhereIndex(self: *Vm, arr_val: Value, m_val: Value) KError!Value {
+        if (arr_val.isObj() and m_val.isObj()) {
+            const mh = m_val.asObj();
+            if (mh.kind == .dense_array and mh.dtype == .bit and mh.rank == 1) {
+                const ah = arr_val.asObj();
+                if (ah.kind == .table) {
+                    const tbl: *const heap_mod.TableObj = @fieldParentPtr("header", ah);
+                    if (try table_mod.tableFilterBitMask(self.heap, self.pool, tbl, mh)) |res| return res;
+                }
+                if ((ah.kind == .dense_array or ah.kind == .strided_view or ah.kind == .string_array) and ah.rank == 1) {
+                    if (try kernels.filter1DBitMask(self.heap, self.pool, ah, mh)) |res| return res;
+                }
+            }
+        }
+        const w = try verbs_mod.evalMonad(self, .amp, m_val);
+        defer self.heap.release(w);
+        return self.callValue(arr_val, &.{w});
+    }
+
+    noinline fn evalFastWhereProject(self: *Vm, arr_val: Value, m_val: Value, col_val: Value) KError!Value {
+        if (arr_val.isObj() and arr_val.asObj().kind == .table and m_val.isObj()) {
+            const mh = m_val.asObj();
+            const is_col_proj = col_val.isSym() or
+                (table_mod.isArray(col_val) and col_val.asObj().dtype == .sym and array_mod.arrayLen(col_val.asObj()) > 0);
+            if (is_col_proj and mh.kind == .dense_array and mh.dtype == .bit and mh.rank == 1) {
+                const tbl: *const heap_mod.TableObj = @fieldParentPtr("header", arr_val.asObj());
+                const md: *const heap_mod.DenseHeader = @fieldParentPtr("header", mh);
+                const nrows = table_mod.tableRowCount(tbl);
+                if (kernels.hasBitSetFrom(md.payloadConst(.bit), nrows, md.len)) return error.Index;
+                const proj = try table_mod.tableLookup(self.heap, tbl, col_val);
+                defer self.heap.release(proj);
+                return self.evalFastWhereIndex(proj, m_val);
+            }
+        }
+        const sub = try self.evalFastWhereIndex(arr_val, m_val);
+        defer self.heap.release(sub);
+        return self.callValue(sub, &.{col_val});
+    }
+
+    noinline fn evalFastWhereProjectSum(self: *Vm, arr_val: Value, m_val: Value, col_val: Value) KError!Value {
+        if (arr_val.isObj() and arr_val.asObj().kind == .table and m_val.isObj() and col_val.isSym()) {
+            const mh = m_val.asObj();
+            if (mh.kind == .dense_array and mh.dtype == .bit and mh.rank == 1) {
+                const tbl: *const heap_mod.TableObj = @fieldParentPtr("header", arr_val.asObj());
+                const md: *const heap_mod.DenseHeader = @fieldParentPtr("header", mh);
+                const nrows = table_mod.tableRowCount(tbl);
+                if (kernels.hasBitSetFrom(md.payloadConst(.bit), nrows, md.len)) return error.Index;
+                const col = try table_mod.tableLookup(self.heap, tbl, col_val);
+                defer self.heap.release(col);
+                const ch = col.asObj();
+                if (ch.kind == .dense_array or ch.kind == .strided_view) {
+                    if (try kernels.maskedSum(self.heap, self.pool, ch, mh)) |res| return res;
+                }
+                const filtered_col = try self.evalFastWhereIndex(col, m_val);
+                defer self.heap.release(filtered_col);
+                return self.evalFastAdverb1(.sum_over, filtered_col);
+            }
+        }
+        const proj = try self.evalFastWhereProject(arr_val, m_val, col_val);
+        defer self.heap.release(proj);
+        return self.evalFastAdverb1(.sum_over, proj);
+    }
+
+    noinline fn evalFastMaskedGb(self: *Vm, callee: Value, args4: []const Value) KError!Value {
+        if ((callee.raw & Value.tag_mask) == Value.closure_tag) {
+            const clos: *ClosureObj = @fieldParentPtr("header", callee.asHeapHeader());
+            if (clos.payload == .native and self.default_gb_fn != null and clos.payload.native.fn_ptr == self.default_gb_fn.?) {
+                const fn_ptr: NativeFn = @ptrCast(@alignCast(clos.payload.native.fn_ptr));
+                return fn_ptr(clos.payload.native.user_ctx, self, args4);
+            }
+        }
+        const sub = try self.evalFastWhereIndex(args4[1], args4[3]);
+        defer self.heap.release(sub);
+        return self.callValue(callee, &.{ args4[0], sub, args4[2] });
+    }
+
     fn isDefaultMathGlobal(self: *const Vm, sym_id: u32, math_idx: usize) bool {
         const expected = self.default_math_fns[math_idx] orelse return false;
         const g = self.getGlobal(sym_id) orelse return false;
@@ -1152,6 +1342,12 @@ pub const Vm = struct {
     }
 
     fn evalFastFused(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []const Value) KError!Value {
+        if (plan.is_bool_pred) {
+            if (try fusion_mod.execCpuPredFused(self.heap, self.pool, plan, inputs)) |pv| {
+                return pv;
+            }
+            return self.evalFusedFallback(plan, inputs);
+        }
         if (plan.math_mask != 0) {
             for (0..6) |mi| {
                 if ((plan.math_mask & fusion_mod.mathBit(@intCast(mi))) != 0) {
@@ -1164,6 +1360,9 @@ pub const Vm = struct {
         const info = fusion_mod.analyzeInputs(plan, inputs) orelse {
             return self.evalFusedFallback(plan, inputs);
         };
+        if (plan.reduce != .none and info.out_rank >= 2) {
+            return self.evalFusedFallback(plan, inputs);
+        }
 
         // Fused GPU / TPU single-kernel resident async path (zero intermediate buffers!)
         if (comptime gpu_mod.is_gpu_host) {
@@ -1177,7 +1376,7 @@ pub const Vm = struct {
                     if (self.ensureGpu()) |g| {
                         var out_dense: ?*heap_mod.DenseHeader = null;
                         if (plan.reduce == .none) {
-                            out_dense = try self.heap.allocDense(.f32, info.len, info.outDimsSlice());
+                            out_dense = try self.heap.allocDense(plan.out_dtype, info.len, info.outDimsSlice());
                         }
                         errdefer if (out_dense) |od| self.heap.releaseHeader(&od.header);
 
@@ -1203,7 +1402,7 @@ pub const Vm = struct {
             }
         }
 
-        return fusion_mod.execCpuFused(self.heap, self.pool, plan, &info);
+        return fusion_mod.execCpuFusedOpts(self.heap, self.pool, plan, &info, true);
     }
 
     fn evalFusedFallbackNode(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []const Value, ni: u8) KError!Value {
@@ -1221,7 +1420,7 @@ pub const Vm = struct {
                 }
                 return Value.float(c);
             },
-            .add, .sub, .mul, .div, .min, .max, .fill => {
+            .add, .sub, .mul, .div, .min, .max, .fill, .cmp_lt, .cmp_gt, .cmp_eq => {
                 // Preserve exact K right-to-left evaluation order!
                 const rhs = try self.evalFusedFallbackNode(plan, inputs, node.b);
                 defer self.heap.release(rhs);
@@ -1235,6 +1434,9 @@ pub const Vm = struct {
                     .min => .amp,
                     .max => .pipe,
                     .fill => .caret,
+                    .cmp_lt => .lt,
+                    .cmp_gt => .gt,
+                    .cmp_eq => .eq,
                     else => unreachable,
                 };
                 return self.evalDyad(verb, lhs, rhs);
@@ -1270,7 +1472,13 @@ pub const Vm = struct {
 
     fn evalFusedFallback(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []const Value) KError!Value {
         const root_val = try self.evalFusedFallbackNode(plan, inputs, plan.node_count - 1);
-        if (plan.reduce == .none) return root_val;
+        if (plan.reduce == .none) {
+            if (plan.out_dtype == .f16 or plan.out_dtype == .bf16) {
+                defer self.heap.release(root_val);
+                return self.evalDyad(.dollar, Value.sym(plan.out_cast_sym), root_val);
+            }
+            return root_val;
+        }
         defer self.heap.release(root_val);
         const fop: FastAdverbOp = switch (plan.reduce) {
             .sum => .sum_over,
@@ -1281,7 +1489,7 @@ pub const Vm = struct {
         return self.evalFastAdverb1(fop, root_val);
     }
 
-    inline fn evalMonad(self: *Vm, verb: VerbKind, rhs: Value) KError!Value {
+    pub inline fn evalMonad(self: *Vm, verb: VerbKind, rhs: Value) KError!Value {
         return verbs_mod.evalMonad(self, verb, rhs);
     }
 
@@ -1314,7 +1522,7 @@ fn builtinToVerb(id: BuiltinId) ?VerbKind {
         .iota => .bang,
         .concat => .comma,
         .null_fill_without => .caret,
-        .take => .hash,
+        .take, .count => .hash,
         .drop => .underscore,
         .cast => .dollar,
         .find => .question,
@@ -1325,7 +1533,7 @@ fn builtinToVerb(id: BuiltinId) ?VerbKind {
 }
 
 fn isArrayObj(hdr: *const ObjHeader) bool {
-    return hdr.kind == .dense_array or hdr.kind == .strided_view or hdr.kind == .range_array;
+    return hdr.kind == .dense_array or hdr.kind == .strided_view or hdr.kind == .range_array or hdr.kind == .string_array;
 }
 
 // ---------------------------------------------------------------------------

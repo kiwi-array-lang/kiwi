@@ -16,6 +16,7 @@ const MorselPool = morsel_mod.MorselPool;
 
 pub const max_nodes: usize = 16;
 pub const max_inputs: usize = 8;
+pub const max_tile_slots: usize = 10;
 pub const tile_len: usize = 256;
 
 pub const FusedOp = enum(u8) {
@@ -42,6 +43,11 @@ pub const FusedOp = enum(u8) {
 
     // Scalar-LHS float NaN fill (`a ^ b` where `a` is scalar, replaces NaN in `b` with `a`)
     fill = 15,
+
+    // Boolean comparison predicates (used when `plan.is_bool_pred == true`)
+    cmp_lt = 16,
+    cmp_gt = 17,
+    cmp_eq = 18,
 };
 
 pub const FusedNode = packed struct(u32) {
@@ -64,10 +70,17 @@ pub const FusedPlan = struct {
     num_inputs: u8 = 0,
     num_consts: u8 = 0,
     reduce: FusedReduce = .none,
+    /// Epilogue output dtype for non-reducing plans (`.f32` default, or `.f16`/`.bf16` for `` `f16$(...) `` / `` `bf16$(...) ``).
+    out_dtype: DType = .f32,
+    out_cast_sym: u32 = 0,
     /// Bitmask of `gpu_mod.UnaryOp` (0=exp, 1=log, 2=sin, 3=cos, 4=tanh, 5=sqrt) referenced via global math names.
     math_mask: u8 = 0,
     /// True if any transcendental/sqrt op is present (used for Apple Metal auto-dispatch heuristic).
     has_transcendental: bool = false,
+    /// True if this plan is a boolean predicate DAG (`&`/`|` over `<`/`>`/`=` or `.bit` leaves).
+    is_bool_pred: bool = false,
+    /// Liveness-colored L1 stack tile register slot (`0..max_tile_slots-1`) for each DAG node.
+    tile_slots: [max_nodes]u8 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5 },
     /// Interned symbol IDs for each global math name referenced in `math_mask` (for O(1) shadow guard).
     math_syms: [6]u32 = @splat(0),
     /// Scalar constant pool (indexed by `const_f64.a`). Kept out of the structural hash so changing
@@ -87,6 +100,7 @@ pub const FusedPlan = struct {
         h = (h ^ self.num_inputs) *% prime;
         h = (h ^ self.num_consts) *% prime;
         h = (h ^ @intFromEnum(self.reduce)) *% prime;
+        h = (h ^ @intFromEnum(self.out_dtype)) *% prime;
         for (self.nodes[0..self.node_count]) |n| {
             const raw: u32 = @bitCast(n);
             h = (h ^ (raw & 0xff)) *% prime;
@@ -94,6 +108,44 @@ pub const FusedPlan = struct {
             h = (h ^ ((raw >> 16) & 0xff)) *% prime;
         }
         self.hash = h;
+
+        // Compute last-use liveness coloring across DAG nodes so `tiles` uses <= 10 L1 slots instead of 16.
+        var last_use: [max_nodes]u8 = @splat(0xff);
+        for (0..self.node_count) |ni| {
+            const nd = self.nodes[ni];
+            switch (nd.op) {
+                .input, .const_f64 => {},
+                .neg, .exp, .log, .sin, .cos, .tanh, .sqrt => last_use[nd.a] = @intCast(ni),
+                else => {
+                    last_use[nd.a] = @intCast(ni);
+                    last_use[nd.b] = @intCast(ni);
+                },
+            }
+        }
+        var free_mask: u16 = (@as(u16, 1) << max_tile_slots) - 1;
+        for (0..self.node_count) |ni| {
+            const nd = self.nodes[ni];
+            if (nd.op == .const_f64 and ni + 1 < self.node_count) {
+                self.tile_slots[ni] = 0;
+                continue;
+            }
+            const slot: u8 = if (free_mask != 0) @intCast(@ctz(free_mask)) else @intCast(ni % max_tile_slots);
+            self.tile_slots[ni] = slot;
+            free_mask &= ~(@as(u16, 1) << @intCast(slot));
+            switch (nd.op) {
+                .input, .const_f64 => {},
+                .neg, .exp, .log, .sin, .cos, .tanh, .sqrt => {
+                    if (last_use[nd.a] == ni) free_mask |= (@as(u16, 1) << @intCast(self.tile_slots[nd.a]));
+                },
+                else => {
+                    if (last_use[nd.a] == ni) free_mask |= (@as(u16, 1) << @intCast(self.tile_slots[nd.a]));
+                    if (last_use[nd.b] == ni) free_mask |= (@as(u16, 1) << @intCast(self.tile_slots[nd.b]));
+                },
+            }
+            if (last_use[ni] == 0xff and ni + 1 < self.node_count) {
+                free_mask |= (@as(u16, 1) << @intCast(slot));
+            }
+        }
     }
 
     pub fn allConstsFitF32(self: *const FusedPlan) bool {
@@ -132,6 +184,22 @@ pub const AnalyzedInputs = struct {
     }
 };
 
+pub fn packInputDTypeBits(num_inputs: usize, denses: []const ?*const DenseHeader) u16 {
+    var bits: u16 = 0;
+    const lim = @min(num_inputs, @min(denses.len, max_inputs));
+    for (0..lim) |ii| {
+        if (denses[ii]) |d| {
+            const code: u16 = switch (d.header.dtype) {
+                .f16 => 1,
+                .bf16 => 2,
+                else => 0,
+            };
+            bits |= (code << @intCast(ii * 2));
+        }
+    }
+    return bits;
+}
+
 /// Inspects runtime input values for `plan`. Returns `null` if any input is incompatible with
 /// float-domain fusion (e.g. dicts, nested `.val` lists, integer arrays, mismatched shapes, or all scalars),
 /// in which case the caller seamlessly runs the exact K fallback.
@@ -167,7 +235,7 @@ pub fn analyzeInputs(plan: *const FusedPlan, inputs: []const Value) ?AnalyzedInp
             if (hdr.kind != .dense_array and hdr.kind != .strided_view and hdr.kind != .range_array) return null;
             if (!hdr.dtype.isFloat()) return null;
             if (hdr.dtype == .f64) res.work_dt = .f64;
-            if (hdr.kind != .dense_array or hdr.dtype != .f32) {
+            if (hdr.kind != .dense_array or (hdr.dtype != .f32 and hdr.dtype != .f16 and hdr.dtype != .bf16)) {
                 res.all_dense_f32 = false;
             } else {
                 const dh: *const DenseHeader = @fieldParentPtr("header", hdr);
@@ -267,10 +335,21 @@ pub fn execCpuFused(
     plan: *const FusedPlan,
     info: *const AnalyzedInputs,
 ) KError!Value {
+    return execCpuFusedOpts(heap, pool, plan, info, false);
+}
+
+pub fn execCpuFusedOpts(
+    heap: *Heap,
+    pool: ?*MorselPool,
+    plan: *const FusedPlan,
+    info: *const AnalyzedInputs,
+    allow_cow: bool,
+) KError!Value {
     if (info.len == 0) {
         return switch (plan.reduce) {
             .none => blk: {
-                const out = try heap.allocDense(info.work_dt, 0, info.outDimsSlice());
+                const empty_dt: DType = if (plan.out_dtype == .f16 or plan.out_dtype == .bf16) plan.out_dtype else info.work_dt;
+                const out = try heap.allocDense(empty_dt, 0, info.outDimsSlice());
                 break :blk Value.obj(&out.header);
             },
             .sum => Value.float(0.0),
@@ -280,8 +359,8 @@ pub fn execCpuFused(
     }
 
     return switch (info.work_dt) {
-        .f32 => execCpuTyped(f32, .f32, heap, pool, plan, info),
-        .f64 => execCpuTyped(f64, .f64, heap, pool, plan, info),
+        .f32 => execCpuTyped(f32, .f32, heap, pool, plan, info, allow_cow),
+        .f64 => execCpuTyped(f64, .f64, heap, pool, plan, info, allow_cow),
         else => unreachable,
     };
 }
@@ -293,6 +372,7 @@ fn execCpuTyped(
     pool: ?*MorselPool,
     plan: *const FusedPlan,
     info: *const AnalyzedInputs,
+    allow_cow: bool,
 ) KError!Value {
     // Resolve contiguous host slices upfront (triggers sync if any dense input was gpu_dirty).
     var contig: [max_inputs]?[]const T = @splat(null);
@@ -314,7 +394,62 @@ fn execCpuTyped(
     const n = info.len;
 
     if (plan.reduce == .none) {
-        const out = try heap.allocDense(dt, n, info.outDimsSlice());
+        if (plan.out_dtype == .f16 or plan.out_dtype == .bf16) {
+            const out = try heap.allocDense(plan.out_dtype, n, info.outDimsSlice());
+            errdefer heap.releaseHeader(&out.header);
+            const is_bf16 = (plan.out_dtype == .bf16);
+            const raw_u16: []u16 = if (is_bf16) out.payloadMut(.bf16) else @ptrCast(out.payloadMut(.f16));
+            if (if (comptime morsel_mod.supported) pool else null) |p| {
+                if (n >= kernels.parallel_min_len) {
+                    const HalfCtx = struct {
+                        plan: *const FusedPlan,
+                        info: *const AnalyzedInputs,
+                        contig: [max_inputs]?[]const T,
+                        consts: [max_nodes]T,
+                        scalars: [max_inputs]T,
+                        dst: []u16,
+                        is_bf16: bool,
+                    };
+                    const hw = struct {
+                        fn run(ctx: HalfCtx, _: usize, r: morsel_mod.Range) void {
+                            evalRangeStoreHalf(T, ctx.plan, ctx.info, &ctx.contig, &ctx.consts, &ctx.scalars, ctx.dst, ctx.is_bf16, r.start, r.end);
+                        }
+                    };
+                    _ = p.run(n, 32_768, 8, HalfCtx{
+                        .plan = plan,
+                        .info = info,
+                        .contig = contig,
+                        .consts = consts_t,
+                        .scalars = scalars_t,
+                        .dst = raw_u16,
+                        .is_bf16 = is_bf16,
+                    }, hw.run);
+                    return Value.obj(&out.header);
+                }
+            }
+            evalRangeStoreHalf(T, plan, info, &contig, &consts_t, &scalars_t, raw_u16, is_bf16, 0, n);
+            return Value.obj(&out.header);
+        }
+
+        // COW in-place output buffer reuse: if any dead full-shape dense input matches `dt` with `ref_count == 1`,
+        // reuse its allocation directly (saves 100% of output write-allocate traffic!).
+        var reuse_dense: ?*DenseHeader = null;
+        if (allow_cow) {
+            for (0..plan.num_inputs) |ii| {
+                if (info.kinds[ii] == .array) {
+                    if (info.headers[ii]) |hdr| {
+                        if (hdr.kind == .dense_array and hdr.dtype == dt and hdr.isUnique()) {
+                            reuse_dense = @constCast(@as(*const DenseHeader, @fieldParentPtr("header", hdr)));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        const out = if (reuse_dense) |rd| blk: {
+            heap.retainHeader(&rd.header);
+            break :blk rd;
+        } else try heap.allocDense(dt, n, info.outDimsSlice());
         errdefer heap.releaseHeader(&out.header);
         const dst = out.payloadMut(dt);
 
@@ -399,6 +534,33 @@ inline fn combineReduce(comptime T: type, red: FusedReduce, a: T, b: T) T {
     };
 }
 
+noinline fn evalRangeStoreHalf(
+    comptime T: type,
+    plan: *const FusedPlan,
+    info: *const AnalyzedInputs,
+    contig: *const [max_inputs]?[]const T,
+    consts: *const [max_nodes]T,
+    scalars: *const [max_inputs]T,
+    dst: []u16,
+    is_bf16: bool,
+    start: usize,
+    end: usize,
+) void {
+    var tiles: [max_tile_slots][tile_len]T = undefined;
+    var scratch: [tile_len]T = undefined;
+    var i: usize = start;
+    while (i < end) : (i += tile_len) {
+        const cnt = @min(tile_len, end - i);
+        const root_slice = evalTile(T, plan, info, contig, consts, scalars, &tiles, i, cnt, scratch[0..cnt]);
+        const out_sub = dst[i .. i + cnt];
+        if (is_bf16) {
+            for (root_slice, out_sub) |v, *d| d.* = heap_mod.f32ToBf16(@floatCast(v));
+        } else {
+            for (root_slice, out_sub) |v, *d| d.* = @bitCast(@as(f16, @floatCast(v)));
+        }
+    }
+}
+
 noinline fn evalRangeStore(
     comptime T: type,
     plan: *const FusedPlan,
@@ -410,7 +572,7 @@ noinline fn evalRangeStore(
     start: usize,
     end: usize,
 ) void {
-    var tiles: [max_nodes][tile_len]T = undefined;
+    var tiles: [max_tile_slots][tile_len]T = undefined;
     var i: usize = start;
     while (i < end) : (i += tile_len) {
         const cnt = @min(tile_len, end - i);
@@ -431,8 +593,8 @@ noinline fn evalRangeReduce(
     start: usize,
     end: usize,
 ) T {
-    var tiles: [max_nodes][tile_len]T = undefined;
-    const lanes: usize = if (T == f32) 8 else 4;
+    var tiles: [max_tile_slots][tile_len]T = undefined;
+    const lanes: usize = kernels.simdLanes(T);
     const Vec = @Vector(lanes, T);
     const init_val: T = switch (plan.reduce) {
         .sum => 0,
@@ -492,7 +654,7 @@ noinline fn evalTile(
     contig: *const [max_inputs]?[]const T,
     consts: *const [max_nodes]T,
     scalars: *const [max_inputs]T,
-    tiles: *[max_nodes][tile_len]T,
+    tiles: *[max_tile_slots][tile_len]T,
     offset: usize,
     cnt: usize,
     out_direct: ?[]T,
@@ -503,7 +665,7 @@ noinline fn evalTile(
     var sc_val: [max_nodes]T = undefined;
 
     const root_idx = plan.node_count - 1;
-    const lanes: usize = if (T == f32) 8 else 4;
+    const lanes: usize = kernels.simdLanes(T);
     const Vec = @Vector(lanes, T);
 
     for (0..plan.node_count) |ni| {
@@ -511,7 +673,7 @@ noinline fn evalTile(
         const dst_buf: []T = if (ni == root_idx and out_direct != null)
             out_direct.?
         else
-            tiles[ni][0..cnt];
+            tiles[plan.tile_slots[ni]][0..cnt];
 
         switch (node.op) {
             .const_f64 => {
@@ -673,10 +835,329 @@ noinline fn evalTile(
                     ptrs[ni] = dst_buf;
                 }
             },
+            .cmp_lt, .cmp_gt, .cmp_eq => unreachable,
         }
     }
 
     return ptrs[root_idx];
+}
+
+// ---------------------------------------------------------------------------
+// Fused Multi-Predicate Boolean Filter & Count Engine (`&` / `|` over `<` / `>` / `=`)
+// Evaluates 64 rows (`1 u64` word) at a time with short-circuit `&`/`|` cache-line skipping!
+// ---------------------------------------------------------------------------
+
+const PredInputs = struct {
+    len: usize = 0,
+    is_arr: [max_inputs]bool = @splat(false),
+    dtypes: [max_inputs]DType = @splat(.f64),
+    raw_ptrs: [max_inputs][*]const u8 = undefined,
+    sc_f64: [max_inputs]f64 = @splat(0),
+    sc_i64: [max_inputs]i64 = @splat(0),
+    sc_is_int: [max_inputs]bool = @splat(false),
+};
+
+fn loadPredF64(dt: DType, raw_ptr: [*]const u8, base: usize, cnt: usize, buf: *[64]f64) []const f64 {
+    return switch (dt) {
+        .f64 => @as([*]const f64, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt],
+        .f32 => blk: {
+            for (@as([*]const f32, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt], buf[0..cnt]) |v, *d| d.* = v;
+            break :blk buf[0..cnt];
+        },
+        else => unreachable,
+    };
+}
+
+fn loadPredI64(dt: DType, raw_ptr: [*]const u8, base: usize, cnt: usize, buf: *[64]i64) []const i64 {
+    return switch (dt) {
+        .i64 => @as([*]const i64, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt],
+        .i32 => blk: {
+            for (@as([*]const i32, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt], buf[0..cnt]) |v, *d| d.* = v;
+            break :blk buf[0..cnt];
+        },
+        .i16 => blk: {
+            for (@as([*]const i16, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt], buf[0..cnt]) |v, *d| d.* = v;
+            break :blk buf[0..cnt];
+        },
+        .i8 => blk: {
+            for (@as([*]const i8, @ptrCast(raw_ptr))[base .. base + cnt], buf[0..cnt]) |v, *d| d.* = v;
+            break :blk buf[0..cnt];
+        },
+        else => unreachable,
+    };
+}
+
+noinline fn compareScalarWordDynamic(dt: DType, raw_ptr: [*]const u8, op: kernels.CompareOp, sc_f: f64, sc_i: i64, is_int_sc: bool, base: usize, cnt: usize) u64 {
+    _ = is_int_sc;
+    if (dt.isFloat()) {
+        var buf: [64]f64 = undefined;
+        const sl = loadPredF64(dt, raw_ptr, base, cnt, &buf);
+        return switch (op) {
+            inline else => |cop| kernels.simdCompareScalarWord(f64, cop, sl, sc_f),
+        };
+    }
+    var ibuf: [64]i64 = undefined;
+    const isl = loadPredI64(dt, raw_ptr, base, cnt, &ibuf);
+    return switch (op) {
+        inline else => |cop| kernels.simdCompareScalarWord(i64, cop, isl, sc_i),
+    };
+}
+
+noinline fn compareArrayWordDynamic(dt: DType, lp: [*]const u8, rp: [*]const u8, op: kernels.CompareOp, base: usize, cnt: usize) u64 {
+    if (dt.isFloat()) {
+        var lb: [64]f64 = undefined;
+        var rb: [64]f64 = undefined;
+        const ls = loadPredF64(dt, lp, base, cnt, &lb);
+        const rs = loadPredF64(dt, rp, base, cnt, &rb);
+        return switch (op) {
+            inline else => |cop| kernels.simdCompareWord(f64, cop, ls, rs),
+        };
+    }
+    var lb: [64]i64 = undefined;
+    var rb: [64]i64 = undefined;
+    const ls = loadPredI64(dt, lp, base, cnt, &lb);
+    const rs = loadPredI64(dt, rp, base, cnt, &rb);
+    return switch (op) {
+        inline else => |cop| kernels.simdCompareWord(i64, cop, ls, rs),
+    };
+}
+
+fn evalPredWord(plan: *const FusedPlan, pin: *const PredInputs, ni: u8, wi: usize, cnt: usize) u64 {
+    const full_mask: u64 = if (cnt == 64) std.math.maxInt(u64) else ((@as(u64, 1) << @intCast(cnt)) - 1);
+    const nd = plan.nodes[ni];
+    switch (nd.op) {
+        .min => {
+            const lw = evalPredWord(plan, pin, nd.a, wi, cnt);
+            if (lw == 0) return 0; // Short-circuit: skip RHS loads for all 64 rows!
+            return lw & evalPredWord(plan, pin, nd.b, wi, cnt);
+        },
+        .max => {
+            const lw = evalPredWord(plan, pin, nd.a, wi, cnt);
+            if ((lw & full_mask) == full_mask) return full_mask;
+            return (lw | evalPredWord(plan, pin, nd.b, wi, cnt)) & full_mask;
+        },
+        .input => {
+            const ii = nd.a;
+            if (pin.is_arr[ii]) {
+                const words: [*]const u64 = @ptrCast(@alignCast(pin.raw_ptrs[ii]));
+                return words[wi] & full_mask;
+            }
+            return if (pin.sc_i64[ii] != 0) full_mask else 0;
+        },
+        .cmp_lt, .cmp_gt, .cmp_eq => {
+            const base = wi << 6;
+            const la = plan.nodes[nd.a];
+            const rb = plan.nodes[nd.b];
+            const base_op: kernels.CompareOp = switch (nd.op) {
+                .cmp_lt => .less,
+                .cmp_gt => .more,
+                .cmp_eq => .equal,
+                else => unreachable,
+            };
+            const l_is_arr = la.op == .input and pin.is_arr[la.a];
+            const r_is_arr = rb.op == .input and pin.is_arr[rb.a];
+            if (l_is_arr and r_is_arr) {
+                return compareArrayWordDynamic(pin.dtypes[la.a], pin.raw_ptrs[la.a], pin.raw_ptrs[rb.a], base_op, base, cnt);
+            }
+            if (l_is_arr) {
+                const sc_f: f64 = if (rb.op == .const_f64) plan.consts[rb.a] else pin.sc_f64[rb.a];
+                const sc_i: i64 = if (rb.op == .const_f64) @intFromFloat(plan.consts[rb.a]) else pin.sc_i64[rb.a];
+                const is_i: bool = if (rb.op == .const_f64) ((plan.const_is_int & (@as(u16, 1) << @intCast(rb.a))) != 0) else pin.sc_is_int[rb.a];
+                return compareScalarWordDynamic(pin.dtypes[la.a], pin.raw_ptrs[la.a], base_op, sc_f, sc_i, is_i, base, cnt);
+            }
+            // Scalar on left (`sc < arr` == `arr > sc`)
+            const flipped: kernels.CompareOp = switch (base_op) {
+                .less => .more,
+                .more => .less,
+                .equal => .equal,
+            };
+            const sc_f: f64 = if (la.op == .const_f64) plan.consts[la.a] else pin.sc_f64[la.a];
+            const sc_i: i64 = if (la.op == .const_f64) @intFromFloat(plan.consts[la.a]) else pin.sc_i64[la.a];
+            const is_i: bool = if (la.op == .const_f64) ((plan.const_is_int & (@as(u16, 1) << @intCast(la.a))) != 0) else pin.sc_is_int[la.a];
+            return compareScalarWordDynamic(pin.dtypes[rb.a], pin.raw_ptrs[rb.a], flipped, sc_f, sc_i, is_i, base, cnt);
+        },
+        else => unreachable,
+    }
+}
+
+pub fn execCpuPredFused(
+    heap: *Heap,
+    pool: ?*MorselPool,
+    plan: *const FusedPlan,
+    inputs: []const Value,
+) KError!?Value {
+    if (inputs.len != plan.num_inputs or plan.num_inputs == 0 or plan.node_count == 0) return null;
+
+    var pin = PredInputs{};
+    var has_arr = false;
+    for (inputs, 0..) |v, i| {
+        if (v.isObj()) {
+            const hdr = v.asObj();
+            if (hdr.rank != 1) return null;
+            const dt = hdr.dtype;
+            switch (dt) {
+                .f64, .f32, .i64, .i32, .i16, .i8, .bit => {},
+                else => return null,
+            }
+            const eb: usize = if (dt == .bit) 8 else dt.elemBytes();
+            const ptr: [*]const u8 = if (hdr.kind == .dense_array) blk: {
+                const d: *const DenseHeader = @fieldParentPtr("header", hdr);
+                if (comptime heap_mod.is_gpu_host) {
+                    if (d.header.flags.gpu_dirty) if (heap_mod.gpu_sync_fn) |f| f(d);
+                }
+                break :blk d.rawBytesConst() + heap_mod.dense_payload_offset;
+            } else if (hdr.kind == .strided_view and dt != .bit) blk: {
+                const sv: *const heap_mod.StridedView = @fieldParentPtr("header", hdr);
+                if (!sv.isContiguous()) return null;
+                if (comptime heap_mod.is_gpu_host) {
+                    if (sv.base.header.flags.gpu_dirty) if (heap_mod.gpu_sync_fn) |f| f(sv.base);
+                }
+                break :blk sv.base.rawBytesConst() + heap_mod.dense_payload_offset + sv.elem_offset * eb;
+            } else return null;
+
+            const alen = array_mod.arrayLen(hdr);
+            if (!has_arr) {
+                pin.len = alen;
+                has_arr = true;
+            } else if (alen != pin.len) {
+                return null; // Let fallback report exact K `error.Length`
+            }
+            pin.is_arr[i] = true;
+            pin.dtypes[i] = dt;
+            pin.raw_ptrs[i] = ptr;
+        } else if (v.isInt()) {
+            const iv = v.asInt();
+            if (iv == value_mod.int_null) return null;
+            pin.sc_i64[i] = iv;
+            pin.sc_f64[i] = @floatFromInt(iv);
+            pin.sc_is_int[i] = true;
+        } else if (v.isFloat()) {
+            const fv = v.asFloat();
+            if (!std.math.isFinite(fv)) return null;
+            pin.sc_f64[i] = fv;
+        } else if (v.isBool()) {
+            const bv: i64 = @intFromBool(v.asBool());
+            pin.sc_i64[i] = bv;
+            pin.sc_f64[i] = @floatFromInt(bv);
+            pin.sc_is_int[i] = true;
+        } else return null;
+    }
+    if (!has_arr) return null;
+
+    // Validate every node's operand types (e.g. int array vs out-of-range/float scalar -> fallback)
+    for (plan.nodes[0..plan.node_count]) |nd| {
+        switch (nd.op) {
+            .const_f64 => if (!std.math.isFinite(plan.consts[nd.a])) return null,
+            .input => {},
+            .min, .max => {},
+            .cmp_lt, .cmp_gt, .cmp_eq => {
+                const la = plan.nodes[nd.a];
+                const rb = plan.nodes[nd.b];
+                if ((la.op != .input and la.op != .const_f64) or (rb.op != .input and rb.op != .const_f64)) return null;
+                const l_arr = la.op == .input and pin.is_arr[la.a];
+                const r_arr = rb.op == .input and pin.is_arr[rb.a];
+                if (!l_arr and !r_arr) return null;
+                if (l_arr and r_arr) {
+                    if (pin.dtypes[la.a] != pin.dtypes[rb.a] or pin.dtypes[la.a] == .bit) return null;
+                } else {
+                    const arr_i = if (l_arr) la.a else rb.a;
+                    const sc_nd = if (l_arr) rb else la;
+                    const adt = pin.dtypes[arr_i];
+                    if (adt == .bit) return null;
+                    const sc_f: f64 = if (sc_nd.op == .const_f64) plan.consts[sc_nd.a] else pin.sc_f64[sc_nd.a];
+                    const sc_is_i: bool = if (sc_nd.op == .const_f64) ((plan.const_is_int & (@as(u16, 1) << @intCast(sc_nd.a))) != 0) else pin.sc_is_int[sc_nd.a];
+                    const sc_i: i64 = if (sc_nd.op == .const_f64) (if (sc_is_i) @intFromFloat(sc_f) else 0) else pin.sc_i64[sc_nd.a];
+                    if (adt.isSignedInt()) {
+                        if (!sc_is_i) return null;
+                        const fits = switch (adt) {
+                            .i8 => sc_i >= std.math.minInt(i8) and sc_i <= std.math.maxInt(i8),
+                            .i16 => sc_i >= std.math.minInt(i16) and sc_i <= std.math.maxInt(i16),
+                            .i32 => sc_i >= std.math.minInt(i32) and sc_i <= std.math.maxInt(i32),
+                            .i64 => true,
+                            else => false,
+                        };
+                        if (!fits) return null;
+                    } else if (adt == .f32) {
+                        const is_f32_c = sc_nd.op == .const_f64 and (plan.const_is_f32 & (@as(u16, 1) << @intCast(sc_nd.a))) != 0;
+                        if (!is_f32_c and @as(f64, @as(f32, @floatCast(sc_f))) != sc_f) return null;
+                    }
+                }
+            },
+            else => return null,
+        }
+    }
+    // Any `.input` used directly as a boolean operand (at root or inside `.min`/`.max`) must have `.bit` dtype (or bool scalar)
+    const root_ni: u8 = plan.node_count - 1;
+    if (plan.nodes[root_ni].op == .input) {
+        const ii = plan.nodes[root_ni].a;
+        if (pin.is_arr[ii] and pin.dtypes[ii] != .bit) return null;
+    }
+    for (plan.nodes[0..plan.node_count]) |nd| {
+        if (nd.op == .min or nd.op == .max) {
+            for ([_]u8{ nd.a, nd.b }) |ci| {
+                if (plan.nodes[ci].op == .input) {
+                    const ii = plan.nodes[ci].a;
+                    if (pin.is_arr[ii] and pin.dtypes[ii] != .bit) return null;
+                }
+            }
+        }
+    }
+
+    const n = pin.len;
+    const nwords = DType.bitWordCount(n);
+
+    if (plan.reduce == .none) {
+        const out = try heap.allocDense(.bit, n, null);
+        errdefer heap.releaseHeader(&out.header);
+        const dst_words = out.payloadMut(.bit);
+        if ((comptime morsel_mod.supported) and pool != null and n >= kernels.parallel_min_len) {
+            const Ctx = struct { plan: *const FusedPlan, pin: *const PredInputs, dw: []u64, n: usize, root: u8 };
+            const worker = struct {
+                fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                    for (r.start..r.end) |wi| {
+                        const cnt = @min(@as(usize, 64), c.n - (wi << 6));
+                        c.dw[wi] = evalPredWord(c.plan, c.pin, c.root, wi, cnt);
+                    }
+                }
+            }.run;
+            _ = pool.?.run(nwords, 2048, 8, Ctx{ .plan = plan, .pin = &pin, .dw = dst_words, .n = n, .root = root_ni }, worker);
+        } else {
+            for (0..nwords) |wi| {
+                const cnt = @min(@as(usize, 64), n - (wi << 6));
+                dst_words[wi] = evalPredWord(plan, &pin, root_ni, wi, cnt);
+            }
+        }
+        return Value.obj(&out.header);
+    }
+
+    if (plan.reduce == .sum) {
+        if (n == 0) return Value.inlineInt(0);
+        var total: i64 = 0;
+        if ((comptime morsel_mod.supported) and pool != null and n >= kernels.parallel_min_len) {
+            var partials: [morsel_mod.max_workers]i64 = @splat(0);
+            const Ctx = struct { plan: *const FusedPlan, pin: *const PredInputs, partials: *[morsel_mod.max_workers]i64, n: usize, root: u8 };
+            const worker = struct {
+                fn run(c: Ctx, w: usize, r: morsel_mod.Range) void {
+                    var sub: i64 = 0;
+                    for (r.start..r.end) |wi| {
+                        const cnt = @min(@as(usize, 64), c.n - (wi << 6));
+                        sub += @intCast(@popCount(evalPredWord(c.plan, c.pin, c.root, wi, cnt)));
+                    }
+                    c.partials[w] += sub;
+                }
+            }.run;
+            const used = pool.?.run(nwords, 2048, 8, Ctx{ .plan = plan, .pin = &pin, .partials = &partials, .n = n, .root = root_ni }, worker);
+            for (partials[0..used]) |pv| total += pv;
+        } else {
+            for (0..nwords) |wi| {
+                const cnt = @min(@as(usize, 64), n - (wi << 6));
+                total += @intCast(@popCount(evalPredWord(plan, &pin, root_ni, wi, cnt)));
+            }
+        }
+        return try heap.intValue(total);
+    }
+
+    return null;
 }
 
 inline fn applyBinScalar(comptime T: type, op: FusedOp, a: T, b: T) T {
@@ -742,6 +1223,7 @@ fn evalScalarOracle(
             .add, .sub, .mul, .div, .min, .max, .fill => applyBinScalar(T, node.op, vals[node.a], vals[node.b]),
             .neg => -vals[node.a],
             .exp, .log, .sin, .cos, .tanh, .sqrt => applyUnaryScalar(T, node.op, vals[node.a]),
+            .cmp_lt, .cmp_gt, .cmp_eq => unreachable,
         };
     }
     return vals[plan.node_count - 1];
@@ -902,6 +1384,8 @@ test "fused scalar^expr fill handles NaN, Inf, -0.0, integer 0N fallback, and li
             "a:1.0 0n 0w -0w; b:0.0 1.0 0.0 0.0; r:5.0^(a+b); (1.0=r[0])&(5.0=r[1])&(0w=r[2])&(-0w=r[3])",
             "a:1.0 0n 3.0; b:1.0 1.0 1.0; r:0n^(a+b); (2.0=r[0])&(^r[1])&(4.0=r[2])",
             "a:0.0 0n; b:-0.0 1.0; r:5.0^(a*b); (0.0=r[0])&(5.0=r[1])",
+            // f16 and bf16 inputs fuse directly in L1 f32 SIMD tiles with zero intermediate allocations:
+            "xh:`f16$1.0 2.0 3.0 4.0; xb:`bf16$2.0 4.0 6.0 8.0; 29.0 = +/((xh*0.5)+xb)+1.0",
         };
         for (checks) |expr| {
             const r = try s.eval(expr);

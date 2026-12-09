@@ -69,7 +69,7 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
         args_list.appendAssumeCapacity(std.mem.span(argv[ai]));
     }
 
-    var workers: usize = 0;
+    var workers: usize = kiwi.morsel.defaultWorkerCount();
     var gpu_mode: kiwi.GpuMode = .off;
     var exprs: std.ArrayListUnmanaged([]const u8) = .empty;
     defer exprs.deinit(alloc);
@@ -83,7 +83,13 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
             try exprs.append(alloc, args_list.items[i]);
         } else if (std.mem.eql(u8, a, "--workers") and i + 1 < args_list.items.len) {
             i += 1;
-            workers = std.fmt.parseInt(usize, args_list.items[i], 10) catch 0;
+            const w_arg = args_list.items[i];
+            if (std.mem.eql(u8, w_arg, "auto")) {
+                workers = kiwi.morsel.defaultWorkerCount();
+            } else {
+                const parsed = std.fmt.parseInt(usize, w_arg, 10) catch 0;
+                workers = if (parsed <= 1) 0 else parsed;
+            }
         } else if (std.mem.eql(u8, a, "--gpu")) {
             gpu_mode = .metal;
         } else if (std.mem.eql(u8, a, "--device") and i + 1 < args_list.items.len) {

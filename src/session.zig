@@ -15,6 +15,7 @@ const table_mod = @import("table.zig");
 const render_mod = @import("render.zig");
 const ipc_mod = @import("ipc.zig");
 const parquet_mod = @import("parquet.zig");
+const safetensors_mod = @import("safetensors.zig");
 const join_mod = @import("join.zig");
 const accounting = @import("accounting_allocator.zig");
 
@@ -126,6 +127,7 @@ pub const Session = struct {
             @ptrCast(&nativeSqrt),
         };
         try self.registerNative("matmul", nativeMatmul, null, 2);
+        try self.registerNative("ema", nativeEma, null, 2);
         try self.registerNative("reshape", nativeReshape, null, 2);
         try self.registerNative("date", nativeCivilDate, null, 3);
         try self.registerNative("fromcsv", nativeFromCsv, null, 1);
@@ -135,17 +137,20 @@ pub const Session = struct {
         try self.registerNative("fromipc", nativeFromIpc, @ptrCast(self), 1);
         try self.registerNative("toipc", nativeToIpc, @ptrCast(self), 1);
         try self.registerNative("fromparquet", nativeFromParquet, @ptrCast(self), 1);
+        try self.registerNative("fromsafetensors", nativeFromSafetensors, @ptrCast(self), 1);
         try self.registerNative("lj", nativeLeftJoin, @ptrCast(self), 3);
         try self.registerNative("ij", nativeInnerJoin, @ptrCast(self), 3);
         try self.registerNative("aj", nativeAsofJoin, @ptrCast(self), 3);
         try self.registerNative("wj", nativeWindowJoin, @ptrCast(self), 4);
         try self.registerNative("wj1", nativeWindowJoin1, @ptrCast(self), 4);
         try self.registerNative("gb", nativeGroupBy, @ptrCast(self), 3);
+        self.vm.default_gb_fn = @ptrCast(&nativeGroupBy);
         if (comptime builtin.os.tag != .freestanding) {
             try self.registerNative("read", nativeRead, null, 1);
             try self.registerNative("write", nativeWrite, null, 2);
             try self.registerNative("readparquet", nativeReadParquet, @ptrCast(self), 1);
             try self.registerNative("pqmeta", nativePqMeta, @ptrCast(self), 1);
+            try self.registerNative("readsafetensors", nativeReadSafetensors, @ptrCast(self), 1);
         }
     }
 };
@@ -720,16 +725,22 @@ fn nativeFromCsv(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
                 vslots[c] = col;
             },
             .empty, .str => {
-                const col = try array_mod.initDense(heap, .val, nrows);
-                errdefer heap.release(col);
-                const dst = @as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.val);
-                @memset(dst, Value.nil());
+                var str_bytes: std.ArrayListUnmanaged(u8) = .empty;
+                defer str_bytes.deinit(alloc);
+                const offs = try alloc.alloc(u32, nrows + 1);
+                defer alloc.free(offs);
+                offs[0] = 0;
                 for (0..nrows) |r| {
                     const sp = all_cells.items[r * ncols + c];
                     const field = try unescapeCsvField(alloc, text[sp.start..sp.end], sp.quoted, &scratch);
-                    dst[r] = try array_mod.fromSlice(heap, .u8, field);
+                    try str_bytes.appendSlice(alloc, field);
+                    if (str_bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+                    offs[r + 1] = @intCast(str_bytes.items.len);
                 }
-                vslots[c] = col;
+                const sa = try heap.allocStringArray(nrows, str_bytes.items.len);
+                if (nrows > 0) @memcpy(sa.offsets, offs);
+                if (str_bytes.items.len > 0) @memcpy(sa.bytes, str_bytes.items);
+                vslots[c] = Value.obj(&sa.header);
             },
         }
     }
@@ -813,7 +824,13 @@ fn nativeToCsv(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     for (0..nrows) |r| {
         for (0..ncols) |c| {
             if (c > 0) try out.append(alloc, ',');
-            const cell = try array_mod.getElement(heap, cols[c].asObj(), r);
+            const col_hdr = cols[c].asObj();
+            if (col_hdr.kind == .string_array) {
+                const sa: *const heap_mod.StringArray = @fieldParentPtr("header", col_hdr);
+                try writeCsvField(alloc, &out, sa.sliceAt(r));
+                continue;
+            }
+            const cell = try array_mod.getElement(heap, col_hdr, r);
             defer heap.release(cell);
             switch (cell.tag()) {
                 .nil => {},
@@ -1074,19 +1091,68 @@ noinline fn extractPaths(
     return error.Type;
 }
 
+const ExtractedSymSpec = struct {
+    spec: parquet_mod.SymSpec = .{},
+    owned_slice: ?[]const []const u8 = null,
+};
+
+fn extractSymSpec(
+    alloc: std.mem.Allocator,
+    vm: *Vm,
+    v: Value,
+    owned_bufs: *std.ArrayListUnmanaged([]u8),
+) KError!ExtractedSymSpec {
+    if (v.isNil()) return .{};
+    if (v.isBool()) return .{ .spec = .{ .all = v.asBool() } };
+    if (v.isSym() and std.mem.eql(u8, vm.symbols.nameOf(v.asSym()), "all")) {
+        return .{ .spec = .{ .all = true } };
+    }
+    if (table_mod.isArray(v) and v.asObj().dtype == .val and array_mod.arrayLen(v.asObj()) == 0) {
+        return .{};
+    }
+    const cols = try extractColNames(alloc, vm, v, owned_bufs);
+    return .{ .spec = .{ .cols = cols }, .owned_slice = cols };
+}
+
 /// Pure-Zig zero-dep Apache Parquet reader:
 /// - `fromparquet bytes` -> all columns
 /// - `fromparquet[cols; bytes]` -> projected columns only (`cols` = symbol/syms/string/strings or `()` for all)
 /// - `fromparquet[cols; bytes; preds]` -> projected columns + row-group pruning
+/// - `fromparquet[cols; bytes; preds; sym_cols]` -> opt-in `.sym` interning for string columns (`1b`/`\`all` or col names)
+noinline fn extractRgFilter(alloc: std.mem.Allocator, heap: *Heap, arg: Value) KError!?[]usize {
+    if (arg.isNil()) return null;
+    if (arg.isInt()) {
+        const iv = arg.asInt();
+        if (iv < 0) return error.Domain;
+        const out = try alloc.alloc(usize, 1);
+        out[0] = @intCast(iv);
+        return out;
+    }
+    if (!table_mod.isArray(arg)) return error.Type;
+    const hdr = arg.asObj();
+    const len = array_mod.arrayLen(hdr);
+    if (hdr.dtype == .val and len == 0) return null; // `()` means all row groups
+    if (!hdr.dtype.isSignedInt() or hdr.rank != 1) return error.Type;
+    const out = try alloc.alloc(usize, len);
+    errdefer alloc.free(out);
+    for (0..len) |i| {
+        const ev = try array_mod.getElement(heap, hdr, i);
+        const iv = ev.asInt();
+        if (iv < 0) return error.Domain;
+        out[i] = @intCast(iv);
+    }
+    return out;
+}
+
 fn nativeFromParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
     if (args.len == 1) {
         if (!table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
         const dense = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
         defer vm.heap.releaseHeader(&dense.header);
-        return @call(.never_inline, parquet_mod.decodeParquet, .{ sess, dense.payloadConst(.u8), null, &.{} });
+        return @call(.never_inline, parquet_mod.decodeParquet, .{ sess, dense.payloadConst(.u8), null, &.{}, parquet_mod.SymSpec{} });
     }
-    if (args.len == 2 or args.len == 3) {
+    if (args.len >= 2 and args.len <= 5) {
         if (!table_mod.isArray(args[1]) or args[1].asObj().dtype != .u8) return error.Type;
         var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
         defer {
@@ -1104,15 +1170,27 @@ fn nativeFromParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
             try extractColNames(vm.allocator, vm, args[0], &owned_bufs);
         defer if (cols_opt) |c| vm.allocator.free(c);
 
-        const preds = if (args.len == 3)
+        const preds = if (args.len >= 3 and !(args[2].isNil() or (table_mod.isArray(args[2]) and args[2].asObj().dtype == .val and array_mod.arrayLen(args[2].asObj()) == 0)))
             try extractPredicates(vm.allocator, vm, args[2], &owned_bufs, &owned_vals)
         else
             try vm.allocator.alloc(parquet_mod.Predicate, 0);
         defer vm.allocator.free(preds);
 
+        const sym_res: ExtractedSymSpec = if (args.len >= 4)
+            try extractSymSpec(vm.allocator, vm, args[3], &owned_bufs)
+        else
+            .{};
+        defer if (sym_res.owned_slice) |s| vm.allocator.free(s);
+
+        const rgs_opt: ?[]usize = if (args.len == 5)
+            try extractRgFilter(vm.allocator, vm.heap, args[4])
+        else
+            null;
+        defer if (rgs_opt) |r| vm.allocator.free(r);
+
         const dense = try array_mod.ensureDense(vm.heap, @constCast(args[1].asObj()));
         defer vm.heap.releaseHeader(&dense.header);
-        return @call(.never_inline, parquet_mod.decodeParquet, .{ sess, dense.payloadConst(.u8), cols_opt, preds });
+        return @call(.never_inline, parquet_mod.decodeParquetWindow, .{ sess, dense.payloadConst(.u8), cols_opt, preds, sym_res.spec, rgs_opt });
     }
     return error.Arity;
 }
@@ -1121,10 +1199,12 @@ fn nativeFromParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
 /// - `readparquet["path"]` / `readparquet["dir/*.parquet"]` / `readparquet[("a.pq";"b.pq")]` -> all columns
 /// - `readparquet[path; cols]` -> projected columns only (`cols` = `()` for all)
 /// - `readparquet[path; cols; preds]` -> projected columns + row-group statistics pruning before `pread`
+/// - `readparquet[path; cols; preds; sym_cols]` -> opt-in `.sym` interning for string columns (`1b`/`\`all` or col names)
+/// - `readparquet[path; cols; preds; sym_cols; rgs]` -> global surviving row-group window (scalar int or int vector/range)
 fn nativeReadParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
     const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
-    if (args.len < 1 or args.len > 3) return error.Arity;
+    if (args.len < 1 or args.len > 5) return error.Arity;
 
     var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -1146,13 +1226,594 @@ fn nativeReadParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
         null;
     defer if (cols_opt) |c| vm.allocator.free(c);
 
-    const preds = if (args.len == 3)
+    const preds = if (args.len >= 3 and !(args[2].isNil() or (table_mod.isArray(args[2]) and args[2].asObj().dtype == .val and array_mod.arrayLen(args[2].asObj()) == 0)))
         try extractPredicates(vm.allocator, vm, args[2], &owned_bufs, &owned_vals)
     else
         try vm.allocator.alloc(parquet_mod.Predicate, 0);
     defer vm.allocator.free(preds);
 
-    return @call(.never_inline, parquet_mod.decodeParquetFiles, .{ sess, paths, cols_opt, preds });
+    const sym_res: ExtractedSymSpec = if (args.len >= 4)
+        try extractSymSpec(vm.allocator, vm, args[3], &owned_bufs)
+    else
+        .{};
+    defer if (sym_res.owned_slice) |s| vm.allocator.free(s);
+
+    const rgs_opt: ?[]usize = if (args.len == 5)
+        try extractRgFilter(vm.allocator, vm.heap, args[4])
+    else
+        null;
+    defer if (rgs_opt) |r| vm.allocator.free(r);
+
+    return @call(.never_inline, parquet_mod.decodeParquetFiles, .{ sess, paths, cols_opt, preds, sym_res.spec, rgs_opt });
+}
+
+/// Vectorized, parallel-prefix, and per-group streaming Exponential Moving Average (`ema`):
+/// - `ema[alpha; x]` (1D numeric vector): 2-pass parallel-prefix linear recurrence across `MorselPool`
+///   with clean null (`0n`/`0N`) carry-forward and early underflow termination.
+/// - `ema[alpha; M]` (2D `[S, T]` numeric matrix): runs `S` row EWMAs in parallel across `MorselPool`.
+/// - `ema[alpha; g; x]` (3-arg partitioned streaming EWMA): computes per-group EWMA over interleaved
+///   rows (e.g. `ema[0.05; t[`sym]; t[`px]]`) in one $O(N)$ pass with zero group materialization!
+noinline fn nativeEma(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (args.len != 2 and args.len != 3) return error.Arity;
+    const alpha: f64 = if (args[0].isFloat())
+        args[0].asFloat()
+    else if (args[0].isInt() and args[0].asInt() != value_mod.int_null)
+        @floatFromInt(args[0].asInt())
+    else
+        return error.Type;
+    if (std.math.isNan(alpha) or !std.math.isFinite(alpha)) return error.Domain;
+
+    if (args.len == 3) return evalPartitionedEma(vm, alpha, args[1], args[2]);
+
+    const x_val = args[1];
+    if (!table_mod.isArray(x_val)) return error.Type;
+    const xh = x_val.asObj();
+    if (!xh.dtype.isNumeric()) return error.Type;
+    if (xh.rank > 2) return error.Rank;
+
+    const use_f32 = (xh.dtype == .f32 or xh.dtype == .f16 or xh.dtype == .bf16);
+    var s_buf: [1]usize = undefined;
+    const dims = array_mod.arrayDims(xh, &s_buf);
+    const total = array_mod.arrayLen(xh);
+    const shape_opt: ?[]const usize = if (xh.rank == 2) dims else null;
+    const out_dt: heap_mod.DType = if (use_f32) .f32 else .f64;
+    const out = try vm.heap.allocDense(out_dt, total, shape_opt);
+    errdefer vm.heap.releaseHeader(&out.header);
+    if (total == 0) return Value.obj(&out.header);
+
+    const xd = try array_mod.ensureDense(vm.heap, @constCast(xh));
+    defer vm.heap.releaseHeader(&xd.header);
+    if (comptime heap_mod.is_gpu_host) {
+        if (xd.header.flags.gpu_dirty) {
+            if (heap_mod.gpu_sync_fn) |f| f(xd);
+        }
+    }
+
+    try runEmaDense(vm.pool, alpha, xd, out, use_f32, if (xh.rank == 2) dims[0] else 1, if (xh.rank == 2) dims[1] else total);
+    return Value.obj(&out.header);
+}
+
+noinline fn readDenseElemAsF64(d: *const DenseHeader, idx: usize) f64 {
+    return switch (d.header.dtype) {
+        .bit => if (array_mod.bitGet(d.payloadConst(.bit), idx)) 1.0 else 0.0,
+        .i8 => @floatFromInt(d.payloadConst(.i8)[idx]),
+        .i16 => @floatFromInt(d.payloadConst(.i16)[idx]),
+        .i32 => @floatFromInt(d.payloadConst(.i32)[idx]),
+        .i64 => blk: {
+            const v = d.payloadConst(.i64)[idx];
+            break :blk if (v == value_mod.int_null) std.math.nan(f64) else @floatFromInt(v);
+        },
+        .f16 => @floatCast(d.payloadConst(.f16)[idx]),
+        .bf16 => @floatCast(heap_mod.bf16ToF32(d.payloadConst(.bf16)[idx])),
+        .f32 => @floatCast(d.payloadConst(.f32)[idx]),
+        .f64 => d.payloadConst(.f64)[idx],
+        else => unreachable,
+    };
+}
+
+inline fn writeEmaOut(out_d: *DenseHeader, use_f32: bool, idx: usize, v: f64) void {
+    if (use_f32) out_d.payloadMut(.f32)[idx] = @floatCast(v) else out_d.payloadMut(.f64)[idx] = v;
+}
+
+inline fn readEmaOut(out_d: *const DenseHeader, use_f32: bool, idx: usize) f64 {
+    return if (use_f32) @as(f64, out_d.payloadConst(.f32)[idx]) else out_d.payloadConst(.f64)[idx];
+}
+
+noinline fn emaSerialRow(alpha: f64, src_d: *const DenseHeader, out_d: *DenseHeader, use_f32: bool, offset: usize, len: usize) void {
+    const b: f64 = 1.0 - alpha;
+    if (!use_f32 and src_d.header.dtype == .f64) {
+        const src = src_d.payloadConst(.f64)[offset .. offset + len];
+        const out = out_d.payloadMut(.f64)[offset .. offset + len];
+        var acc: f64 = std.math.nan(f64);
+        var started = false;
+        for (src, out) |x, *o| {
+            if (!std.math.isNan(x)) {
+                acc = if (started) @mulAdd(f64, alpha, x, b * acc) else blk: {
+                    started = true;
+                    break :blk x;
+                };
+            }
+            o.* = acc;
+        }
+        return;
+    }
+    if (use_f32 and src_d.header.dtype == .f32) {
+        const src = src_d.payloadConst(.f32)[offset .. offset + len];
+        const out = out_d.payloadMut(.f32)[offset .. offset + len];
+        var acc: f64 = std.math.nan(f64);
+        var started = false;
+        for (src, out) |x32, *o| {
+            const x: f64 = x32;
+            if (!std.math.isNan(x)) {
+                acc = if (started) @mulAdd(f64, alpha, x, b * acc) else blk: {
+                    started = true;
+                    break :blk x;
+                };
+            }
+            o.* = @floatCast(acc);
+        }
+        return;
+    }
+    var acc: f64 = std.math.nan(f64);
+    var started = false;
+    for (0..len) |i| {
+        const x = readDenseElemAsF64(src_d, offset + i);
+        if (!std.math.isNan(x)) {
+            acc = if (started) @mulAdd(f64, alpha, x, b * acc) else blk: {
+                started = true;
+                break :blk x;
+            };
+        }
+        writeEmaOut(out_d, use_f32, offset + i, acc);
+    }
+}
+
+noinline fn runEmaDense(
+    pool: ?*MorselPool,
+    alpha: f64,
+    src_d: *const DenseHeader,
+    out_d: *DenseHeader,
+    use_f32: bool,
+    rows: usize,
+    cols: usize,
+) KError!void {
+    if (cols == 0 or rows == 0) return;
+    if (rows >= 2) {
+        if ((comptime morsel_mod.supported) and pool != null and rows * cols >= 65_536) {
+            const Ctx = struct { alpha: f64, src_d: *const DenseHeader, out_d: *DenseHeader, use_f32: bool, cols: usize };
+            const worker = struct {
+                fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                    for (r.start..r.end) |row| emaSerialRow(c.alpha, c.src_d, c.out_d, c.use_f32, row * c.cols, c.cols);
+                }
+            }.run;
+            _ = pool.?.run(rows, 1, 8, Ctx{ .alpha = alpha, .src_d = src_d, .out_d = out_d, .use_f32 = use_f32, .cols = cols }, worker);
+            return;
+        }
+        for (0..rows) |row| emaSerialRow(alpha, src_d, out_d, use_f32, row * cols, cols);
+        return;
+    }
+
+    // 1D parallel-prefix linear recurrence solver across MorselPool (`cols >= 262_144`, `0 < alpha < 1`)
+    if ((comptime morsel_mod.supported) and pool != null and cols >= 262_144 and alpha > 0.0 and alpha < 1.0) {
+        const p = pool.?;
+        const num_chunks: usize = @min(@as(usize, 16), @max(@as(usize, 2), (p.bg_count + 1) * 2));
+        const chunk_sz: usize = (cols + num_chunks - 1) / num_chunks;
+        const actual_chunks: usize = (cols + chunk_sz - 1) / chunk_sz;
+
+        const ChunkSummary = struct {
+            first_idx: usize = std.math.maxInt(usize),
+            first_x: f64 = 0.0,
+            valid_count: usize = 0,
+            end_u: f64 = 0.0,
+            has_null: bool = false,
+            in_have_prior: bool = false,
+            in_carry: f64 = std.math.nan(f64),
+        };
+        var summaries: [16]ChunkSummary = @splat(.{});
+        const b: f64 = 1.0 - alpha;
+
+        const PassCtx = struct {
+            alpha: f64,
+            b: f64,
+            src_d: *const DenseHeader,
+            out_d: *DenseHeader,
+            use_f32: bool,
+            cols: usize,
+            chunk_sz: usize,
+            summaries: *[16]ChunkSummary,
+        };
+        const pctx = PassCtx{
+            .alpha = alpha,
+            .b = b,
+            .src_d = src_d,
+            .out_d = out_d,
+            .use_f32 = use_f32,
+            .cols = cols,
+            .chunk_sz = chunk_sz,
+            .summaries = &summaries,
+        };
+
+        const pass1 = struct {
+            fn run(c: PassCtx, _: usize, r: morsel_mod.Range) void {
+                for (r.start..r.end) |ci| {
+                    const s = ci * c.chunk_sz;
+                    const e = @min(s + c.chunk_sz, c.cols);
+                    var sum = ChunkSummary{};
+                    var u: f64 = 0.0;
+                    if (!c.use_f32 and c.src_d.header.dtype == .f64) {
+                        const src = c.src_d.payloadConst(.f64);
+                        const dst = c.out_d.payloadMut(.f64);
+                        for (s..e) |i| {
+                            const x = src[i];
+                            if (!std.math.isNan(x)) {
+                                if (sum.valid_count == 0) {
+                                    sum.first_idx = i;
+                                    sum.first_x = x;
+                                }
+                                u = @mulAdd(f64, c.alpha, x, c.b * u);
+                                sum.valid_count += 1;
+                                dst[i] = u;
+                            } else {
+                                sum.has_null = true;
+                                dst[i] = if (sum.valid_count == 0) std.math.nan(f64) else u;
+                            }
+                        }
+                    } else if (c.use_f32 and c.src_d.header.dtype == .f32) {
+                        const src = c.src_d.payloadConst(.f32);
+                        const dst = c.out_d.payloadMut(.f32);
+                        for (s..e) |i| {
+                            const x: f64 = src[i];
+                            if (!std.math.isNan(x)) {
+                                if (sum.valid_count == 0) {
+                                    sum.first_idx = i;
+                                    sum.first_x = x;
+                                }
+                                u = @mulAdd(f64, c.alpha, x, c.b * u);
+                                sum.valid_count += 1;
+                                dst[i] = @floatCast(u);
+                            } else {
+                                sum.has_null = true;
+                                dst[i] = if (sum.valid_count == 0) std.math.nan(f32) else @floatCast(u);
+                            }
+                        }
+                    } else {
+                        for (s..e) |i| {
+                            const x = readDenseElemAsF64(c.src_d, i);
+                            if (!std.math.isNan(x)) {
+                                if (sum.valid_count == 0) {
+                                    sum.first_idx = i;
+                                    sum.first_x = x;
+                                }
+                                u = @mulAdd(f64, c.alpha, x, c.b * u);
+                                sum.valid_count += 1;
+                                writeEmaOut(c.out_d, c.use_f32, i, u);
+                            } else {
+                                sum.has_null = true;
+                                writeEmaOut(c.out_d, c.use_f32, i, if (sum.valid_count == 0) std.math.nan(f64) else u);
+                            }
+                        }
+                    }
+                    sum.end_u = u;
+                    c.summaries[ci] = sum;
+                }
+            }
+        }.run;
+        _ = p.run(actual_chunks, 1, 8, pctx, pass1);
+
+        var have_prior = false;
+        var carry: f64 = std.math.nan(f64);
+        for (0..actual_chunks) |ci| {
+            summaries[ci].in_have_prior = have_prior;
+            summaries[ci].in_carry = carry;
+            if (summaries[ci].valid_count > 0) {
+                const base_c = if (have_prior) carry else summaries[ci].first_x;
+                carry = summaries[ci].end_u + base_c * std.math.pow(f64, b, @floatFromInt(summaries[ci].valid_count));
+                have_prior = true;
+            }
+        }
+
+        const pass2 = struct {
+            fn run(c: PassCtx, _: usize, r: morsel_mod.Range) void {
+                for (r.start..r.end) |ci| {
+                    const sum = c.summaries[ci];
+                    if (!sum.in_have_prior and sum.valid_count == 0) continue;
+                    const s = ci * c.chunk_sz;
+                    const e = @min(s + c.chunk_sz, c.cols);
+                    if (!sum.has_null) {
+                        var c_val: f64 = if (sum.in_have_prior) sum.in_carry else sum.first_x;
+                        var decay: f64 = 1.0;
+                        for (s..e) |i| {
+                            c_val *= c.b;
+                            decay *= c.b;
+                            const u_val = readEmaOut(c.out_d, c.use_f32, i);
+                            writeEmaOut(c.out_d, c.use_f32, i, u_val + c_val);
+                            if (decay <= 1e-17 and @abs(c_val) <= 1e-17 * @abs(u_val)) break;
+                        }
+                    } else {
+                        if (sum.in_have_prior) {
+                            const lead_end = @min(sum.first_idx, e);
+                            for (s..lead_end) |i| writeEmaOut(c.out_d, c.use_f32, i, sum.in_carry);
+                        }
+                        if (sum.valid_count > 0) {
+                            var c_val: f64 = if (sum.in_have_prior) sum.in_carry else sum.first_x;
+                            for (sum.first_idx..e) |i| {
+                                const x = readDenseElemAsF64(c.src_d, i);
+                                if (!std.math.isNan(x)) c_val *= c.b;
+                                writeEmaOut(c.out_d, c.use_f32, i, readEmaOut(c.out_d, c.use_f32, i) + c_val);
+                            }
+                        }
+                    }
+                }
+            }
+        }.run;
+        _ = p.run(actual_chunks, 1, 8, pctx, pass2);
+        return;
+    }
+
+    emaSerialRow(alpha, src_d, out_d, use_f32, 0, cols);
+}
+
+noinline fn evalPartitionedEma(vm: *Vm, alpha: f64, g_val: Value, x_val: Value) KError!Value {
+    if (!table_mod.isArray(g_val) or !table_mod.isArray(x_val)) return error.Type;
+    const gh = g_val.asObj();
+    const xh = x_val.asObj();
+    if (gh.rank != 1 or xh.rank != 1) return error.Rank;
+    if (!xh.dtype.isNumeric()) return error.Type;
+    const n = array_mod.arrayLen(xh);
+    if (array_mod.arrayLen(gh) != n) return error.Length;
+
+    const use_f32 = (xh.dtype == .f32 or xh.dtype == .f16 or xh.dtype == .bf16);
+    const out_dt: heap_mod.DType = if (use_f32) .f32 else .f64;
+    const out = try vm.heap.allocDense(out_dt, n, null);
+    errdefer vm.heap.releaseHeader(&out.header);
+    if (n == 0) return Value.obj(&out.header);
+
+    var gd_owned: ?*DenseHeader = null;
+    defer if (gd_owned) |d| vm.heap.releaseHeader(&d.header);
+    const gh_eff: *const heap_mod.ObjHeader = if (gh.kind == .string_array) gh else blk: {
+        const gd = try array_mod.ensureDense(vm.heap, @constCast(gh));
+        gd_owned = gd;
+        break :blk &gd.header;
+    };
+    const xd = try array_mod.ensureDense(vm.heap, @constCast(xh));
+    defer vm.heap.releaseHeader(&xd.header);
+    if (comptime heap_mod.is_gpu_host) {
+        if (xd.header.flags.gpu_dirty) {
+            if (heap_mod.gpu_sync_fn) |f| f(xd);
+        }
+    }
+
+    try runPartitionedEma(vm.allocator, alpha, gh_eff, xd, out, use_f32, n);
+    return Value.obj(&out.header);
+}
+
+noinline fn readGroupIntKey(gd: *const DenseHeader, i: usize) i64 {
+    return switch (gd.header.dtype) {
+        .i8 => gd.payloadConst(.i8)[i],
+        .i16 => gd.payloadConst(.i16)[i],
+        .i32 => gd.payloadConst(.i32)[i],
+        .i64 => gd.payloadConst(.i64)[i],
+        else => unreachable,
+    };
+}
+
+noinline fn runPartitionedEma(
+    alloc: std.mem.Allocator,
+    alpha: f64,
+    gh: *const heap_mod.ObjHeader,
+    xd: *const DenseHeader,
+    out_d: *DenseHeader,
+    use_f32: bool,
+    n: usize,
+) KError!void {
+    const b: f64 = 1.0 - alpha;
+
+    if (gh.kind == .string_array) {
+        const sa: *const heap_mod.StringArray = @fieldParentPtr("header", gh);
+        const cap = std.math.ceilPowerOfTwo(usize, @max(@as(usize, 16), n * 2)) catch return error.OutOfMemory;
+        const mask = cap - 1;
+        const skeys = alloc.alloc([]const u8, cap) catch return error.OutOfMemory;
+        defer alloc.free(skeys);
+        const used = alloc.alloc(bool, cap) catch return error.OutOfMemory;
+        defer alloc.free(used);
+        @memset(used, false);
+        const vals = alloc.alloc(f64, cap) catch return error.OutOfMemory;
+        defer alloc.free(vals);
+        for (0..n) |i| {
+            const sbytes = sa.sliceAt(i);
+            const h = std.hash.Wyhash.hash(0, sbytes);
+            var idx = @as(usize, @truncate(h)) & mask;
+            while (used[idx] and !std.mem.eql(u8, skeys[idx], sbytes)) idx = (idx + 1) & mask;
+            if (!used[idx]) {
+                used[idx] = true;
+                skeys[idx] = sbytes;
+                vals[idx] = std.math.nan(f64);
+            }
+            const x = readDenseElemAsF64(xd, i);
+            if (!std.math.isNan(x)) vals[idx] = if (std.math.isNan(vals[idx])) x else @mulAdd(f64, alpha, x, b * vals[idx]);
+            writeEmaOut(out_d, use_f32, i, vals[idx]);
+        }
+        return;
+    }
+
+    const gd: *const DenseHeader = @fieldParentPtr("header", gh);
+
+    // Fast L2-resident direct array path for `.sym` and bounded-span integer group keys (`span <= 262_144`)
+    if (gd.header.dtype == .sym) {
+        const syms = gd.payloadConst(.sym);
+        var max_id: u32 = 0;
+        for (syms) |s| max_id = @max(max_id, s);
+        if (max_id < 262_144) {
+            const state = alloc.alloc(f64, @as(usize, max_id) + 1) catch return error.OutOfMemory;
+            defer alloc.free(state);
+            @memset(state, std.math.nan(f64));
+            if (!use_f32 and xd.header.dtype == .f64) {
+                const xs = xd.payloadConst(.f64);
+                const dst = out_d.payloadMut(.f64);
+                for (0..n) |i| {
+                    const slot = &state[syms[i]];
+                    const x = xs[i];
+                    if (!std.math.isNan(x)) slot.* = if (std.math.isNan(slot.*)) x else @mulAdd(f64, alpha, x, b * slot.*);
+                    dst[i] = slot.*;
+                }
+            } else {
+                for (0..n) |i| {
+                    const slot = &state[syms[i]];
+                    const x = readDenseElemAsF64(xd, i);
+                    if (!std.math.isNan(x)) slot.* = if (std.math.isNan(slot.*)) x else @mulAdd(f64, alpha, x, b * slot.*);
+                    writeEmaOut(out_d, use_f32, i, slot.*);
+                }
+            }
+            return;
+        }
+    } else if (gd.header.dtype.isSignedInt()) {
+        var min_k: i64 = std.math.maxInt(i64);
+        var max_k: i64 = std.math.minInt(i64);
+        var any_valid = false;
+        for (0..n) |i| {
+            const k = readGroupIntKey(gd, i);
+            if (gd.header.dtype == .i64 and k == value_mod.int_null) continue;
+            any_valid = true;
+            min_k = @min(min_k, k);
+            max_k = @max(max_k, k);
+        }
+        if (!any_valid) {
+            for (0..n) |i| writeEmaOut(out_d, use_f32, i, std.math.nan(f64));
+            return;
+        }
+        const span_u128: u128 = @intCast(@as(i128, max_k) - @as(i128, min_k) + 1);
+        if (span_u128 <= 262_144) {
+            const span: usize = @intCast(span_u128);
+            var null_state: f64 = std.math.nan(f64);
+            const state = alloc.alloc(f64, span) catch return error.OutOfMemory;
+            defer alloc.free(state);
+            @memset(state, std.math.nan(f64));
+            for (0..n) |i| {
+                const k = readGroupIntKey(gd, i);
+                const slot: *f64 = if (gd.header.dtype == .i64 and k == value_mod.int_null)
+                    &null_state
+                else
+                    &state[@intCast(k - min_k)];
+                const x = readDenseElemAsF64(xd, i);
+                if (!std.math.isNan(x)) slot.* = if (std.math.isNan(slot.*)) x else @mulAdd(f64, alpha, x, b * slot.*);
+                writeEmaOut(out_d, use_f32, i, slot.*);
+            }
+            return;
+        }
+    }
+
+    if (gd.header.dtype == .sym or gd.header.dtype.isSignedInt()) {
+        const cap = std.math.ceilPowerOfTwo(usize, @max(@as(usize, 16), n * 2)) catch return error.OutOfMemory;
+        const mask = cap - 1;
+        const keys = alloc.alloc(u64, cap) catch return error.OutOfMemory;
+        defer alloc.free(keys);
+        const used = alloc.alloc(bool, cap) catch return error.OutOfMemory;
+        defer alloc.free(used);
+        @memset(used, false);
+        const vals = alloc.alloc(f64, cap) catch return error.OutOfMemory;
+        defer alloc.free(vals);
+        for (0..n) |i| {
+            const key: u64 = if (gd.header.dtype == .sym) gd.payloadConst(.sym)[i] else @bitCast(readGroupIntKey(gd, i));
+            var idx = @as(usize, @truncate((key *% 0x9e3779b97f4a7c15) >> 32)) & mask;
+            while (used[idx] and keys[idx] != key) idx = (idx + 1) & mask;
+            if (!used[idx]) {
+                used[idx] = true;
+                keys[idx] = key;
+                vals[idx] = std.math.nan(f64);
+            }
+            const x = readDenseElemAsF64(xd, i);
+            if (!std.math.isNan(x)) vals[idx] = if (std.math.isNan(vals[idx])) x else @mulAdd(f64, alpha, x, b * vals[idx]);
+            writeEmaOut(out_d, use_f32, i, vals[idx]);
+        }
+        return;
+    }
+
+    if (gd.header.dtype == .val) {
+        const cap = std.math.ceilPowerOfTwo(usize, @max(@as(usize, 16), n * 2)) catch return error.OutOfMemory;
+        const mask = cap - 1;
+        const skeys = alloc.alloc([]const u8, cap) catch return error.OutOfMemory;
+        defer alloc.free(skeys);
+        const used = alloc.alloc(bool, cap) catch return error.OutOfMemory;
+        defer alloc.free(used);
+        @memset(used, false);
+        const vals = alloc.alloc(f64, cap) catch return error.OutOfMemory;
+        defer alloc.free(vals);
+        const gslots = gd.payloadConst(.val);
+        for (gslots, 0..) |gv, i| {
+            if (!table_mod.isArray(gv) or gv.asObj().dtype != .u8 or gv.asObj().kind != .dense_array) return error.Type;
+            const sbytes = @as(*const DenseHeader, @fieldParentPtr("header", gv.asObj())).payloadConst(.u8);
+            const h = std.hash.Wyhash.hash(0, sbytes);
+            var idx = @as(usize, @truncate(h)) & mask;
+            while (used[idx] and !std.mem.eql(u8, skeys[idx], sbytes)) idx = (idx + 1) & mask;
+            if (!used[idx]) {
+                used[idx] = true;
+                skeys[idx] = sbytes;
+                vals[idx] = std.math.nan(f64);
+            }
+            const x = readDenseElemAsF64(xd, i);
+            if (!std.math.isNan(x)) vals[idx] = if (std.math.isNan(vals[idx])) x else @mulAdd(f64, alpha, x, b * vals[idx]);
+            writeEmaOut(out_d, use_f32, i, vals[idx]);
+        }
+        return;
+    }
+
+    return error.Type;
+}
+
+/// Pure-Zig zero-dep HuggingFace `.safetensors` decoder:
+/// - `fromsafetensors bytes` -> dict of all tensors
+/// - `fromsafetensors[names; bytes]` -> dict of projected tensors only
+fn nativeFromSafetensors(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    if (args.len == 1) {
+        if (!table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
+        const dense = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
+        defer vm.heap.releaseHeader(&dense.header);
+        return safetensors_mod.decodeSafetensors(sess, dense.payloadConst(.u8), null);
+    }
+    if (args.len == 2) {
+        if (!table_mod.isArray(args[1]) or args[1].asObj().dtype != .u8) return error.Type;
+        var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
+        defer {
+            for (owned_bufs.items) |b| vm.allocator.free(b);
+            owned_bufs.deinit(vm.allocator);
+        }
+        const names_opt: ?[]const []const u8 = if (args[0].isNil() or (table_mod.isArray(args[0]) and args[0].asObj().dtype == .val and array_mod.arrayLen(args[0].asObj()) == 0))
+            null
+        else
+            try extractColNames(vm.allocator, vm, args[0], &owned_bufs);
+        defer if (names_opt) |c| vm.allocator.free(c);
+
+        const dense = try array_mod.ensureDense(vm.heap, @constCast(args[1].asObj()));
+        defer vm.heap.releaseHeader(&dense.header);
+        return safetensors_mod.decodeSafetensors(sess, dense.payloadConst(.u8), names_opt);
+    }
+    return error.Arity;
+}
+
+/// Header-only + parallel `pread` `.safetensors` file loader into 16 KB page-aligned `DenseHeader`s:
+/// - `readsafetensors["model.safetensors"]` -> dict of all tensors
+/// - `readsafetensors["model.safetensors"; names]` -> dict of projected tensors only
+fn nativeReadSafetensors(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    if (args.len < 1 or args.len > 2) return error.Arity;
+    if (!table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
+
+    var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (owned_bufs.items) |b| vm.allocator.free(b);
+        owned_bufs.deinit(vm.allocator);
+    }
+    const names_opt: ?[]const []const u8 = if (args.len == 2 and !(args[1].isNil() or (table_mod.isArray(args[1]) and args[1].asObj().dtype == .val and array_mod.arrayLen(args[1].asObj()) == 0)))
+        try extractColNames(vm.allocator, vm, args[1], &owned_bufs)
+    else
+        null;
+    defer if (names_opt) |c| vm.allocator.free(c);
+
+    const path_d = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
+    defer vm.heap.releaseHeader(&path_d.header);
+    return safetensors_mod.readSafetensorsFile(sess, path_d.payloadConst(.u8), names_opt);
 }
 
 /// Footer-only Parquet metadata inspector: `pqmeta["path"]` -> Table(`rg `col `rows `nulls `min `max).
@@ -1218,7 +1879,7 @@ fn nativeWindowJoin1(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
 
 fn nativeGroupBy(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
-    if (args.len != 3) return error.Arity;
+    if (args.len != 3 and args.len != 4) return error.Arity;
     var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
         for (owned_bufs.items) |b| vm.allocator.free(b);
@@ -1229,7 +1890,8 @@ fn nativeGroupBy(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     else
         try extractColNames(vm.allocator, vm, args[0], &owned_bufs);
     defer if (keys.len > 0) vm.allocator.free(keys);
-    return @call(.never_inline, join_mod.evalGroupBy, .{ sess, keys, args[1], args[2] });
+    const mask_opt: ?Value = if (args.len == 4) args[3] else null;
+    return @call(.never_inline, join_mod.evalGroupByMasked, .{ sess, keys, args[1], args[2], mask_opt });
 }
 
 /// Pure-Zig zero-dep JSON parser using `std.json` -> K scalars, arrays, and dicts!
@@ -1475,7 +2137,8 @@ test "f16 and bf16 storage dtypes, casts, arithmetic promotion, and 2D matmul le
         s.heap.releaseHeader(&b.header);
 
         const cases = [_]struct { expr: []const u8, expected: []const u8 }{
-            .{ .expr = "af:`f16$A; bf:`f16$B; +/af", .expected = "21.0" },
+            .{ .expr = "af:`f16$A; bf:`f16$B; +/af", .expected = "5.0 7.0 9.0" },
+            .{ .expr = "+/+/af", .expected = "21.0" },
             .{ .expr = "cf:matmul[af;bf]; cf[0]", .expected = "14.0 7.0" },
             .{ .expr = "cf[1]", .expected = "32.0 16.0" },
             .{ .expr = "+/ 'cf", .expected = "21.0 48.0" },
@@ -1600,6 +2263,62 @@ test "Stage 1 query kernels: O(N) top-k, wordwise bit NOT, masked sum/dot, paral
             defer s.heap.release(r);
             try std.testing.expect(r.isBool() and r.asBool());
         }
+    }
+    try acct.expectZeroLeaks();
+}
+
+test "contiguous 2D matrix flip pack and parallel/partitioned ema match exact K oracle with zero leaks" {
+    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
+    {
+        const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0, .max_workers = 4, .gpu_mode = .off });
+        defer s.destroy();
+
+        // 1. Contiguous [N, D] rank-2 DenseHeader pack from `+(c1; c2; c3)` and `+.+tbl` -> direct BLAS matmul
+        const m_val = try s.eval("t:+`f1`f2`f3!(1.0 2.0 3.0 4.0; 10.0 20.0 30.0 40.0; 0.5 1.5 2.5 3.5); +. +t");
+        defer s.heap.release(m_val);
+        try std.testing.expectEqual(heap_mod.HeapKind.dense_array, m_val.asObj().kind);
+        try std.testing.expectEqual(@as(u8, 2), m_val.asObj().rank);
+        try std.testing.expectEqual(heap_mod.DType.f64, m_val.asObj().dtype);
+
+        const mm_got = try s.evalRender(acct.allocator(), "X:+. +t; W:+(1.0 0.1 2.0; 0.0 1.0 -1.0); +/+/matmul[X;W]");
+        defer acct.allocator().free(mm_got);
+        // X row sums with W cols: col0 = 1*f1 + 0.1*f2 + 2*f3 = (1+1+1)+(2+2+3)+(3+3+5)+(4+4+7) = 3+7+11+15 = 36
+        // col1 = 0*f1 + 1*f2 - 1*f3 = (10-0.5)+(20-1.5)+(30-2.5)+(40-3.5) = 9.5+18.5+27.5+36.5 = 92 => total = 128.0
+        try std.testing.expectEqualStrings("128.0", mm_got);
+
+        // Mixed int + float flip promotes cleanly to rank-2 f64
+        const mix_val = try s.eval("+(1 2 3; 0.5 1.5 2.5)");
+        defer s.heap.release(mix_val);
+        try std.testing.expectEqual(@as(u8, 2), mix_val.asObj().rank);
+        try std.testing.expectEqual(heap_mod.DType.f64, mix_val.asObj().dtype);
+
+        // 2. 1D `ema` with leading & interior nulls + curried `ema[0.25]` + 2D `[S, T]` + 3-arg partitioned `ema`
+        const ema_checks = [_][]const u8{
+            "e:ema[0.25; 0n 10.0 20.0 0n 30.0]; (^e[0]) & (e[1]=10.0) & (e[2]=12.5) & (e[3]=12.5) & (e[4]=16.875)",
+            // 1D exact match against K scan `\`
+            "x:1.0 + 7!!50; (1e-12 > |/ (ema[0.2;x] - {(y*0.2)+x*0.8}\\x) | -((ema[0.2;x] - {(y*0.2)+x*0.8}\\x)))",
+            // 2D matrix `ema` and curried `ema[0.2]'M` match row-by-row
+            "M:2 8 # 1.0 + !16; e2:ema[0.25;M]; ec:ema[0.25]'M; 1e-12 > |/+/ (e2 - ec) | -(e2 - ec)",
+            // 3-arg partitioned per-symbol `ema[0.5; sym; px]` over interleaved ticks
+            "g:`a`b`a`b`a; p:10.0 100.0 20.0 200.0 0n; ep:ema[0.5;g;p]; ep ~ 10.0 100.0 15.0 150.0 15.0",
+            // 3-arg partitioned per-string `ema`
+            "gs:(\"aa\";\"bb\";\"aa\";\"bb\"); ps:10.0 100.0 20.0 200.0; ema[0.5;gs;ps] ~ 10.0 100.0 15.0 150.0",
+        };
+        for (ema_checks) |expr| {
+            const r = try s.eval(expr);
+            defer s.heap.release(r);
+            try std.testing.expect(r.isBool() and r.asBool());
+        }
+
+        // 3. Large 300,000-element parallel-prefix 1D `ema` (with interior nulls across chunk boundaries) vs serial `Session`
+        const s_ser = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0, .max_workers = 0, .gpu_mode = .off });
+        defer s_ser.destroy();
+        const big_expr = "x:`f$1 + 19!!300000; x[0 1 100000 100001 250000]:0n; e:ema[0.05;x]; (2=+/^e) * +/0.0^e";
+        const par_v = try s.eval(big_expr);
+        defer s.heap.release(par_v);
+        const ser_v = try s_ser.eval(big_expr);
+        defer s_ser.heap.release(ser_v);
+        try std.testing.expectApproxEqRel(ser_v.asFloat(), par_v.asFloat(), 1e-12);
     }
     try acct.expectZeroLeaks();
 }

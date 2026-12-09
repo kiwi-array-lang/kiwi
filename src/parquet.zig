@@ -6,6 +6,8 @@ const array_mod = @import("array.zig");
 const session_mod = @import("session.zig");
 const arrow_mod = @import("arrow.zig");
 const ipc_mod = @import("ipc.zig");
+const morsel_mod = @import("morsel.zig");
+const compile_mod = @import("compile.zig");
 
 const Value = value_mod.Value;
 const KError = value_mod.KError;
@@ -13,6 +15,22 @@ const DType = heap_mod.DType;
 const Heap = heap_mod.Heap;
 const DenseHeader = heap_mod.DenseHeader;
 const Session = session_mod.Session;
+const SymbolTable = compile_mod.SymbolTable;
+
+pub const SymSpec = struct {
+    all: bool = false,
+    cols: ?[]const []const u8 = null,
+
+    pub fn matches(self: SymSpec, col_name: []const u8) bool {
+        if (self.all) return true;
+        if (self.cols) |list| {
+            for (list) |name| {
+                if (std.mem.eql(u8, name, col_name)) return true;
+            }
+        }
+        return false;
+    }
+};
 
 // ---------------------------------------------------------------------------
 // Compression Codecs: Snappy (~60 LOC), GZIP (std.compress.flate), ZSTD (std.compress.zstd)
@@ -81,9 +99,17 @@ pub fn decompressSnappy(alloc: std.mem.Allocator, src: []const u8) KError![]u8 {
                 pos += 4;
             }
             if (offset == 0 or offset > out_pos or out_pos + copy_len > uncomp_len) return error.Parse;
-            for (0..copy_len) |_| {
-                out[out_pos] = out[out_pos - offset];
-                out_pos += 1;
+            if (offset == 1) {
+                @memset(out[out_pos .. out_pos + copy_len], out[out_pos - 1]);
+                out_pos += copy_len;
+            } else {
+                var rem = copy_len;
+                while (rem > 0) {
+                    const chunk = @min(rem, offset);
+                    @memcpy(out[out_pos .. out_pos + chunk], out[out_pos - offset .. out_pos - offset + chunk]);
+                    out_pos += chunk;
+                    rem -= chunk;
+                }
             }
         }
     }
@@ -137,9 +163,17 @@ fn decompressLz4Raw(alloc: std.mem.Allocator, src: []const u8, uncomp_len: usize
             }
         }
         if (di + mlen > uncomp_len) return error.Parse;
-        for (0..mlen) |_| {
-            out[di] = out[di - off];
-            di += 1;
+        if (off == 1) {
+            @memset(out[di .. di + mlen], out[di - 1]);
+            di += mlen;
+        } else {
+            var rem = mlen;
+            while (rem > 0) {
+                const chunk = @min(rem, off);
+                @memcpy(out[di .. di + chunk], out[di - off .. di - off + chunk]);
+                di += chunk;
+                rem -= chunk;
+            }
         }
     }
     if (di != uncomp_len) return error.Parse;
@@ -608,9 +642,9 @@ const DictStorage = union(enum) {
     f32s: []f32,
     f64s: []f64,
     f16s: []f16,
-    str_vals: []Value,
+    syms: []u32,
 
-    fn deinit(self: *DictStorage, alloc: std.mem.Allocator, heap: ?*Heap) void {
+    fn deinit(self: *DictStorage, alloc: std.mem.Allocator) void {
         switch (self.*) {
             .none => {},
             .i32s => |s| alloc.free(s),
@@ -618,12 +652,7 @@ const DictStorage = union(enum) {
             .f32s => |s| alloc.free(s),
             .f64s => |s| alloc.free(s),
             .f16s => |s| alloc.free(s),
-            .str_vals => |vs| {
-                if (heap) |h| {
-                    for (vs) |v| h.release(v);
-                }
-                alloc.free(vs);
-            },
+            .syms => |s| alloc.free(s),
         }
         self.* = .none;
     }
@@ -652,7 +681,14 @@ fn readInt96Nanos(raw12: []const u8) i64 {
     return (julian_day - 2440588) *% 86_400_000_000_000 +% nanos_day;
 }
 
-fn decodeDictPage(alloc: std.mem.Allocator, heap: ?*Heap, se: SchemaElem, n: usize, raw: []const u8) KError!DictStorage {
+fn decodeDictPage(
+    alloc: std.mem.Allocator,
+    symbols: ?*SymbolTable,
+    want_sym: bool,
+    se: SchemaElem,
+    n: usize,
+    raw: []const u8,
+) KError!DictStorage {
     switch (se.phys_type) {
         1 => { // INT32
             if (n * 4 > raw.len) return error.Parse;
@@ -700,27 +736,23 @@ fn decodeDictPage(alloc: std.mem.Allocator, heap: ?*Heap, se: SchemaElem, n: usi
             }
             return .{ .f64s = buf };
         },
-        6 => { // BYTE_ARRAY -> pre-allocate one immutable ref-counted Kiwi string Value per unique dict entry
-            const h = heap orelse return error.Internal;
-            var list = try alloc.alloc(Value, n);
-            var filled: usize = 0;
-            errdefer {
-                for (list[0..filled]) |v| h.release(v);
-                alloc.free(list);
-            }
+        6 => { // BYTE_ARRAY (only `.sym` columns reach `decodeColumnChunk`; UTF-8 strings use `decodeStrColumnChunk`)
+            if (!want_sym) return error.Internal;
+            const st = symbols orelse return error.Internal;
+            const syms = try alloc.alloc(u32, n);
+            errdefer alloc.free(syms);
             var p: usize = 0;
             for (0..n) |i| {
                 if (p + 4 > raw.len) return error.Parse;
                 const slen = std.mem.readInt(u32, raw[p..][0..4], .little);
                 p += 4;
                 if (p + slen > raw.len) return error.Parse;
-                list[i] = try array_mod.fromSlice(h, .u8, raw[p .. p + slen]);
-                filled += 1;
+                syms[i] = try st.intern(raw[p .. p + slen]);
                 p += slen;
             }
-            return .{ .str_vals = list };
+            return .{ .syms = syms };
         },
-        7 => { // FIXED_LEN_BYTE_ARRAY: FLOAT16, DECIMAL, or raw fixed bytes
+        7 => { // FIXED_LEN_BYTE_ARRAY: FLOAT16, DECIMAL, or `.sym` fixed bytes
             if (se.is_float16) {
                 if (n * 2 > raw.len) return error.Parse;
                 const buf = try alloc.alloc(f16, n);
@@ -740,18 +772,12 @@ fn decodeDictPage(alloc: std.mem.Allocator, heap: ?*Heap, se: SchemaElem, n: usi
                 for (0..n) |i| buf[i] = readBeSignedDecimal(raw[i * flen .. (i + 1) * flen]) * inv;
                 return .{ .f64s = buf };
             }
-            const h = heap orelse return error.Internal;
-            var list = try alloc.alloc(Value, n);
-            var filled: usize = 0;
-            errdefer {
-                for (list[0..filled]) |v| h.release(v);
-                alloc.free(list);
-            }
-            for (0..n) |i| {
-                list[i] = try array_mod.fromSlice(h, .u8, raw[i * flen .. (i + 1) * flen]);
-                filled += 1;
-            }
-            return .{ .str_vals = list };
+            if (!want_sym) return error.Internal;
+            const st = symbols orelse return error.Internal;
+            const syms = try alloc.alloc(u32, n);
+            errdefer alloc.free(syms);
+            for (0..n) |i| syms[i] = try st.intern(raw[i * flen .. (i + 1) * flen]);
+            return .{ .syms = syms };
         },
         else => return error.Unsupported,
     }
@@ -760,6 +786,7 @@ fn decodeDictPage(alloc: std.mem.Allocator, heap: ?*Heap, se: SchemaElem, n: usi
 fn decodeColumnChunk(
     alloc: std.mem.Allocator,
     heap: ?*Heap,
+    symbols: ?*SymbolTable,
     chunk_bytes: []const u8,
     chunk_base_off: usize,
     se: SchemaElem,
@@ -776,7 +803,7 @@ fn decodeColumnChunk(
 
     var r = ThriftReader{ .buf = chunk_bytes, .pos = start_off - chunk_base_off };
     var dict = DictStorage{ .none = {} };
-    defer dict.deinit(alloc, heap);
+    defer dict.deinit(alloc);
 
     const target_values: usize = @intCast(cm.num_values);
     var values_done: usize = 0;
@@ -794,14 +821,15 @@ fn decodeColumnChunk(
         if (ph.page_type == 1) continue; // INDEX_PAGE
         if (ph.page_type == 2) { // DICTIONARY_PAGE
             const dn: usize = @intCast(ph.num_values);
+            const want_sym = total_rows_out.asObj().dtype == .sym;
             if (cm.codec == 0) {
-                dict.deinit(alloc, heap);
-                dict = try @call(.never_inline, decodeDictPage, .{ alloc, heap, se, dn, raw_page });
+                dict.deinit(alloc);
+                dict = try @call(.never_inline, decodeDictPage, .{ alloc, symbols, want_sym, se, dn, raw_page });
             } else {
                 const uncomp = try @call(.never_inline, decompressPage, .{ alloc, cm.codec, raw_page, uncomp_sz });
                 defer alloc.free(uncomp);
-                dict.deinit(alloc, heap);
-                dict = try @call(.never_inline, decodeDictPage, .{ alloc, heap, se, dn, uncomp });
+                dict.deinit(alloc);
+                dict = try @call(.never_inline, decodeDictPage, .{ alloc, symbols, want_sym, se, dn, uncomp });
             }
             continue;
         }
@@ -916,7 +944,7 @@ fn decodeColumnChunk(
             }
         } else if (ph.encoding == 0) { // PLAIN
             const eff_def: ?[]const u32 = if (non_null == nv) null else def_levels_opt;
-            try @call(.never_inline, decodePlainPage, .{ heap, dst_dense, se, val_bytes, eff_def, base_r, nv, non_null });
+            try @call(.never_inline, decodePlainPage, .{ heap, symbols, dst_dense, se, val_bytes, eff_def, base_r, nv, non_null });
         } else if (ph.encoding == 3 and se.phys_type == 0) { // RLE booleans
             @branchHint(.cold);
             const bits = try alloc.alloc(u32, non_null);
@@ -963,30 +991,32 @@ fn decodeColumnChunk(
                     writeNullCell(heap, dst_dense, r_idx);
                 }
             }
-        } else if (ph.encoding == 6 and se.phys_type == 6) { // DELTA_LENGTH_BYTE_ARRAY
+        } else if (ph.encoding == 6 and se.phys_type == 6) { // DELTA_LENGTH_BYTE_ARRAY (`.sym` only)
             @branchHint(.cold);
-            const h = heap orelse return error.Internal;
+            if (dst_dense.header.dtype != .sym) return error.Internal;
             var p: usize = 0;
             const lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
             defer alloc.free(lens);
             var ni: usize = 0;
-            const vdst = dst_dense.payloadMut(.val);
+            const st = symbols orelse return error.Internal;
+            const sdst = dst_dense.payloadMut(.sym);
             for (0..nv) |i| {
                 const r_idx = base_r + i;
                 if (def_levels_opt == null or def_levels_opt.?[i] != 0) {
                     if (ni >= lens.len or lens[ni] < 0) return error.Parse;
                     const slen: usize = @intCast(lens[ni]);
                     if (p + slen > val_bytes.len) return error.Parse;
-                    vdst[r_idx] = try array_mod.fromSlice(h, .u8, val_bytes[p .. p + slen]);
+                    sdst[r_idx] = try st.intern(val_bytes[p .. p + slen]);
                     p += slen;
                     ni += 1;
                 } else {
-                    vdst[r_idx] = try array_mod.initDense(h, .u8, 0);
+                    sdst[r_idx] = 0;
                 }
             }
-        } else if (ph.encoding == 7 and se.phys_type == 6) { // DELTA_BYTE_ARRAY (prefix + suffix incremental strings)
+        } else if (ph.encoding == 7 and se.phys_type == 6) { // DELTA_BYTE_ARRAY (`.sym` only)
             @branchHint(.cold);
-            const h = heap orelse return error.Internal;
+            if (dst_dense.header.dtype != .sym) return error.Internal;
+            const st = symbols orelse return error.Internal;
             var p: usize = 0;
             const pref_lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
             defer alloc.free(pref_lens);
@@ -995,7 +1025,6 @@ fn decodeColumnChunk(
             var prev_buf: std.ArrayListUnmanaged(u8) = .empty;
             defer prev_buf.deinit(alloc);
             var ni: usize = 0;
-            const vdst = dst_dense.payloadMut(.val);
             for (0..nv) |i| {
                 const r_idx = base_r + i;
                 if (def_levels_opt == null or def_levels_opt.?[i] != 0) {
@@ -1006,10 +1035,10 @@ fn decodeColumnChunk(
                     prev_buf.shrinkRetainingCapacity(plen);
                     try prev_buf.appendSlice(alloc, val_bytes[p .. p + slen]);
                     p += slen;
-                    vdst[r_idx] = try array_mod.fromSlice(h, .u8, prev_buf.items);
+                    dst_dense.payloadMut(.sym)[r_idx] = try st.intern(prev_buf.items);
                     ni += 1;
                 } else {
-                    vdst[r_idx] = try array_mod.initDense(h, .u8, 0);
+                    dst_dense.payloadMut(.sym)[r_idx] = 0;
                 }
             }
         } else if (ph.encoding == 9 and (se.phys_type == 1 or se.phys_type == 2 or se.phys_type == 4 or se.phys_type == 5)) { // BYTE_STREAM_SPLIT
@@ -1045,20 +1074,20 @@ fn decodeColumnChunk(
     }
 }
 
-fn writeNullCell(heap: ?*Heap, dst: *DenseHeader, r_idx: usize) void {
+fn writeNullCell(_: ?*Heap, dst: *DenseHeader, r_idx: usize) void {
     switch (dst.header.dtype) {
         .i64 => dst.payloadMut(.i64)[r_idx] = value_mod.int_null,
         .f16 => dst.payloadMut(.f16)[r_idx] = std.math.nan(f16),
         .f32 => dst.payloadMut(.f32)[r_idx] = std.math.nan(f32),
         .f64 => dst.payloadMut(.f64)[r_idx] = std.math.nan(f64),
-        .val => dst.payloadMut(.val)[r_idx] = if (heap) |h| (array_mod.initDense(h, .u8, 0) catch Value.nil()) else Value.nil(),
+        .sym => dst.payloadMut(.sym)[r_idx] = 0,
         else => {},
     }
 }
 
 fn writeDictPageAllValid(
-    alloc: std.mem.Allocator,
-    heap: ?*Heap,
+    _: std.mem.Allocator,
+    _: ?*Heap,
     dst: *DenseHeader,
     se: SchemaElem,
     dict: *const DictStorage,
@@ -1066,31 +1095,6 @@ fn writeDictPageAllValid(
     idxs: []const u32,
 ) KError!void {
     switch (dict.*) {
-        .str_vals => |vs| {
-            const h = heap orelse return error.Internal;
-            const out = dst.payloadMut(.val)[base_r .. base_r + idxs.len];
-            if (vs.len <= 65_536 and idxs.len >= 256) {
-                const hits = try alloc.alloc(u32, vs.len);
-                defer alloc.free(hits);
-                @memset(hits, 0);
-                for (idxs, out) |di, *slot| {
-                    if (di >= vs.len) return error.Index;
-                    slot.* = vs[di];
-                    hits[di] += 1;
-                }
-                for (vs, hits) |v, cnt| {
-                    if (cnt > 0 and v.isHeap()) {
-                        const hdr = v.asHeapHeader();
-                        if (hdr.ref_count != std.math.maxInt(u32)) hdr.ref_count += cnt;
-                    }
-                }
-                return;
-            }
-            for (idxs, 0..) |di, i| {
-                if (di >= vs.len) return error.Index;
-                out[i] = h.retain(vs[di]);
-            }
-        },
         .i64s, .f64s => {
             if (dict.* == .i64s and dst.header.dtype == .f64) {
                 const sl = dict.i64s;
@@ -1150,6 +1154,13 @@ fn writeDictPageAllValid(
                 out[i] = sl[di];
             }
         },
+        .syms => |sl| {
+            const out = dst.payloadMut(.sym)[base_r .. base_r + idxs.len];
+            for (idxs, 0..) |di, i| {
+                if (di >= sl.len) return error.Index;
+                out[i] = sl[di];
+            }
+        },
         .none => return error.Parse,
     }
 }
@@ -1197,10 +1208,9 @@ fn writeDictValue(
             if (di >= sl.len) return error.Index;
             dst.payloadMut(.f16)[r_idx] = sl[di];
         },
-        .str_vals => |vs| {
-            const h = heap orelse return error.Internal;
-            if (di >= vs.len) return error.Index;
-            dst.payloadMut(.val)[r_idx] = h.retain(vs[di]);
+        .syms => |sl| {
+            if (di >= sl.len) return error.Index;
+            dst.payloadMut(.sym)[r_idx] = sl[di];
         },
         .none => return error.Parse,
     }
@@ -1208,6 +1218,7 @@ fn writeDictValue(
 
 fn decodePlainPage(
     heap: ?*Heap,
+    symbols: ?*SymbolTable,
     dst: *DenseHeader,
     se: SchemaElem,
     raw: []const u8,
@@ -1323,10 +1334,11 @@ fn decodePlainPage(
                 }
             }
         },
-        6 => { // BYTE_ARRAY
-            const h = heap orelse return error.Internal;
+        6 => { // BYTE_ARRAY (`.sym` only)
+            if (dst.header.dtype != .sym) return error.Internal;
             var p: usize = 0;
-            const vdst = dst.payloadMut(.val);
+            const st = symbols orelse return error.Internal;
+            const sdst = dst.payloadMut(.sym);
             for (0..nv) |i| {
                 const r_idx = base_r + i;
                 if (def_levels_opt == null or def_levels_opt.?[i] != 0) {
@@ -1334,10 +1346,10 @@ fn decodePlainPage(
                     const slen = std.mem.readInt(u32, raw[p..][0..4], .little);
                     p += 4;
                     if (p + slen > raw.len) return error.Parse;
-                    vdst[r_idx] = try array_mod.fromSlice(h, .u8, raw[p .. p + slen]);
+                    sdst[r_idx] = try st.intern(raw[p .. p + slen]);
                     p += slen;
                 } else {
-                    vdst[r_idx] = try array_mod.initDense(h, .u8, 0);
+                    sdst[r_idx] = 0;
                 }
             }
         },
@@ -1370,19 +1382,19 @@ fn decodePlainPage(
                             out[r_idx] = std.math.nan(f64);
                         }
                     }
-                } else {
-                    const h = heap orelse return error.Internal;
-                    const vdst = dst.payloadMut(.val);
+                } else if (dst.header.dtype == .sym) {
+                    const st = symbols orelse return error.Internal;
+                    const sdst = dst.payloadMut(.sym);
                     for (0..nv) |i| {
                         const r_idx = base_r + i;
                         if (def_levels_opt == null or def_levels_opt.?[i] != 0) {
-                            vdst[r_idx] = try array_mod.fromSlice(h, .u8, raw[ni * flen .. (ni + 1) * flen]);
+                            sdst[r_idx] = try st.intern(raw[ni * flen .. (ni + 1) * flen]);
                             ni += 1;
                         } else {
-                            vdst[r_idx] = try array_mod.initDense(h, .u8, 0);
+                            sdst[r_idx] = 0;
                         }
                     }
-                }
+                } else return error.Internal;
             }
         },
         else => return error.Unsupported,
@@ -1404,9 +1416,410 @@ noinline fn preadAll(fd: c_int, dst: []u8, offset: usize) KError!void {
     }
 }
 
+const StrChunkBuf = struct {
+    offs: []u32 = &.{}, // length = rg_rows + 1, offs[0] == 0
+    bytes: std.ArrayListUnmanaged(u8) = .empty,
+
+    fn deinit(self: *StrChunkBuf, alloc: std.mem.Allocator) void {
+        if (self.offs.len != 0) alloc.free(self.offs);
+        self.bytes.deinit(alloc);
+    }
+};
+
+noinline fn decodeStrDictSlices(
+    alloc: std.mem.Allocator,
+    se: SchemaElem,
+    n: usize,
+    raw: []const u8,
+) KError![][]const u8 {
+    const slices = try alloc.alloc([]const u8, n);
+    errdefer alloc.free(slices);
+    if (se.phys_type == 6) {
+        var p: usize = 0;
+        for (0..n) |i| {
+            if (p + 4 > raw.len) return error.Parse;
+            const slen = std.mem.readInt(u32, raw[p..][0..4], .little);
+            p += 4;
+            if (p + slen > raw.len) return error.Parse;
+            slices[i] = raw[p .. p + slen];
+            p += slen;
+        }
+        return slices;
+    }
+    if (se.phys_type == 7 and se.type_length > 0) {
+        const flen: usize = @intCast(se.type_length);
+        if (n * flen > raw.len) return error.Parse;
+        for (0..n) |i| slices[i] = raw[i * flen .. (i + 1) * flen];
+        return slices;
+    }
+    return error.Unsupported;
+}
+
+noinline fn decodeStrColumnChunk(
+    alloc: std.mem.Allocator,
+    chunk_bytes: []const u8,
+    chunk_base_off: usize,
+    se: SchemaElem,
+    cm: ColMeta,
+    rg_rows: usize,
+    out_buf: *StrChunkBuf,
+) KError!void {
+    const start_off: usize = if (cm.has_dict_offset and cm.dict_page_offset > 0 and cm.dict_page_offset < cm.data_page_offset)
+        @intCast(cm.dict_page_offset)
+    else
+        @intCast(cm.data_page_offset);
+    if (start_off < chunk_base_off or start_off - chunk_base_off >= chunk_bytes.len) return error.Parse;
+
+    out_buf.offs = try alloc.alloc(u32, rg_rows + 1);
+    out_buf.offs[0] = 0;
+    const est_cap: usize = if (cm.total_compressed_size > 0)
+        @min(@as(usize, @intCast(cm.total_compressed_size)) *| 2, 64 * 1024 * 1024)
+    else
+        rg_rows * 8;
+    try out_buf.bytes.ensureTotalCapacity(alloc, est_cap);
+
+    var r = ThriftReader{ .buf = chunk_bytes, .pos = start_off - chunk_base_off };
+    var dict_owned_raw: ?[]u8 = null;
+    defer if (dict_owned_raw) |b| alloc.free(b);
+    var dict_slices: [][]const u8 = &.{};
+    defer if (dict_slices.len != 0) alloc.free(dict_slices);
+
+    const target_values: usize = @intCast(cm.num_values);
+    if (target_values != rg_rows) return error.Parse;
+    var values_done: usize = 0;
+    const is_optional = se.repetition == 1;
+
+    while (values_done < target_values and r.pos < chunk_bytes.len) {
+        const ph = try @call(.never_inline, parsePageHeader, .{&r});
+        if (ph.compressed_size < 0 or ph.uncompressed_size < 0) return error.Parse;
+        const comp_sz: usize = @intCast(ph.compressed_size);
+        const uncomp_sz: usize = @intCast(ph.uncompressed_size);
+        if (r.pos + comp_sz > chunk_bytes.len) return error.Parse;
+        const raw_page = chunk_bytes[r.pos .. r.pos + comp_sz];
+        r.pos += comp_sz;
+
+        if (ph.page_type == 1) continue;
+        if (ph.page_type == 2) {
+            const dn: usize = @intCast(ph.num_values);
+            if (dict_slices.len != 0) {
+                alloc.free(dict_slices);
+                dict_slices = &.{};
+            }
+            if (dict_owned_raw) |b| {
+                alloc.free(b);
+                dict_owned_raw = null;
+            }
+            const draw: []const u8 = if (cm.codec == 0) raw_page else blk: {
+                const uncomp = try @call(.never_inline, decompressPage, .{ alloc, cm.codec, raw_page, uncomp_sz });
+                dict_owned_raw = uncomp;
+                break :blk uncomp;
+            };
+            dict_slices = try decodeStrDictSlices(alloc, se, dn, draw);
+            continue;
+        }
+        if (ph.page_type != 0 and ph.page_type != 3) return error.Unsupported;
+
+        const nv: usize = @intCast(ph.num_values);
+        if (values_done + nv > rg_rows) return error.Parse;
+        var def_levels_opt: ?[]u32 = null;
+        defer if (def_levels_opt) |dl| alloc.free(dl);
+        var non_null: usize = nv;
+
+        var owned_val_buf: ?[]u8 = null;
+        defer if (owned_val_buf) |b| alloc.free(b);
+        var val_bytes: []const u8 = &.{};
+
+        if (ph.page_type == 0) {
+            const page_bytes: []const u8 = if (cm.codec == 0) raw_page else blk: {
+                const uncomp = try @call(.never_inline, decompressPage, .{ alloc, cm.codec, raw_page, uncomp_sz });
+                owned_val_buf = uncomp;
+                break :blk uncomp;
+            };
+            var p: usize = 0;
+            if (is_optional) {
+                if (p + 4 > page_bytes.len) return error.Parse;
+                const def_len: usize = std.mem.readInt(u32, page_bytes[p..][0..4], .little);
+                p += 4;
+                if (p + def_len > page_bytes.len) return error.Parse;
+                const def_slice = page_bytes[p .. p + def_len];
+                p += def_len;
+                if (def_len > 0 and !isAllOnesRle(def_slice, nv)) {
+                    const dl = try alloc.alloc(u32, nv);
+                    def_levels_opt = dl;
+                    @memset(dl, 1);
+                    try @call(.never_inline, decodeRleBitPacked, .{ def_slice, 1, dl });
+                    non_null = 0;
+                    for (dl) |x| if (x != 0) {
+                        non_null += 1;
+                    };
+                }
+            }
+            val_bytes = page_bytes[p..];
+        } else {
+            const rep_len: usize = @intCast(ph.rep_levels_byte_len);
+            const def_len: usize = @intCast(ph.def_levels_byte_len);
+            if (rep_len + def_len > raw_page.len) return error.Parse;
+            if (is_optional and def_len > 0 and ph.num_nulls != 0) {
+                const def_slice = raw_page[rep_len .. rep_len + def_len];
+                if (!isAllOnesRle(def_slice, nv)) {
+                    const dl = try alloc.alloc(u32, nv);
+                    def_levels_opt = dl;
+                    @memset(dl, 1);
+                    try @call(.never_inline, decodeRleBitPacked, .{ def_slice, 1, dl });
+                    non_null = 0;
+                    for (dl) |x| if (x != 0) {
+                        non_null += 1;
+                    };
+                }
+            }
+            const data_slice = raw_page[rep_len + def_len ..];
+            if (ph.v2_is_compressed and cm.codec != 0) {
+                const target_u = if (uncomp_sz >= rep_len + def_len) uncomp_sz - rep_len - def_len else uncomp_sz;
+                const uncomp = try @call(.never_inline, decompressPage, .{ alloc, cm.codec, data_slice, target_u });
+                owned_val_buf = uncomp;
+                val_bytes = uncomp;
+            } else {
+                val_bytes = data_slice;
+            }
+        }
+
+        const all_valid = (def_levels_opt == null or non_null == nv);
+        if (ph.encoding == 2 or ph.encoding == 8) {
+            if (dict_slices.len == 0 and non_null > 0) return error.Parse;
+            const idxs = try alloc.alloc(u32, non_null);
+            defer alloc.free(idxs);
+            if (non_null > 0) {
+                if (val_bytes.len < 1) return error.Parse;
+                const bw: u6 = @intCast(@min(val_bytes[0], 32));
+                try @call(.never_inline, decodeRleBitPacked, .{ val_bytes[1..], bw, idxs });
+            }
+            if (all_valid) {
+                var page_b: usize = 0;
+                for (idxs) |di| {
+                    if (di >= dict_slices.len) return error.Index;
+                    page_b += dict_slices[di].len;
+                }
+                if (out_buf.bytes.items.len + page_b > std.math.maxInt(u32)) return error.OutOfMemory;
+                var cur_total = out_buf.bytes.items.len;
+                const dst = try out_buf.bytes.addManyAsSlice(alloc, page_b);
+                var dpos: usize = 0;
+                for (idxs, 0..) |di, i| {
+                    const s = dict_slices[di];
+                    if (s.len > 0) {
+                        @memcpy(dst[dpos .. dpos + s.len], s);
+                        dpos += s.len;
+                        cur_total += s.len;
+                    }
+                    out_buf.offs[values_done + i + 1] = @intCast(cur_total);
+                }
+            } else {
+                const dl = def_levels_opt.?;
+                var ni: usize = 0;
+                for (0..nv) |i| {
+                    if (dl[i] != 0) {
+                        const di = idxs[ni];
+                        ni += 1;
+                        if (di >= dict_slices.len) return error.Index;
+                        try out_buf.bytes.appendSlice(alloc, dict_slices[di]);
+                    }
+                    if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+                    out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
+                }
+            }
+        } else if (ph.encoding == 0) {
+            if (se.phys_type == 6) {
+                if (all_valid) {
+                    var p: usize = 0;
+                    var page_b: usize = 0;
+                    for (0..nv) |_| {
+                        if (p + 4 > val_bytes.len) return error.Parse;
+                        const slen: usize = std.mem.readInt(u32, val_bytes[p..][0..4], .little);
+                        p += 4;
+                        if (p + slen > val_bytes.len) return error.Parse;
+                        p += slen;
+                        page_b += slen;
+                    }
+                    if (out_buf.bytes.items.len + page_b > std.math.maxInt(u32)) return error.OutOfMemory;
+                    var cur_total = out_buf.bytes.items.len;
+                    const dst = try out_buf.bytes.addManyAsSlice(alloc, page_b);
+                    p = 0;
+                    var dpos: usize = 0;
+                    for (0..nv) |i| {
+                        const slen: usize = std.mem.readInt(u32, val_bytes[p..][0..4], .little);
+                        p += 4;
+                        if (slen > 0) {
+                            @memcpy(dst[dpos .. dpos + slen], val_bytes[p .. p + slen]);
+                            p += slen;
+                            dpos += slen;
+                            cur_total += slen;
+                        }
+                        out_buf.offs[values_done + i + 1] = @intCast(cur_total);
+                    }
+                } else {
+                    const dl = def_levels_opt.?;
+                    var p: usize = 0;
+                    for (0..nv) |i| {
+                        if (dl[i] != 0) {
+                            if (p + 4 > val_bytes.len) return error.Parse;
+                            const slen: usize = std.mem.readInt(u32, val_bytes[p..][0..4], .little);
+                            p += 4;
+                            if (p + slen > val_bytes.len) return error.Parse;
+                            try out_buf.bytes.appendSlice(alloc, val_bytes[p .. p + slen]);
+                            p += slen;
+                        }
+                        if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+                        out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
+                    }
+                }
+            } else if (se.phys_type == 7 and se.type_length > 0) {
+                const flen: usize = @intCast(se.type_length);
+                if (non_null * flen > val_bytes.len) return error.Parse;
+                if (all_valid) {
+                    const page_b = nv * flen;
+                    if (out_buf.bytes.items.len + page_b > std.math.maxInt(u32)) return error.OutOfMemory;
+                    var cur_total = out_buf.bytes.items.len;
+                    try out_buf.bytes.appendSlice(alloc, val_bytes[0..page_b]);
+                    for (0..nv) |i| {
+                        cur_total += flen;
+                        out_buf.offs[values_done + i + 1] = @intCast(cur_total);
+                    }
+                } else {
+                    const dl = def_levels_opt.?;
+                    var ni: usize = 0;
+                    for (0..nv) |i| {
+                        if (dl[i] != 0) {
+                            try out_buf.bytes.appendSlice(alloc, val_bytes[ni * flen .. (ni + 1) * flen]);
+                            ni += 1;
+                        }
+                        if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+                        out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
+                    }
+                }
+            } else return error.Unsupported;
+        } else if (ph.encoding == 6 and se.phys_type == 6) {
+            var p: usize = 0;
+            const lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
+            defer alloc.free(lens);
+            if (all_valid) {
+                if (lens.len < nv) return error.Parse;
+                var total_slen: usize = 0;
+                for (lens[0..nv]) |lv| {
+                    if (lv < 0) return error.Parse;
+                    total_slen += @intCast(lv);
+                }
+                if (p + total_slen > val_bytes.len) return error.Parse;
+                if (out_buf.bytes.items.len + total_slen > std.math.maxInt(u32)) return error.OutOfMemory;
+                var cur_total = out_buf.bytes.items.len;
+                try out_buf.bytes.appendSlice(alloc, val_bytes[p .. p + total_slen]);
+                for (0..nv) |i| {
+                    cur_total += @intCast(lens[i]);
+                    out_buf.offs[values_done + i + 1] = @intCast(cur_total);
+                }
+            } else {
+                const dl = def_levels_opt.?;
+                var ni: usize = 0;
+                for (0..nv) |i| {
+                    if (dl[i] != 0) {
+                        if (ni >= lens.len or lens[ni] < 0) return error.Parse;
+                        const slen: usize = @intCast(lens[ni]);
+                        if (p + slen > val_bytes.len) return error.Parse;
+                        try out_buf.bytes.appendSlice(alloc, val_bytes[p .. p + slen]);
+                        p += slen;
+                        ni += 1;
+                    }
+                    if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+                    out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
+                }
+            }
+        } else if (ph.encoding == 7 and se.phys_type == 6) {
+            var p: usize = 0;
+            const pref_lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
+            defer alloc.free(pref_lens);
+            const suff_lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
+            defer alloc.free(suff_lens);
+            var prev_buf: std.ArrayListUnmanaged(u8) = .empty;
+            defer prev_buf.deinit(alloc);
+            var ni: usize = 0;
+            for (0..nv) |i| {
+                if (all_valid or def_levels_opt.?[i] != 0) {
+                    if (ni >= pref_lens.len or ni >= suff_lens.len or pref_lens[ni] < 0 or suff_lens[ni] < 0) return error.Parse;
+                    const plen: usize = @intCast(pref_lens[ni]);
+                    const slen: usize = @intCast(suff_lens[ni]);
+                    if (plen > prev_buf.items.len or p + slen > val_bytes.len) return error.Parse;
+                    prev_buf.shrinkRetainingCapacity(plen);
+                    try prev_buf.appendSlice(alloc, val_bytes[p .. p + slen]);
+                    p += slen;
+                    try out_buf.bytes.appendSlice(alloc, prev_buf.items);
+                    ni += 1;
+                }
+                if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+                out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
+            }
+        } else return error.Unsupported;
+
+        values_done += nv;
+    }
+}
+
+fn decodeStrChunkFromInput(
+    alloc: std.mem.Allocator,
+    input: ParquetInput,
+    se: SchemaElem,
+    cm: ColMeta,
+    rg_rows: usize,
+    out_buf: *StrChunkBuf,
+) KError!void {
+    switch (input) {
+        .mem => |bytes| return decodeStrColumnChunk(alloc, bytes, 0, se, cm, rg_rows, out_buf),
+        .file => |fi| {
+            const start_off: usize = if (cm.has_dict_offset and cm.dict_page_offset > 0 and cm.dict_page_offset < cm.data_page_offset)
+                @intCast(cm.dict_page_offset)
+            else
+                @intCast(cm.data_page_offset);
+            if (start_off >= fi.size) return error.Parse;
+            const avail = fi.size - start_off;
+            const chunk_len: usize = if (cm.total_compressed_size > 0)
+                @min(@as(usize, @intCast(cm.total_compressed_size)), avail)
+            else
+                avail;
+            const buf = try alloc.alloc(u8, chunk_len);
+            defer alloc.free(buf);
+            try preadAll(fi.fd, buf, start_off);
+            return decodeStrColumnChunk(alloc, buf, start_off, se, cm, rg_rows, out_buf);
+        },
+    }
+}
+
+noinline fn stitchStrChunks(heap: *Heap, total_rows: usize, chunks: []const StrChunkBuf) KError!Value {
+    var total_bytes: usize = 0;
+    for (chunks) |ch| {
+        total_bytes = std.math.add(usize, total_bytes, ch.bytes.items.len) catch return error.OutOfMemory;
+    }
+    const sa = try heap.allocStringArray(total_rows, total_bytes);
+    var r_off: usize = 0;
+    var b_off: usize = 0;
+    sa.offsets[0] = 0;
+    for (chunks) |ch| {
+        const rg_rows = if (ch.offs.len > 0) ch.offs.len - 1 else 0;
+        if (b_off == 0 and rg_rows > 0) {
+            @memcpy(sa.offsets[r_off + 1 .. r_off + 1 + rg_rows], ch.offs[1 .. 1 + rg_rows]);
+        } else {
+            const base32: u32 = @intCast(b_off);
+            for (0..rg_rows) |ri| sa.offsets[r_off + 1 + ri] = base32 + ch.offs[1 + ri];
+        }
+        if (ch.bytes.items.len > 0) {
+            @memcpy(sa.bytes[b_off .. b_off + ch.bytes.items.len], ch.bytes.items);
+            b_off += ch.bytes.items.len;
+        }
+        r_off += rg_rows;
+    }
+    return Value.obj(&sa.header);
+}
+
 fn decodeChunkFromInput(
     alloc: std.mem.Allocator,
     heap: ?*Heap,
+    symbols: ?*SymbolTable,
     input: ParquetInput,
     se: SchemaElem,
     cm: ColMeta,
@@ -1416,7 +1829,7 @@ fn decodeChunkFromInput(
 ) KError!void {
     switch (input) {
         .mem => |bytes| return @call(.never_inline, decodeColumnChunk, .{
-            alloc, heap, bytes, 0, se, cm, total_rows_out, row_offset, needs_main_retry,
+            alloc, heap, symbols, bytes, 0, se, cm, total_rows_out, row_offset, needs_main_retry,
         }),
         .file => |fi| {
             const start_off: usize = if (cm.has_dict_offset and cm.dict_page_offset > 0 and cm.dict_page_offset < cm.data_page_offset)
@@ -1433,7 +1846,7 @@ fn decodeChunkFromInput(
             defer alloc.free(buf);
             try preadAll(fi.fd, buf, start_off);
             return @call(.never_inline, decodeColumnChunk, .{
-                alloc, heap, buf, start_off, se, cm, total_rows_out, row_offset, needs_main_retry,
+                alloc, heap, symbols, buf, start_off, se, cm, total_rows_out, row_offset, needs_main_retry,
             });
         },
     }
@@ -1742,29 +2155,45 @@ noinline fn expandGlobPath(alloc: std.mem.Allocator, pattern: []const u8, out: *
     }
 }
 
-/// Reads ONLY the Parquet footer (`pread`) and returns a metadata Table with columns
-/// `` `rg `col `rows `nulls `min `max `` for every (row group, column) chunk.
+/// Reads ONLY the Parquet footer(s) (`pread`, supporting single path or `*`/`?` glob) and returns a metadata Table
+/// with columns `` `rg `col `rows `nulls `min `max `` for every `(global_rg, column)` chunk.
 pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KError!Value {
     if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return error.Unsupported;
     const alloc = session.allocator;
     const heap = &session.heap;
-    const path_z = try alloc.alloc(u8, path.len + 1);
-    defer alloc.free(path_z);
-    @memcpy(path_z[0..path.len], path);
-    path_z[path.len] = 0;
-    const fd = std.c.open(@ptrCast(path_z.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-    if (fd < 0) return error.Domain;
-    const sz_i = std.c.lseek(fd, 0, std.c.SEEK.END);
-    if (sz_i < 12) {
-        _ = std.c.close(fd);
-        return error.Parse;
-    }
-    var plan = try parseParquetHeader(alloc, .{ .file = .{ .fd = fd, .size = @intCast(sz_i) } }, true);
-    defer plan.deinit(alloc);
 
-    const n_rg = plan.row_groups.len;
-    const n_col = plan.leaf_cols.len;
-    const total = n_rg * n_col;
+    var resolved: std.ArrayListUnmanaged([]u8) = .empty;
+    defer {
+        for (resolved.items) |p| alloc.free(p);
+        resolved.deinit(alloc);
+    }
+    try expandGlobPath(alloc, path, &resolved);
+    if (resolved.items.len == 0) return error.Domain;
+
+    var plans: std.ArrayListUnmanaged(ParsedParquet) = .empty;
+    defer {
+        for (plans.items) |*pl| pl.deinit(alloc);
+        plans.deinit(alloc);
+    }
+    try plans.ensureTotalCapacity(alloc, resolved.items.len);
+
+    var total: usize = 0;
+    for (resolved.items) |rp| {
+        const path_z = try alloc.alloc(u8, rp.len + 1);
+        defer alloc.free(path_z);
+        @memcpy(path_z[0..rp.len], rp);
+        path_z[rp.len] = 0;
+        const fd = std.c.open(@ptrCast(path_z.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
+        if (fd < 0) return error.Domain;
+        const sz_i = std.c.lseek(fd, 0, std.c.SEEK.END);
+        if (sz_i < 12) {
+            _ = std.c.close(fd);
+            return error.Parse;
+        }
+        const pl = try parseParquetHeader(alloc, .{ .file = .{ .fd = fd, .size = @intCast(sz_i) } }, true);
+        total += pl.row_groups.len * pl.leaf_cols.len;
+        plans.appendAssumeCapacity(pl);
+    }
 
     const keys = try array_mod.initDense(heap, .sym, 6);
     defer heap.release(keys);
@@ -1793,21 +2222,26 @@ pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KErro
     @memset(min_dst, Value.nil());
     @memset(max_dst, Value.nil());
 
-    const col_syms = try alloc.alloc(u32, n_col);
-    defer alloc.free(col_syms);
-    for (plan.leaf_cols, 0..) |se, ci| col_syms[ci] = try session.symbols.intern(se.name);
-
     var idx: usize = 0;
-    for (plan.row_groups, 0..) |rg, rgi| {
-        for (plan.leaf_cols, 0..) |se, ci| {
-            const cm = rg.columns[ci];
-            rg_dst[idx] = @intCast(rgi);
-            col_dst[idx] = col_syms[ci];
-            rows_dst[idx] = rg.num_rows;
-            nulls_dst[idx] = if (cm.null_count >= 0) cm.null_count else value_mod.int_null;
-            min_dst[idx] = try decodeStatValue(heap, se, cm.min_bytes);
-            max_dst[idx] = try decodeStatValue(heap, se, cm.max_bytes);
-            idx += 1;
+    var global_rg: i32 = 0;
+    for (plans.items) |pl| {
+        const n_col = pl.leaf_cols.len;
+        const col_syms = try alloc.alloc(u32, n_col);
+        defer alloc.free(col_syms);
+        for (pl.leaf_cols, 0..) |se, ci| col_syms[ci] = try session.symbols.intern(se.name);
+
+        for (pl.row_groups) |rg| {
+            for (pl.leaf_cols, 0..) |se, ci| {
+                const cm = rg.columns[ci];
+                rg_dst[idx] = global_rg;
+                col_dst[idx] = col_syms[ci];
+                rows_dst[idx] = rg.num_rows;
+                nulls_dst[idx] = if (cm.null_count >= 0) cm.null_count else value_mod.int_null;
+                min_dst[idx] = try decodeStatValue(heap, se, cm.min_bytes);
+                max_dst[idx] = try decodeStatValue(heap, se, cm.max_bytes);
+                idx += 1;
+            }
+            global_rg += 1;
         }
     }
 
@@ -1818,17 +2252,21 @@ pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KErro
 /// Decodes a flat columnar Apache Parquet buffer (`PAR1...PAR1`) into a Kiwi `TableObj`.
 /// Optional `cols_filter` projects only the requested column names in requested order.
 /// Optional `preds` prunes non-matching row groups before decoding.
-pub fn decodeParquet(session: *Session, bytes: []const u8, cols_filter: ?[]const []const u8, preds: []const Predicate) KError!Value {
+pub fn decodeParquet(session: *Session, bytes: []const u8, cols_filter: ?[]const []const u8, preds: []const Predicate, sym_spec: SymSpec) KError!Value {
+    return decodeParquetWindow(session, bytes, cols_filter, preds, sym_spec, null);
+}
+
+pub fn decodeParquetWindow(session: *Session, bytes: []const u8, cols_filter: ?[]const []const u8, preds: []const Predicate, sym_spec: SymSpec, rg_filter: ?[]const usize) KError!Value {
     const alloc = session.allocator;
     var plan = try parseParquetHeader(alloc, .{ .mem = bytes }, false);
     defer plan.deinit(alloc);
-    return decodeParquetPlans(session, (&plan)[0..1], cols_filter, preds);
+    return decodeParquetPlans(session, (&plan)[0..1], cols_filter, preds, sym_spec, rg_filter);
 }
 
 /// Decodes one or more Apache Parquet files (supporting glob wildcards `*`/`?`) using thread-safe POSIX `pread`:
-/// reads only footers, prunes non-matching row groups via column statistics before `pread`, pre-allocates one
-/// flat table across all surviving row groups of all files, and decodes all `(file, rg, col)` tasks in parallel.
-pub noinline fn decodeParquetFiles(session: *Session, raw_paths: []const []const u8, cols_filter: ?[]const []const u8, preds: []const Predicate) KError!Value {
+/// reads only footers, prunes non-matching row groups via column statistics (and optional `rg_filter` windowing)
+/// before `pread`, pre-allocates one flat table across selected surviving row groups, and decodes in parallel.
+pub noinline fn decodeParquetFiles(session: *Session, raw_paths: []const []const u8, cols_filter: ?[]const []const u8, preds: []const Predicate, sym_spec: SymSpec, rg_filter: ?[]const usize) KError!Value {
     if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return error.Unsupported;
     if (raw_paths.len == 0) return error.Domain;
     const alloc = session.allocator;
@@ -1863,10 +2301,10 @@ pub noinline fn decodeParquetFiles(session: *Session, raw_paths: []const []const
         plans.appendAssumeCapacity(try parseParquetHeader(alloc, .{ .file = .{ .fd = fd, .size = @intCast(sz_i) } }, true));
     }
 
-    return decodeParquetPlans(session, plans.items, cols_filter, preds);
+    return decodeParquetPlans(session, plans.items, cols_filter, preds, sym_spec, rg_filter);
 }
 
-noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_filter: ?[]const []const u8, preds: []const Predicate) KError!Value {
+noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_filter: ?[]const []const u8, preds: []const Predicate, sym_spec: SymSpec, rg_filter: ?[]const usize) KError!Value {
     const alloc = session.allocator;
     const heap = &session.heap;
     if (plans.len == 0) return error.Domain;
@@ -1876,6 +2314,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
     const ncols: usize = if (cols_filter) |wants| wants.len else first_leaf.len;
     var total_rows: usize = 0;
     var total_rgs: usize = 0;
+    var global_surv_idx: usize = 0;
 
     for (plans, 0..) |*pl, fi| {
         const sel = try alloc.alloc(usize, ncols);
@@ -1927,6 +2366,18 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
         errdefer surv.deinit(alloc);
         for (pl.row_groups, 0..) |rg, rgi| {
             if (preds.len == 0 or rowGroupMatches(pl.leaf_cols, rg, pred_cols, preds)) {
+                const cur_surv = global_surv_idx;
+                global_surv_idx += 1;
+                if (rg_filter) |want_rgs| {
+                    var wanted = false;
+                    for (want_rgs) |w| {
+                        if (w == cur_surv) {
+                            wanted = true;
+                            break;
+                        }
+                    }
+                    if (!wanted) continue;
+                }
                 try surv.append(alloc, rgi);
                 total_rows += @intCast(rg.num_rows);
             }
@@ -1943,22 +2394,35 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
     const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals.asObj())).payloadMut(.val);
     @memset(vslots, Value.nil());
 
+    const col_str_base = try alloc.alloc(usize, ncols);
+    defer alloc.free(col_str_base);
+    @memset(col_str_base, std.math.maxInt(usize));
+    var num_str_cols: usize = 0;
+
     for (0..ncols) |out_c| {
         const se0 = plans[0].leaf_cols[plans[0].selected_cols[out_c]];
         kslots[out_c] = try session.symbols.intern(se0.name);
-        const dt = try schemaToKiwiDType(se0);
+        const base_dt = try schemaToKiwiDType(se0);
         // Verify compatible output dtype across multi-file inputs
         for (plans[1..]) |pl| {
             const sei = pl.leaf_cols[pl.selected_cols[out_c]];
-            if (try schemaToKiwiDType(sei) != dt) return error.Type;
+            if (try schemaToKiwiDType(sei) != base_dt) return error.Type;
         }
-        const col = try array_mod.initDense(heap, dt, total_rows);
+        const dt: DType = if (base_dt == .val and sym_spec.matches(se0.name)) .sym else base_dt;
         if (dt == .val) {
-            @memset(@as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.val), Value.nil());
-        } else if (dt == .bit) {
-            @memset(@as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.bit), 0);
+            const empty_sa = try heap.allocStringArray(0, 0);
+            vslots[out_c] = Value.obj(&empty_sa.header);
+            if (total_rows > 0) {
+                col_str_base[out_c] = num_str_cols * total_rgs;
+                num_str_cols += 1;
+            }
+        } else {
+            const col = try array_mod.initDense(heap, dt, total_rows);
+            if (dt == .bit) {
+                @memset(@as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.bit), 0);
+            }
+            vslots[out_c] = col;
         }
-        vslots[out_c] = col;
     }
 
     if (total_rows == 0) {
@@ -1966,169 +2430,234 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
         return Value.obj(&tbl.header);
     }
 
-    if (comptime builtin.os.tag != .freestanding and builtin.os.tag != .windows) {
-        if (total_rows >= 32_768 and (ncols >= 2 or total_rgs >= 2)) {
-            const ParTask = struct {
-                out_c: usize,
-                file_idx: usize, // std.math.maxInt(usize) => whole column across all files & RGs (for .bit)
-                rg_idx: usize,
-                row_offset: usize,
-            };
-            const SharedPool = struct {
-                plans: []const ParsedParquet,
-                vslots: []Value,
-                tasks: []const ParTask,
-                retries: []std.atomic.Value(u8),
-                next_task: std.atomic.Value(usize) = .init(0),
-                first_err: std.atomic.Value(u8) = .init(0),
-                err_val: KError = error.Parse,
-
-                fn entry(raw_ptr: ?*anyopaque) callconv(.c) ?*anyopaque {
-                    const self: *@This() = @ptrCast(@alignCast(raw_ptr.?));
-                    self.drain();
-                    return null;
-                }
-
-                fn drain(self: *@This()) void {
-                    while (true) {
-                        if (self.first_err.load(.monotonic) != 0) return;
-                        const idx = self.next_task.fetchAdd(1, .monotonic);
-                        if (idx >= self.tasks.len) return;
-                        const t = self.tasks[idx];
-                        if (self.retries[t.out_c].load(.acquire) != 0) continue;
-                        var local_retry = false;
-                        if (t.file_idx == std.math.maxInt(usize)) {
-                            var off: usize = 0;
-                            for (self.plans) |pl| {
-                                const fc = pl.selected_cols[t.out_c];
-                                for (pl.surviving_rgs) |rgi| {
-                                    decodeChunkFromInput(std.heap.c_allocator, null, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &self.vslots[t.out_c], off, &local_retry) catch |e| {
-                                        if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
-                                        return;
-                                    };
-                                    if (local_retry) {
-                                        self.retries[t.out_c].store(1, .release);
-                                        break;
-                                    }
-                                    off += @intCast(pl.row_groups[rgi].num_rows);
-                                }
-                                if (local_retry) break;
-                            }
-                        } else {
-                            const pl = self.plans[t.file_idx];
-                            const fc = pl.selected_cols[t.out_c];
-                            decodeChunkFromInput(std.heap.c_allocator, null, pl.input, pl.leaf_cols[fc], pl.row_groups[t.rg_idx].columns[fc], &self.vslots[t.out_c], t.row_offset, &local_retry) catch |e| {
-                                if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
-                                return;
-                            };
-                            if (local_retry) self.retries[t.out_c].store(1, .release);
-                        }
-                    }
-                }
-            };
-
-            var tasks: std.ArrayListUnmanaged(ParTask) = .empty;
-            defer tasks.deinit(alloc);
-            var main_cols: std.ArrayListUnmanaged(usize) = .empty;
-            defer main_cols.deinit(alloc);
-
-            for (0..ncols) |out_c| {
-                const dt = vslots[out_c].asObj().dtype;
-                if (dt == .val) {
-                    try main_cols.append(alloc, out_c);
-                } else if (dt == .bit) {
-                    try tasks.append(alloc, .{ .out_c = out_c, .file_idx = std.math.maxInt(usize), .rg_idx = 0, .row_offset = 0 });
-                } else {
-                    var off: usize = 0;
-                    for (plans, 0..) |pl, fi| {
-                        for (pl.surviving_rgs) |rgi| {
-                            try tasks.append(alloc, .{ .out_c = out_c, .file_idx = fi, .rg_idx = rgi, .row_offset = off });
-                            off += @intCast(pl.row_groups[rgi].num_rows);
-                        }
-                    }
-                }
-            }
-
-            if (tasks.items.len >= 2 or (tasks.items.len >= 1 and main_cols.items.len >= 1)) {
-                const retries = try alloc.alloc(std.atomic.Value(u8), ncols);
-                defer alloc.free(retries);
-                for (retries) |*r| r.* = .init(0);
-
-                var pool = SharedPool{
-                    .plans = plans,
-                    .vslots = vslots,
-                    .tasks = tasks.items,
-                    .retries = retries,
+    if (comptime morsel_mod.supported) {
+        if (session.pool) |mpool| {
+            if (total_rows >= 32_768 and (ncols >= 2 or total_rgs >= 2)) {
+                const str_chunks_par: []StrChunkBuf = if (num_str_cols > 0)
+                    try std.heap.c_allocator.alloc(StrChunkBuf, num_str_cols * total_rgs)
+                else
+                    &.{};
+                for (str_chunks_par) |*sc| sc.* = .{};
+                defer if (str_chunks_par.len > 0) {
+                    for (str_chunks_par) |*sc| sc.deinit(std.heap.c_allocator);
+                    std.heap.c_allocator.free(str_chunks_par);
                 };
 
-                const max_workers: usize = @min(
-                    if (main_cols.items.len == 0) tasks.items.len - 1 else tasks.items.len,
-                    12,
-                );
-                var tids: [12]std.c.pthread_t = undefined;
-                var started: [12]bool = @splat(false);
-                for (0..max_workers) |t| {
-                    if (std.c.pthread_create(&tids[t], null, SharedPool.entry, &pool) == .SUCCESS) {
-                        started[t] = true;
-                    }
-                }
+                const ParTask = struct {
+                    out_c: usize,
+                    file_idx: usize, // std.math.maxInt(usize) => whole column across all files & RGs (for .bit)
+                    rg_idx: usize,
+                    row_offset: usize,
+                    str_slot: usize, // std.math.maxInt(usize) => non-string task
+                };
+                const ParCtx = struct {
+                    alloc: std.mem.Allocator,
+                    heap: *Heap,
+                    symbols: *SymbolTable,
+                    plans: []const ParsedParquet,
+                    vslots: []Value,
+                    tasks: []const ParTask,
+                    str_chunks: []StrChunkBuf,
+                    main_cols: []const usize,
+                    retries: []std.atomic.Value(u8),
+                    first_err: std.atomic.Value(u8) = .init(0),
+                    err_val: KError = error.Parse,
+                    main_err: ?KError = null,
 
-                var main_err: ?KError = null;
-                for (main_cols.items) |out_c| {
-                    var off: usize = 0;
-                    for (plans) |pl| {
-                        const fc = pl.selected_cols[out_c];
-                        for (pl.surviving_rgs) |rgi| {
-                            decodeChunkFromInput(alloc, heap, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &vslots[out_c], off, null) catch |e| {
-                                if (main_err == null) main_err = e;
-                                break;
-                            };
-                            off += @intCast(pl.row_groups[rgi].num_rows);
+                    fn runTask(raw: *anyopaque, _: usize, range: morsel_mod.Range) void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        for (range.start..range.end) |idx| {
+                            if (self.first_err.load(.monotonic) != 0) return;
+                            const t = self.tasks[idx];
+                            if (t.str_slot != std.math.maxInt(usize)) {
+                                const pl = self.plans[t.file_idx];
+                                const fc = pl.selected_cols[t.out_c];
+                                const rg = pl.row_groups[t.rg_idx];
+                                decodeStrChunkFromInput(std.heap.c_allocator, pl.input, pl.leaf_cols[fc], rg.columns[fc], @intCast(rg.num_rows), &self.str_chunks[t.str_slot]) catch |e| {
+                                    if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
+                                    return;
+                                };
+                                continue;
+                            }
+                            if (self.retries[t.out_c].load(.acquire) != 0) continue;
+                            var local_retry = false;
+                            if (t.file_idx == std.math.maxInt(usize)) {
+                                var off: usize = 0;
+                                for (self.plans) |pl| {
+                                    const fc = pl.selected_cols[t.out_c];
+                                    for (pl.surviving_rgs) |rgi| {
+                                        decodeChunkFromInput(std.heap.c_allocator, null, null, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &self.vslots[t.out_c], off, &local_retry) catch |e| {
+                                            if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
+                                            return;
+                                        };
+                                        if (local_retry) {
+                                            self.retries[t.out_c].store(1, .release);
+                                            break;
+                                        }
+                                        off += @intCast(pl.row_groups[rgi].num_rows);
+                                    }
+                                    if (local_retry) break;
+                                }
+                            } else {
+                                const pl = self.plans[t.file_idx];
+                                const fc = pl.selected_cols[t.out_c];
+                                decodeChunkFromInput(std.heap.c_allocator, null, null, pl.input, pl.leaf_cols[fc], pl.row_groups[t.rg_idx].columns[fc], &self.vslots[t.out_c], t.row_offset, &local_retry) catch |e| {
+                                    if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
+                                    return;
+                                };
+                                if (local_retry) self.retries[t.out_c].store(1, .release);
+                            }
                         }
-                        if (main_err != null) break;
                     }
-                }
-                if (main_err == null) pool.drain();
 
-                for (0..max_workers) |t| {
-                    if (started[t]) _ = std.c.pthread_join(tids[t], null);
-                }
-                if (main_err) |e| return e;
-                if (pool.first_err.load(.acquire) != 0) return pool.err_val;
+                    fn runMain(raw: *anyopaque) void {
+                        const self: *@This() = @ptrCast(@alignCast(raw));
+                        for (self.main_cols) |out_c| {
+                            var off: usize = 0;
+                            for (self.plans) |pl| {
+                                const fc = pl.selected_cols[out_c];
+                                for (pl.surviving_rgs) |rgi| {
+                                    decodeChunkFromInput(self.alloc, self.heap, self.symbols, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &self.vslots[out_c], off, null) catch |e| {
+                                        if (self.main_err == null) self.main_err = e;
+                                        self.first_err.store(1, .release);
+                                        break;
+                                    };
+                                    off += @intCast(pl.row_groups[rgi].num_rows);
+                                }
+                                if (self.main_err != null) break;
+                            }
+                        }
+                    }
+                };
 
-                // Retry any optional INT32 column that encountered a null and needs heap widening to i64
+                var tasks: std.ArrayListUnmanaged(ParTask) = .empty;
+                defer tasks.deinit(alloc);
+                var main_cols: std.ArrayListUnmanaged(usize) = .empty;
+                defer main_cols.deinit(alloc);
+
                 for (0..ncols) |out_c| {
-                    if (retries[out_c].load(.acquire) != 0) {
-                        const old_d: *DenseHeader = @fieldParentPtr("header", vslots[out_c].asObj());
-                        const widened = try array_mod.initDense(heap, .i64, old_d.len);
-                        heap.release(vslots[out_c]);
-                        vslots[out_c] = widened;
+                    const dt = vslots[out_c].asObj().dtype;
+                    if (dt == .sym) {
+                        try main_cols.append(alloc, out_c);
+                    } else if (dt == .val) {
+                        const sbase = col_str_base[out_c];
                         var off: usize = 0;
-                        for (plans) |pl| {
-                            const fc = pl.selected_cols[out_c];
+                        var rg_seq: usize = 0;
+                        for (plans, 0..) |pl, fi| {
                             for (pl.surviving_rgs) |rgi| {
-                                try decodeChunkFromInput(alloc, heap, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &vslots[out_c], off, null);
+                                try tasks.append(alloc, .{
+                                    .out_c = out_c,
+                                    .file_idx = fi,
+                                    .rg_idx = rgi,
+                                    .row_offset = off,
+                                    .str_slot = sbase + rg_seq,
+                                });
+                                off += @intCast(pl.row_groups[rgi].num_rows);
+                                rg_seq += 1;
+                            }
+                        }
+                    } else if (dt == .bit) {
+                        try tasks.append(alloc, .{ .out_c = out_c, .file_idx = std.math.maxInt(usize), .rg_idx = 0, .row_offset = 0, .str_slot = std.math.maxInt(usize) });
+                    } else {
+                        var off: usize = 0;
+                        for (plans, 0..) |pl, fi| {
+                            for (pl.surviving_rgs) |rgi| {
+                                try tasks.append(alloc, .{ .out_c = out_c, .file_idx = fi, .rg_idx = rgi, .row_offset = off, .str_slot = std.math.maxInt(usize) });
                                 off += @intCast(pl.row_groups[rgi].num_rows);
                             }
                         }
                     }
                 }
 
-                const tbl = try heap.allocTable(keys, vals);
-                return Value.obj(&tbl.header);
+                if (tasks.items.len >= 2 or (tasks.items.len >= 1 and main_cols.items.len >= 1)) {
+                    const retries = try alloc.alloc(std.atomic.Value(u8), ncols);
+                    defer alloc.free(retries);
+                    for (retries) |*r| r.* = .init(0);
+
+                    var ctx = ParCtx{
+                        .alloc = alloc,
+                        .heap = heap,
+                        .symbols = &session.symbols,
+                        .plans = plans,
+                        .vslots = vslots,
+                        .tasks = tasks.items,
+                        .str_chunks = str_chunks_par,
+                        .main_cols = main_cols.items,
+                        .retries = retries,
+                    };
+                    const has_main = main_cols.items.len > 0;
+                    _ = mpool.runErasedWithMain(
+                        tasks.items.len,
+                        1,
+                        morsel_mod.default_max_workers,
+                        @ptrCast(&ctx),
+                        ParCtx.runTask,
+                        if (has_main) @ptrCast(&ctx) else null,
+                        if (has_main) ParCtx.runMain else null,
+                    );
+                    if (ctx.main_err) |e| return e;
+                    if (ctx.first_err.load(.acquire) != 0) return ctx.err_val;
+
+                    for (0..ncols) |out_c| {
+                        const sbase = col_str_base[out_c];
+                        if (sbase != std.math.maxInt(usize)) {
+                            const sa_val = try stitchStrChunks(heap, total_rows, str_chunks_par[sbase .. sbase + total_rgs]);
+                            heap.release(vslots[out_c]);
+                            vslots[out_c] = sa_val;
+                        } else if (retries[out_c].load(.acquire) != 0) {
+                            const old_d: *DenseHeader = @fieldParentPtr("header", vslots[out_c].asObj());
+                            const widened = try array_mod.initDense(heap, .i64, old_d.len);
+                            heap.release(vslots[out_c]);
+                            vslots[out_c] = widened;
+                            var off: usize = 0;
+                            for (plans) |pl| {
+                                const fc = pl.selected_cols[out_c];
+                                for (pl.surviving_rgs) |rgi| {
+                                    try decodeChunkFromInput(alloc, heap, &session.symbols, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &vslots[out_c], off, null);
+                                    off += @intCast(pl.row_groups[rgi].num_rows);
+                                }
+                            }
+                        }
+                    }
+
+                    const tbl = try heap.allocTable(keys, vals);
+                    return Value.obj(&tbl.header);
+                }
             }
         }
     }
 
+    const str_chunks_ser: []StrChunkBuf = if (num_str_cols > 0) try alloc.alloc(StrChunkBuf, num_str_cols * total_rgs) else &.{};
+    for (str_chunks_ser) |*sc| sc.* = .{};
+    defer if (str_chunks_ser.len > 0) {
+        for (str_chunks_ser) |*sc| sc.deinit(alloc);
+        alloc.free(str_chunks_ser);
+    };
+
     var row_offset: usize = 0;
+    var rg_seq_ser: usize = 0;
     for (plans) |pl| {
         for (pl.surviving_rgs) |rgi| {
             const rg = pl.row_groups[rgi];
             for (0..ncols) |out_c| {
                 const fc = pl.selected_cols[out_c];
-                try decodeChunkFromInput(alloc, heap, pl.input, pl.leaf_cols[fc], rg.columns[fc], &vslots[out_c], row_offset, null);
+                const sbase = col_str_base[out_c];
+                if (sbase != std.math.maxInt(usize)) {
+                    try decodeStrChunkFromInput(alloc, pl.input, pl.leaf_cols[fc], rg.columns[fc], @intCast(rg.num_rows), &str_chunks_ser[sbase + rg_seq_ser]);
+                } else {
+                    try decodeChunkFromInput(alloc, heap, &session.symbols, pl.input, pl.leaf_cols[fc], rg.columns[fc], &vslots[out_c], row_offset, null);
+                }
             }
             row_offset += @intCast(rg.num_rows);
+            rg_seq_ser += 1;
+        }
+    }
+    for (0..ncols) |out_c| {
+        const sbase = col_str_base[out_c];
+        if (sbase != std.math.maxInt(usize)) {
+            const sa_val = try stitchStrChunks(heap, total_rows, str_chunks_ser[sbase .. sbase + total_rgs]);
+            heap.release(vslots[out_c]);
+            vslots[out_c] = sa_val;
         }
     }
 

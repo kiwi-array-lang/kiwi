@@ -4,6 +4,7 @@ from .bridge import (
     STATUS_NAMES,
     ArrowExport,
     BridgeError,
+    DLPackTensor,
     EvalResult,
     Session,
     find_cli_path,
@@ -12,13 +13,14 @@ from .bridge import (
 )
 from .notebook import load_ipython_extension, session, unload_ipython_extension
 
-__version__ = "0.7.1"
+__version__ = "0.8.0"
 
 __all__ = [
     "__version__",
     "STATUS_NAMES",
     "ArrowExport",
     "BridgeError",
+    "DLPackTensor",
     "EvalResult",
     "Session",
     "find_cli_path",

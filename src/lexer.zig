@@ -436,6 +436,80 @@ fn lexNumber(src: []const u8, i_ptr: *usize) KError!TokenKind {
     return if (is_float) .float_lit else .int_lit;
 }
 
+pub const SyntaxToken = extern struct {
+    kind: u32 = 0,
+    start: u32 = 0,
+    end: u32 = 0,
+};
+
+fn emitCommentInGap(src: []const u8, gap_start: usize, gap_end: usize, out_tokens: ?[*]SyntaxToken, out_cap: usize, total: *usize) void {
+    var i = gap_start;
+    while (i < gap_end) {
+        if (src[i] == '/' and (i == 0 or src[i - 1] == ' ' or src[i - 1] == '\t' or src[i - 1] == '\n' or src[i - 1] == '\r')) {
+            var end = i;
+            while (end < gap_end and src[end] != '\n' and src[end] != '\r') : (end += 1) {}
+            if (out_tokens) |dst| {
+                if (total.* < out_cap) {
+                    dst[total.*] = .{ .kind = 7, .start = @intCast(i), .end = @intCast(end) };
+                }
+            }
+            total.* += 1;
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Shared stateless syntax highlighter used by both `kiwi_bridge.zig` (`kiwi_tokenize`)
+/// and `wasm_api.zig` (`kiwi_syntax_tokenize`).
+/// Kind IDs: 1=number, 2=string, 3=symbol, 4=ident, 5=verb, 6=adverb, 7=comment, 8=punct, 9=lambda.
+pub noinline fn syntaxTokenize(
+    allocator: std.mem.Allocator,
+    raw: []const u8,
+    out_tokens: ?[*]SyntaxToken,
+    out_capacity: usize,
+) usize {
+    if (raw.len == 0) return 0;
+    const toks = tokenize(allocator, raw) catch return 0;
+    defer allocator.free(toks);
+
+    var total: usize = 0;
+    var cursor: usize = 0;
+
+    for (toks) |t| {
+        const t_start: usize = t.start;
+        const t_end: usize = t_start + t.len;
+        if (t_start > cursor) {
+            emitCommentInGap(raw, cursor, @min(t_start, raw.len), out_tokens, out_capacity, &total);
+        }
+        if (t.kind != .eof and t.kind != .newline) {
+            const kind: u32 = switch (t.kind) {
+                .int_lit, .float_lit, .bool_lit, .bytes_lit => 1,
+                .string_lit => 2,
+                .sym_lit => 3,
+                .ident => 4,
+                .verb, .double_colon => 5,
+                .adverb_over, .adverb_scan, .adverb_each, .adverb_each_right, .adverb_each_left, .adverb_each_prior => 6,
+                .lbrace, .rbrace => 9,
+                .lparen, .rparen, .lbracket, .rbracket, .semicolon => 8,
+                else => 0,
+            };
+            if (out_tokens) |dst| {
+                if (total < out_capacity) {
+                    dst[total] = .{ .kind = kind, .start = @intCast(t_start), .end = @intCast(t_end) };
+                }
+            }
+            total += 1;
+        }
+        if (t_end > cursor) cursor = @min(t_end, raw.len);
+    }
+    if (cursor < raw.len) {
+        emitCommentInGap(raw, cursor, raw.len, out_tokens, out_capacity, &total);
+    }
+    return total;
+}
+
 test "lexer handles spaced minus, vectors, bools, bytes, symbols, adverbs, and comments" {
     const allocator = std.testing.allocator;
 

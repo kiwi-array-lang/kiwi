@@ -363,18 +363,26 @@ const msl_source: [:0]const u8 =
     \\    }
     \\}
     \\
-    \\kernel void reduce_rows_small_f32(device const float* a [[buffer(0)]],
+    \\inline float load_any_f(device const uchar* base, uint dt, uint idx) {
+    \\    if (dt == 0u) return ((device const float*)base)[idx];
+    \\    if (dt == 1u) return float(((device const half*)base)[idx]);
+    \\    return as_type<float>(uint(((device const ushort*)base)[idx]) << 16u);
+    \\}
+    \\
+    \\kernel void reduce_rows_small_f32(device const uchar* a [[buffer(0)]],
     \\                                  device float* out [[buffer(1)]],
     \\                                  constant uint& rows [[buffer(2)]],
     \\                                  constant uint& cols [[buffer(3)]],
-    \\                                  constant uint& op [[buffer(4)]],
+    \\                                  constant uint& op_raw [[buffer(4)]],
     \\                                  uint r [[thread_position_in_grid]]) {
     \\    if (r >= rows) return;
-    \\    device const float* row = a + r * cols;
-    \\    float acc = (op == 0u) ? 0.0f : row[0];
+    \\    uint dt = op_raw >> 8u;
+    \\    uint op = op_raw & 0xffu;
+    \\    uint roff = r * cols;
+    \\    float acc = (op == 0u) ? 0.0f : load_any_f(a, dt, roff);
     \\    uint c0 = (op == 0u) ? 0u : 1u;
     \\    for (uint c = c0; c < cols; ++c) {
-    \\        float v = row[c];
+    \\        float v = load_any_f(a, dt, roff + c);
     \\        if (op == 0u) acc += v;
     \\        else if (op == 1u) acc = min(acc, v);
     \\        else acc = max(acc, v);
@@ -382,21 +390,23 @@ const msl_source: [:0]const u8 =
     \\    out[r] = acc;
     \\}
     \\
-    \\kernel void reduce_rows_wide_f32(device const float* a [[buffer(0)]],
+    \\kernel void reduce_rows_wide_f32(device const uchar* a [[buffer(0)]],
     \\                                 device float* out [[buffer(1)]],
     \\                                 constant uint& cols [[buffer(2)]],
-    \\                                 constant uint& op [[buffer(3)]],
+    \\                                 constant uint& op_raw [[buffer(3)]],
     \\                                 uint tid [[thread_position_in_threadgroup]],
     \\                                 uint r [[threadgroup_position_in_grid]],
     \\                                 uint simd_lane [[thread_index_in_simdgroup]],
     \\                                 uint simd_idx [[simdgroup_index_in_threadgroup]],
     \\                                 uint simd_size [[threads_per_simdgroup]]) {
     \\    threadgroup float smem[32];
-    \\    device const float* row = a + r * cols;
+    \\    uint dt = op_raw >> 8u;
+    \\    uint op = op_raw & 0xffu;
+    \\    uint roff = r * cols;
     \\    float ident = (op == 0u) ? 0.0f : ((op == 1u) ? INFINITY : -INFINITY);
     \\    float acc = ident;
     \\    for (uint c = tid; c < cols; c += 256u) {
-    \\        float v = row[c];
+    \\        float v = load_any_f(a, dt, roff + c);
     \\        if (op == 0u) acc += v;
     \\        else if (op == 1u) acc = min(acc, v);
     \\        else acc = max(acc, v);
@@ -419,18 +429,20 @@ const msl_source: [:0]const u8 =
     \\    }
     \\}
     \\
-    \\kernel void argmax_rows_small_f32(device const float* a [[buffer(0)]],
+    \\kernel void argmax_rows_small_f32(device const uchar* a [[buffer(0)]],
     \\                                  device int* out [[buffer(1)]],
     \\                                  constant uint& rows [[buffer(2)]],
     \\                                  constant uint& cols [[buffer(3)]],
-    \\                                  constant uint& desc [[buffer(4)]],
+    \\                                  constant uint& desc_raw [[buffer(4)]],
     \\                                  uint r [[thread_position_in_grid]]) {
     \\    if (r >= rows) return;
-    \\    device const float* row = a + r * cols;
-    \\    float best = row[0];
+    \\    uint dt = desc_raw >> 8u;
+    \\    uint desc = desc_raw & 0xffu;
+    \\    uint roff = r * cols;
+    \\    float best = load_any_f(a, dt, roff);
     \\    uint best_idx = 0u;
     \\    for (uint c = 1u; c < cols; ++c) {
-    \\        float v = row[c];
+    \\        float v = load_any_f(a, dt, roff + c);
     \\        bool better = desc ? ((isnan(best) && !isnan(v)) || (v > best))
     \\                           : ((!isnan(best) && isnan(v)) || (v < best));
     \\        if (better) { best = v; best_idx = c; }
@@ -438,19 +450,21 @@ const msl_source: [:0]const u8 =
     \\    out[r] = (int)best_idx;
     \\}
     \\
-    \\kernel void argmax_rows_wide_f32(device const float* a [[buffer(0)]],
+    \\kernel void argmax_rows_wide_f32(device const uchar* a [[buffer(0)]],
     \\                                 device int* out [[buffer(1)]],
     \\                                 constant uint& cols [[buffer(2)]],
-    \\                                 constant uint& desc [[buffer(3)]],
+    \\                                 constant uint& desc_raw [[buffer(3)]],
     \\                                 uint tid [[thread_position_in_threadgroup]],
     \\                                 uint r [[threadgroup_position_in_grid]]) {
     \\    threadgroup float s_val[256];
     \\    threadgroup uint s_idx[256];
-    \\    device const float* row = a + r * cols;
+    \\    uint dt = desc_raw >> 8u;
+    \\    uint desc = desc_raw & 0xffu;
+    \\    uint roff = r * cols;
     \\    float best = desc ? -INFINITY : INFINITY;
     \\    uint best_idx = 0xFFFFFFFFu;
     \\    for (uint c = tid; c < cols; c += 256u) {
-    \\        float v = row[c];
+    \\        float v = load_any_f(a, dt, roff + c);
     \\        bool better = (best_idx == 0xFFFFFFFFu) ||
     \\            (desc ? ((isnan(best) && !isnan(v)) || (v > best) || (v == best && c < best_idx))
     \\                  : ((!isnan(best) && isnan(v)) || (v < best) || (v == best && c < best_idx)));
@@ -477,33 +491,68 @@ const msl_source: [:0]const u8 =
     \\    if (tid == 0u) out[r] = (int)((s_idx[0] == 0xFFFFFFFFu) ? 0u : s_idx[0]);
     \\}
     \\
-    \\kernel void broadcast2d_f32(device const float* a [[buffer(0)]],
-    \\                            device const float* v [[buffer(1)]],
+    \\kernel void broadcast2d_f32(device const uchar* a [[buffer(0)]],
+    \\                            device const uchar* v [[buffer(1)]],
     \\                            device float* out [[buffer(2)]],
     \\                            constant uint& n [[buffer(3)]],
     \\                            constant uint& cols [[buffer(4)]],
-    \\                            constant uint& op [[buffer(5)]],
+    \\                            constant uint& op_raw [[buffer(5)]],
     \\                            constant uint& by_row [[buffer(6)]],
     \\                            constant uint& swap [[buffer(7)]],
     \\                            uint tid [[thread_position_in_grid]]) {
     \\    uint base = tid * 4u;
     \\    if (base >= n) return;
-    \\    if (!by_row && base + 3u < n && (base / cols) == ((base + 3u) / cols)) {
-    \\        float4 x = *(device const float4*)(a + base);
-    \\        float4 s = float4(v[base / cols]);
-    \\        *(device float4*)(out + base) = swap ? eval_bin4(s, x, op) : eval_bin4(x, s, op);
-    \\        return;
-    \\    }
-    \\    if (by_row && base + 3u < n && (base % cols) + 3u < cols) {
-    \\        uint c = base % cols;
-    \\        float4 x = *(device const float4*)(a + base);
-    \\        float4 y = float4(v[c], v[c + 1u], v[c + 2u], v[c + 3u]);
-    \\        *(device float4*)(out + base) = swap ? eval_bin4(y, x, op) : eval_bin4(x, y, op);
-    \\        return;
+    \\    uint adt = (op_raw >> 8u) & 3u;
+    \\    uint vdt = (op_raw >> 10u) & 3u;
+    \\    uint op = op_raw & 0xffu;
+    \\    if (adt == 0u && vdt == 0u) {
+    \\        device const float* af = (device const float*)a;
+    \\        device const float* vf = (device const float*)v;
+    \\        if (!by_row && base + 3u < n && (base / cols) == ((base + 3u) / cols)) {
+    \\            float4 x = *(device const float4*)(af + base);
+    \\            float4 s = float4(vf[base / cols]);
+    \\            *(device float4*)(out + base) = swap ? eval_bin4(s, x, op) : eval_bin4(x, s, op);
+    \\            return;
+    \\        }
+    \\        if (by_row && base + 3u < n && (base % cols) + 3u < cols) {
+    \\            uint c = base % cols;
+    \\            float4 x = *(device const float4*)(af + base);
+    \\            float4 y = float4(vf[c], vf[c + 1u], vf[c + 2u], vf[c + 3u]);
+    \\            *(device float4*)(out + base) = swap ? eval_bin4(y, x, op) : eval_bin4(x, y, op);
+    \\            return;
+    \\        }
     \\    }
     \\    for (uint i = base; i < min(base + 4u, n); ++i) {
-    \\        float ve = by_row ? v[i % cols] : v[i / cols];
-    \\        out[i] = swap ? eval_bin1(ve, a[i], op) : eval_bin1(a[i], ve, op);
+    \\        float ae = load_any_f(a, adt, i);
+    \\        float ve = load_any_f(v, vdt, by_row ? (i % cols) : (i / cols));
+    \\        out[i] = swap ? eval_bin1(ve, ae, op) : eval_bin1(ae, ve, op);
+    \\    }
+    \\}
+    \\
+    \\kernel void bf16_to_f32(device const ushort* src [[buffer(0)]],
+    \\                        device float* dst [[buffer(1)]],
+    \\                        constant uint& n [[buffer(2)]],
+    \\                        uint tid [[thread_position_in_grid]]) {
+    \\    uint base = tid * 4u;
+    \\    if (base + 3u < n) {
+    \\        ushort4 b = *(device const ushort4*)(src + base);
+    \\        *(device float4*)(dst + base) = as_type<float4>(uint4(b) << 16u);
+    \\    } else {
+    \\        for (uint i = base; i < min(base + 4u, n); ++i) {
+    \\            dst[i] = as_type<float>(uint(src[i]) << 16u);
+    \\        }
+    \\    }
+    \\}
+    \\
+    \\kernel void f32_to_bf16(device const float* src [[buffer(0)]],
+    \\                        device ushort* dst [[buffer(1)]],
+    \\                        constant uint& n [[buffer(2)]],
+    \\                        uint tid [[thread_position_in_grid]]) {
+    \\    uint base = tid * 4u;
+    \\    for (uint i = base; i < min(base + 4u, n); ++i) {
+    \\        uint u = as_type<uint>(src[i]);
+    \\        u += ((u & 0x7fffffffu) > 0x7f800000u) ? 0x00400000u : (0x7fffu + ((u >> 16) & 1u));
+    \\        dst[i] = ushort(u >> 16);
     \\    }
     \\}
 ;
@@ -549,7 +598,7 @@ const MpsMatmulKey = struct {
     k: usize = 0,
     trans_a: bool = false,
     trans_b: bool = false,
-    is_f16: bool = false,
+    dtype_code: u8 = 0, // 0 = f32, 1 = f16, 2 = bf16
 };
 
 const MpsMatmulCacheEntry = struct {
@@ -567,6 +616,7 @@ const FusedPipeKey = struct {
     hash: u64 = 0,
     scalar_mask: u8 = 0,
     bcast_axis0_mask: u8 = 0,
+    dtype_bits: u16 = 0,
 };
 
 const FusedPipeCacheEntry = struct {
@@ -673,6 +723,8 @@ pub const MetalContext = struct {
     argmax_rows_small_pipe: Id,
     argmax_rows_wide_pipe: Id,
     broadcast2d_pipe: Id,
+    bf16_to_f32_pipe: Id,
+    f32_to_bf16_pipe: Id,
 
     buf_a: PooledBuffer = .{},
     buf_b: PooledBuffer = .{},
@@ -763,6 +815,10 @@ pub const MetalContext = struct {
         errdefer releaseObj(rt, argmax_rows_wide_pipe);
         const broadcast2d_pipe = compilePipeline(rt, device, library, "broadcast2d_f32") orelse return null;
         errdefer releaseObj(rt, broadcast2d_pipe);
+        const bf16_to_f32_pipe = compilePipeline(rt, device, library, "bf16_to_f32") orelse return null;
+        errdefer releaseObj(rt, bf16_to_f32_pipe);
+        const f32_to_bf16_pipe = compilePipeline(rt, device, library, "f32_to_bf16") orelse return null;
+        errdefer releaseObj(rt, f32_to_bf16_pipe);
 
         self.* = .{
             .allocator = allocator,
@@ -779,6 +835,8 @@ pub const MetalContext = struct {
             .argmax_rows_small_pipe = argmax_rows_small_pipe,
             .argmax_rows_wide_pipe = argmax_rows_wide_pipe,
             .broadcast2d_pipe = broadcast2d_pipe,
+            .bf16_to_f32_pipe = bf16_to_f32_pipe,
+            .f32_to_bf16_pipe = f32_to_bf16_pipe,
         };
         registerMetalContext(self);
         heap_mod.gpu_sync_fn = &metalFlushForDense;
@@ -820,6 +878,8 @@ pub const MetalContext = struct {
         releaseObj(rt, self.argmax_rows_small_pipe);
         releaseObj(rt, self.argmax_rows_wide_pipe);
         releaseObj(rt, self.broadcast2d_pipe);
+        releaseObj(rt, self.bf16_to_f32_pipe);
+        releaseObj(rt, self.f32_to_bf16_pipe);
         releaseObj(rt, self.library);
         releaseObj(rt, self.queue);
         releaseObj(rt, self.device);
@@ -1027,6 +1087,15 @@ pub const MetalContext = struct {
         return .{ .buf = self.small_stage.buf.?, .off = off };
     }
 
+    inline fn gpuDtCode(dt: heap_mod.DType) ?u32 {
+        return switch (dt) {
+            .f32 => 0,
+            .f16 => 1,
+            .bf16 => 2,
+            else => null,
+        };
+    }
+
     pub fn reduceRowsF32Resident(
         self: *MetalContext,
         op: ReduceOp,
@@ -1036,21 +1105,21 @@ pub const MetalContext = struct {
         cols: usize,
     ) bool {
         if (rows == 0 or cols == 0 or rows > std.math.maxInt(u32) or cols > std.math.maxInt(u32)) return false;
-        if (!canWrapDenseNoCopy(a_dense)) return false;
+        const adt = gpuDtCode(a_dense.header.dtype) orelse return false;
         const rt = self.rt;
         const pool = rt.autoreleasePush();
         defer rt.autoreleasePop(pool);
 
         const enc = self.ensureActiveEncoder() orelse return false;
-        const a_buf = self.bindDenseNoCopy(a_dense) orelse return false;
+        const a_b = self.bindDenseOrStageRead(a_dense, rows * cols * a_dense.header.dtype.elemBytes()) orelse return false;
         const out_b = self.bindDenseOrStageWrite(out_dense, rows * @sizeOf(f32)) orelse return false;
 
         var rows_u32: u32 = @intCast(rows);
         var cols_u32: u32 = @intCast(cols);
-        var op_u32: u32 = @intFromEnum(op);
+        var op_u32: u32 = (adt << 8) | @intFromEnum(op);
         if (cols < 64) {
             setPipeline(rt, enc, self.reduce_rows_small_pipe);
-            setBuffer(rt, enc, a_buf, heap_mod.dense_payload_offset, 0);
+            setBuffer(rt, enc, a_b.buf, a_b.off, 0);
             setBuffer(rt, enc, out_b.buf, out_b.off, 1);
             setBytes(rt, enc, &rows_u32, @sizeOf(u32), 2);
             setBytes(rt, enc, &cols_u32, @sizeOf(u32), 3);
@@ -1058,7 +1127,7 @@ pub const MetalContext = struct {
             dispatch1D(rt, enc, self.reduce_rows_small_pipe, rows);
         } else {
             setPipeline(rt, enc, self.reduce_rows_wide_pipe);
-            setBuffer(rt, enc, a_buf, heap_mod.dense_payload_offset, 0);
+            setBuffer(rt, enc, a_b.buf, a_b.off, 0);
             setBuffer(rt, enc, out_b.buf, out_b.off, 1);
             setBytes(rt, enc, &cols_u32, @sizeOf(u32), 2);
             setBytes(rt, enc, &op_u32, @sizeOf(u32), 3);
@@ -1079,21 +1148,21 @@ pub const MetalContext = struct {
         cols: usize,
     ) bool {
         if (rows == 0 or cols == 0 or rows > std.math.maxInt(u32) or cols > std.math.maxInt(i32)) return false;
-        if (!canWrapDenseNoCopy(a_dense)) return false;
+        const adt = gpuDtCode(a_dense.header.dtype) orelse return false;
         const rt = self.rt;
         const pool = rt.autoreleasePush();
         defer rt.autoreleasePop(pool);
 
         const enc = self.ensureActiveEncoder() orelse return false;
-        const a_buf = self.bindDenseNoCopy(a_dense) orelse return false;
+        const a_b = self.bindDenseOrStageRead(a_dense, rows * cols * a_dense.header.dtype.elemBytes()) orelse return false;
         const out_b = self.bindDenseOrStageWrite(out_dense, rows * @sizeOf(i32)) orelse return false;
 
         var rows_u32: u32 = @intCast(rows);
         var cols_u32: u32 = @intCast(cols);
-        var desc_u32: u32 = if (descending) 1 else 0;
+        var desc_u32: u32 = (adt << 8) | @as(u32, if (descending) 1 else 0);
         if (cols < 64) {
             setPipeline(rt, enc, self.argmax_rows_small_pipe);
-            setBuffer(rt, enc, a_buf, heap_mod.dense_payload_offset, 0);
+            setBuffer(rt, enc, a_b.buf, a_b.off, 0);
             setBuffer(rt, enc, out_b.buf, out_b.off, 1);
             setBytes(rt, enc, &rows_u32, @sizeOf(u32), 2);
             setBytes(rt, enc, &cols_u32, @sizeOf(u32), 3);
@@ -1101,7 +1170,7 @@ pub const MetalContext = struct {
             dispatch1D(rt, enc, self.argmax_rows_small_pipe, rows);
         } else {
             setPipeline(rt, enc, self.argmax_rows_wide_pipe);
-            setBuffer(rt, enc, a_buf, heap_mod.dense_payload_offset, 0);
+            setBuffer(rt, enc, a_b.buf, a_b.off, 0);
             setBuffer(rt, enc, out_b.buf, out_b.off, 1);
             setBytes(rt, enc, &cols_u32, @sizeOf(u32), 2);
             setBytes(rt, enc, &desc_u32, @sizeOf(u32), 3);
@@ -1126,24 +1195,25 @@ pub const MetalContext = struct {
     ) bool {
         const n = rows * cols;
         if (n == 0 or n > std.math.maxInt(u32) or cols > std.math.maxInt(u32)) return false;
-        if (!canWrapDenseNoCopy(a_dense) or !canWrapDenseNoCopy(out_dense)) return false;
+        const adt = gpuDtCode(a_dense.header.dtype) orelse return false;
+        const vdt = gpuDtCode(v_dense.header.dtype) orelse return false;
         const v_len = if (by_row) cols else rows;
         const rt = self.rt;
         const pool = rt.autoreleasePush();
         defer rt.autoreleasePop(pool);
 
         const enc = self.ensureActiveEncoder() orelse return false;
-        const a_buf = self.bindDenseNoCopy(a_dense) orelse return false;
-        const v_b = self.bindDenseOrStageRead(v_dense, v_len * @sizeOf(f32)) orelse return false;
-        const out_buf = self.bindDenseNoCopy(out_dense) orelse return false;
+        const a_b = self.bindDenseOrStageRead(a_dense, n * a_dense.header.dtype.elemBytes()) orelse return false;
+        const v_b = self.bindDenseOrStageRead(v_dense, v_len * v_dense.header.dtype.elemBytes()) orelse return false;
+        const out_b = self.bindDenseOrStageWrite(out_dense, n * @sizeOf(f32)) orelse return false;
 
         setPipeline(rt, enc, self.broadcast2d_pipe);
-        setBuffer(rt, enc, a_buf, heap_mod.dense_payload_offset, 0);
+        setBuffer(rt, enc, a_b.buf, a_b.off, 0);
         setBuffer(rt, enc, v_b.buf, v_b.off, 1);
-        setBuffer(rt, enc, out_buf, heap_mod.dense_payload_offset, 2);
+        setBuffer(rt, enc, out_b.buf, out_b.off, 2);
         var n_u32: u32 = @intCast(n);
         var cols_u32: u32 = @intCast(cols);
-        var op_u32: u32 = op_code;
+        var op_u32: u32 = (adt << 8) | (vdt << 10) | @as(u32, op_code);
         var by_row_u32: u32 = if (by_row) 1 else 0;
         var swap_u32: u32 = if (swap) 1 else 0;
         setBytes(rt, enc, &n_u32, @sizeOf(u32), 3);
@@ -1153,7 +1223,6 @@ pub const MetalContext = struct {
         setBytes(rt, enc, &swap_u32, @sizeOf(u32), 7);
         dispatch1D(rt, enc, self.broadcast2d_pipe, (n + 3) / 4);
 
-        out_dense.header.flags.gpu_dirty = true;
         self.pending_ops += 1;
         self.dispatches_unary += 1;
         return true;
@@ -1326,15 +1395,13 @@ pub const MetalContext = struct {
         cols: usize,
     ) fusion_mod.FusedGpuResult {
         if (n == 0 or n > std.math.maxInt(u32) or cols > std.math.maxInt(u32)) return .none;
-        if (plan.reduce == .none) {
-            const od = out_dense orelse return .none;
-            if (!canWrapDenseNoCopy(od)) return .none;
-        }
+        if (plan.reduce == .none and out_dense == null) return .none;
         const rt = self.rt;
         const pool = rt.autoreleasePush();
         defer rt.autoreleasePop(pool);
 
-        const pipe = self.getOrCompileFusedPipe(plan, scalar_mask, bcast_axis0_mask) orelse return .none;
+        const dtype_bits = fusion_mod.packInputDTypeBits(plan.num_inputs, denses);
+        const pipe = self.getOrCompileFusedPipe(plan, scalar_mask, bcast_axis0_mask, dtype_bits) orelse return .none;
 
         // Pack constants + scalar inputs into a single `constant float* c` buffer (no recompilation when values change!)
         var const_buf: [fusion_mod.max_nodes + fusion_mod.max_inputs]f32 = @splat(0.0);
@@ -1359,7 +1426,7 @@ pub const MetalContext = struct {
             if ((scalar_mask & (@as(u8, 1) << @intCast(ii))) != 0) continue;
             const d = denses[ii] orelse return .none;
             const is_bcast = (bcast_axis0_mask & (@as(u8, 1) << @intCast(ii))) != 0;
-            const byte_len = (if (is_bcast) rows else n) * @sizeOf(f32);
+            const byte_len = (if (is_bcast) rows else n) * d.header.dtype.elemBytes();
             const bound = self.bindDenseOrStageRead(d, byte_len) orelse return .none;
             setBuffer(rt, enc, bound.buf, bound.off, buf_idx);
             buf_idx += 1;
@@ -1367,8 +1434,8 @@ pub const MetalContext = struct {
 
         if (plan.reduce == .none) {
             const od = out_dense.?;
-            const out_buf = self.bindDenseNoCopy(od) orelse return .none;
-            setBuffer(rt, enc, out_buf, heap_mod.dense_payload_offset, buf_idx);
+            const out_b = self.bindDenseOrStageWrite(od, n * plan.out_dtype.elemBytes()) orelse return .none;
+            setBuffer(rt, enc, out_b.buf, out_b.off, buf_idx);
         } else {
             setBuffer(rt, enc, self.buf_out.buf.?, 0, buf_idx);
         }
@@ -1382,9 +1449,7 @@ pub const MetalContext = struct {
         setPipeline(rt, enc, pipe);
         if (plan.reduce == .none) {
             dispatch1D(rt, enc, pipe, (n + 3) / 4);
-            const od = out_dense.?;
-            od.header.flags.gpu_dirty = true;
-            od.header.flags.gpu_cached = true;
+            self.pending_ops += 1;
             self.dispatches_unary += 1;
             return .array;
         }
@@ -1421,24 +1486,27 @@ pub const MetalContext = struct {
         plan: *const fusion_mod.FusedPlan,
         scalar_mask: u8,
         bcast_axis0_mask: u8,
+        dtype_bits: u16,
     ) ?Id {
         const key = FusedPipeKey{
             .hash = plan.hash,
             .scalar_mask = scalar_mask,
             .bcast_axis0_mask = bcast_axis0_mask,
+            .dtype_bits = dtype_bits,
         };
         for (self.fused_cache) |entry| {
             if (entry.pipe != null and
                 entry.key.hash == key.hash and
                 entry.key.scalar_mask == key.scalar_mask and
-                entry.key.bcast_axis0_mask == key.bcast_axis0_mask)
+                entry.key.bcast_axis0_mask == key.bcast_axis0_mask and
+                entry.key.dtype_bits == key.dtype_bits)
             {
                 return entry.pipe;
             }
         }
 
         var src_buf: [8192]u8 = undefined;
-        const src_z = buildFusedMsl(&src_buf, plan, scalar_mask, bcast_axis0_mask) orelse return null;
+        const src_z = buildFusedMsl(&src_buf, plan, scalar_mask, bcast_axis0_mask, dtype_bits) orelse return null;
         const ns_src = nsString(self.rt, src_z.ptr) orelse return null;
         var err_obj: ?Id = null;
         const f_lib = msgSend(self.rt, *const fn (Id, Sel, Id, ?Id, *?Id) callconv(.c) ?Id);
@@ -1481,57 +1549,95 @@ pub const MetalContext = struct {
         trans_a: bool,
         trans_b: bool,
     ) bool {
-        if (comptime T != f32 and T != f16) return false;
+        if (comptime T != f32 and T != f16 and T != u16) return false;
         const rt = self.rt;
         if (!rt.has_mps or batch == 0 or m == 0 or n == 0 or k == 0) return false;
-        if (!canWrapDenseNoCopy(a_dense) or !canWrapDenseNoCopy(b_dense) or !canWrapDenseNoCopy(out_dense)) return false;
 
         const a_rows = if (trans_a) k else m;
         const a_cols = if (trans_a) m else k;
         const b_rows = if (trans_b) n else k;
         const b_cols = if (trans_b) k else n;
-        const elem_bytes: usize = @sizeOf(T);
+        const a_elems = batch * a_rows * a_cols;
+        const b_elems = batch * b_rows * b_cols;
+        const c_elems = batch * m * n;
+        if (comptime T == u16) {
+            if (a_elems > std.math.maxInt(u32) or b_elems > std.math.maxInt(u32) or c_elems > std.math.maxInt(u32)) return false;
+            if (self.pending_ops > 0 and (self.buf_a.cap_bytes < a_elems * 4 or self.buf_b.cap_bytes < b_elems * 4 or self.buf_out.cap_bytes < c_elems * 4)) {
+                self.flush();
+            }
+            if (!self.buf_a.ensure(rt, self.device, a_elems * 4)) return false;
+            if (!self.buf_b.ensure(rt, self.device, b_elems * 4)) return false;
+            if (!self.buf_out.ensure(rt, self.device, c_elems * 4)) return false;
+        }
+
+        const work_elem_bytes: usize = if (comptime T == f16) 2 else 4;
         const mps_dtype: u32 = if (comptime T == f16) MPSDataTypeFloat16 else MPSDataTypeFloat32;
 
         const pool = rt.autoreleasePush();
         defer rt.autoreleasePop(pool);
 
+        const a_b = self.bindDenseOrStageRead(a_dense, a_elems * @sizeOf(T)) orelse return false;
+        const b_b = self.bindDenseOrStageRead(b_dense, b_elems * @sizeOf(T)) orelse return false;
+        const c_b = self.bindDenseOrStageWrite(out_dense, c_elems * @sizeOf(T)) orelse return false;
+
+        // `MPSMatrixMultiplication` does not accept `MPSDataTypeBFloat16` directly: unpack `bf16 -> f32` on the
+        // active compute encoder, run FP32 MPS GEMM on the same `MTLCommandBuffer`, and pack `f32 -> bf16` in-stream!
+        if (comptime T == u16) {
+            const enc_in = self.ensureActiveEncoder() orelse return false;
+            setPipeline(rt, enc_in, self.bf16_to_f32_pipe);
+            var na_u32: u32 = @intCast(a_elems);
+            setBuffer(rt, enc_in, a_b.buf, a_b.off, 0);
+            setBuffer(rt, enc_in, self.buf_a.buf.?, 0, 1);
+            setBytes(rt, enc_in, &na_u32, @sizeOf(u32), 2);
+            dispatch1D(rt, enc_in, self.bf16_to_f32_pipe, (a_elems + 3) / 4);
+
+            var nb_u32: u32 = @intCast(b_elems);
+            setBuffer(rt, enc_in, b_b.buf, b_b.off, 0);
+            setBuffer(rt, enc_in, self.buf_b.buf.?, 0, 1);
+            setBytes(rt, enc_in, &nb_u32, @sizeOf(u32), 2);
+            dispatch1D(rt, enc_in, self.bf16_to_f32_pipe, (b_elems + 3) / 4);
+        }
+
         // End any open compute encoder (without committing cmd!) so MPS encodes directly onto the same command buffer.
         self.endActiveEncoder();
         const cmd = self.ensureActiveCommandBuffer() orelse return false;
-        const a_buf = self.bindDenseNoCopy(a_dense) orelse return false;
-        const b_buf = self.bindDenseNoCopy(b_dense) orelse return false;
-        const c_buf = self.bindDenseNoCopy(out_dense) orelse return false;
+
+        const mps_a_buf = if (comptime T == u16) self.buf_a.buf.? else a_b.buf;
+        const mps_a_off: usize = if (comptime T == u16) 0 else a_b.off;
+        const mps_b_buf = if (comptime T == u16) self.buf_b.buf.? else b_b.buf;
+        const mps_b_off: usize = if (comptime T == u16) 0 else b_b.off;
+        const mps_c_buf = if (comptime T == u16) self.buf_out.buf.? else c_b.buf;
+        const mps_c_off: usize = if (comptime T == u16) 0 else c_b.off;
 
         const desc_a = (if (batch == 1) blk: {
             const f_desc = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, u32) callconv(.c) ?Id);
-            break :blk f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, a_rows, a_cols, a_cols * elem_bytes, mps_dtype);
+            break :blk f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, a_rows, a_cols, a_cols * work_elem_bytes, mps_dtype);
         } else blk: {
             const f_desc_b = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, usize, usize, u32) callconv(.c) ?Id);
-            break :blk f_desc_b(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptorBatched, a_rows, a_cols, batch, a_cols * elem_bytes, a_rows * a_cols * elem_bytes, mps_dtype);
+            break :blk f_desc_b(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptorBatched, a_rows, a_cols, batch, a_cols * work_elem_bytes, a_rows * a_cols * work_elem_bytes, mps_dtype);
         }) orelse return false;
         const desc_b = (if (batch == 1) blk: {
             const f_desc = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, u32) callconv(.c) ?Id);
-            break :blk f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, b_rows, b_cols, b_cols * elem_bytes, mps_dtype);
+            break :blk f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, b_rows, b_cols, b_cols * work_elem_bytes, mps_dtype);
         } else blk: {
             const f_desc_b = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, usize, usize, u32) callconv(.c) ?Id);
-            break :blk f_desc_b(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptorBatched, b_rows, b_cols, batch, b_cols * elem_bytes, b_rows * b_cols * elem_bytes, mps_dtype);
+            break :blk f_desc_b(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptorBatched, b_rows, b_cols, batch, b_cols * work_elem_bytes, b_rows * b_cols * work_elem_bytes, mps_dtype);
         }) orelse return false;
         const desc_c = (if (batch == 1) blk: {
             const f_desc = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, u32) callconv(.c) ?Id);
-            break :blk f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, m, n, n * elem_bytes, mps_dtype);
+            break :blk f_desc(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptor, m, n, n * work_elem_bytes, mps_dtype);
         } else blk: {
             const f_desc_b = msgSend(rt, *const fn (Class, Sel, usize, usize, usize, usize, usize, u32) callconv(.c) ?Id);
-            break :blk f_desc_b(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptorBatched, m, n, batch, n * elem_bytes, m * n * elem_bytes, mps_dtype);
+            break :blk f_desc_b(rt.cls_MPSMatrixDescriptor.?, rt.sel_matrixDescriptorBatched, m, n, batch, n * work_elem_bytes, m * n * work_elem_bytes, mps_dtype);
         }) orelse return false;
 
         const f_alloc = msgSend(rt, *const fn (Class, Sel) callconv(.c) ?Id);
         const f_init_mat_off = msgSend(rt, *const fn (Id, Sel, Id, usize, Id) callconv(.c) ?Id);
-        const mat_a = f_init_mat_off(f_alloc(rt.cls_MPSMatrix.?, rt.sel_alloc) orelse return false, rt.sel_initWithBufferOffsetDesc, a_buf, heap_mod.dense_payload_offset, desc_a) orelse return false;
+        const mat_a = f_init_mat_off(f_alloc(rt.cls_MPSMatrix.?, rt.sel_alloc) orelse return false, rt.sel_initWithBufferOffsetDesc, mps_a_buf, mps_a_off, desc_a) orelse return false;
         defer releaseObj(rt, mat_a);
-        const mat_b = f_init_mat_off(f_alloc(rt.cls_MPSMatrix.?, rt.sel_alloc) orelse return false, rt.sel_initWithBufferOffsetDesc, b_buf, heap_mod.dense_payload_offset, desc_b) orelse return false;
+        const mat_b = f_init_mat_off(f_alloc(rt.cls_MPSMatrix.?, rt.sel_alloc) orelse return false, rt.sel_initWithBufferOffsetDesc, mps_b_buf, mps_b_off, desc_b) orelse return false;
         defer releaseObj(rt, mat_b);
-        const mat_c = f_init_mat_off(f_alloc(rt.cls_MPSMatrix.?, rt.sel_alloc) orelse return false, rt.sel_initWithBufferOffsetDesc, c_buf, heap_mod.dense_payload_offset, desc_c) orelse return false;
+        const mat_c = f_init_mat_off(f_alloc(rt.cls_MPSMatrix.?, rt.sel_alloc) orelse return false, rt.sel_initWithBufferOffsetDesc, mps_c_buf, mps_c_off, desc_c) orelse return false;
         defer releaseObj(rt, mat_c);
 
         const mm_kernel = self.getOrCreateMpsMatmul(.{
@@ -1540,7 +1646,7 @@ pub const MetalContext = struct {
             .k = k,
             .trans_a = trans_a,
             .trans_b = trans_b,
-            .is_f16 = (comptime T == f16),
+            .dtype_code = if (comptime T == f16) 1 else 0,
         }) orelse return false;
 
         const f_set_bs = msgSend(rt, *const fn (Id, Sel, usize) callconv(.c) void);
@@ -1549,7 +1655,16 @@ pub const MetalContext = struct {
         const f_encode = msgSend(rt, *const fn (Id, Sel, Id, Id, Id, Id) callconv(.c) void);
         f_encode(mm_kernel, rt.sel_encodeMatmul, cmd, mat_a, mat_b, mat_c);
 
-        out_dense.header.flags.gpu_dirty = true;
+        if (comptime T == u16) {
+            const enc_out = self.ensureActiveEncoder() orelse return false;
+            setPipeline(rt, enc_out, self.f32_to_bf16_pipe);
+            var nc_u32: u32 = @intCast(c_elems);
+            setBuffer(rt, enc_out, self.buf_out.buf.?, 0, 0);
+            setBuffer(rt, enc_out, c_b.buf, c_b.off, 1);
+            setBytes(rt, enc_out, &nc_u32, @sizeOf(u32), 2);
+            dispatch1D(rt, enc_out, self.f32_to_bf16_pipe, (c_elems + 3) / 4);
+        }
+
         self.pending_ops += 1;
         self.dispatches_matmul += 1;
         return true;
@@ -1973,6 +2088,7 @@ fn emitFusedMslBody(
     plan: *const fusion_mod.FusedPlan,
     scalar_mask: u8,
     bcast_axis0_mask: u8,
+    dtype_bits: u16,
     vec4: bool,
 ) error{NoSpaceLeft}!void {
     const ty = if (vec4) "float4" else "float";
@@ -1994,6 +2110,7 @@ fn emitFusedMslBody(
             },
             .input => {
                 const ii = node.a;
+                const dt_code: u16 = (dtype_bits >> @intCast(@as(usize, ii) * 2)) & 3;
                 if ((scalar_mask & (@as(u8, 1) << @intCast(ii))) != 0) {
                     if (vec4) try w.writeAll("float4(");
                     try w.writeAll("c[");
@@ -2002,23 +2119,23 @@ fn emitFusedMslBody(
                     if (vec4) try w.writeAll(")");
                 } else if ((bcast_axis0_mask & (@as(u8, 1) << @intCast(ii))) != 0) {
                     if (vec4) {
-                        try w.writeAll("float4(in");
+                        try w.writeAll(if (dt_code == 2) "float4(kbf1(in" else if (dt_code == 1) "float4(float(in" else "float4(in");
                         try w.writeUsize(ii);
-                        try w.writeAll("[base / cols])");
+                        try w.writeAll(if (dt_code != 0) "[base / cols]))" else "[base / cols])");
                     } else {
-                        try w.writeAll("in");
+                        try w.writeAll(if (dt_code == 2) "kbf1(in" else if (dt_code == 1) "float(in" else "in");
                         try w.writeUsize(ii);
-                        try w.writeAll("[i / cols]");
+                        try w.writeAll(if (dt_code != 0) "[i / cols])" else "[i / cols]");
                     }
                 } else {
                     if (vec4) {
-                        try w.writeAll("*(device const float4*)(in");
+                        try w.writeAll(if (dt_code == 2) "kbf4(*(device const ushort4*)(in" else if (dt_code == 1) "float4(*(device const half4*)(in" else "*(device const float4*)(in");
                         try w.writeUsize(ii);
-                        try w.writeAll(" + base)");
+                        try w.writeAll(if (dt_code != 0) " + base))" else " + base)");
                     } else {
-                        try w.writeAll("in");
+                        try w.writeAll(if (dt_code == 2) "kbf1(in" else if (dt_code == 1) "float(in" else "in");
                         try w.writeUsize(ii);
-                        try w.writeAll("[i]");
+                        try w.writeAll(if (dt_code != 0) "[i])" else "[i]");
                     }
                 }
             },
@@ -2085,19 +2202,21 @@ fn emitFusedMslBody(
                 try w.writeUsize(node.a);
                 try w.writeAll(")");
             },
+            else => unreachable,
         }
         try w.writeAll(";\n");
     }
 }
 
-fn buildFusedMsl(
+pub fn buildFusedMsl(
     buf: []u8,
     plan: *const fusion_mod.FusedPlan,
     scalar_mask: u8,
     bcast_axis0_mask: u8,
+    dtype_bits: u16,
 ) ?[:0]const u8 {
     var w = MslWriter{ .buf = buf };
-    buildFusedMslInner(&w, plan, scalar_mask, bcast_axis0_mask) catch return null;
+    buildFusedMslInner(&w, plan, scalar_mask, bcast_axis0_mask, dtype_bits) catch return null;
     buf[w.pos] = 0;
     return buf[0..w.pos :0];
 }
@@ -2107,6 +2226,7 @@ fn buildFusedMslInner(
     plan: *const fusion_mod.FusedPlan,
     scalar_mask: u8,
     bcast_axis0_mask: u8,
+    dtype_bits: u16,
 ) error{NoSpaceLeft}!void {
     try w.writeAll(
         \\#include <metal_stdlib>
@@ -2115,20 +2235,42 @@ fn buildFusedMslInner(
         \\static inline float ksqrt1(float x) { return (x < 0.0f) ? NAN : sqrt(x); }
         \\static inline float4 kfill4(float4 a, float4 b) { return select(b, a, (as_type<uint4>(b) & 0x7fffffffu) > 0x7f800000u); }
         \\static inline float kfill1(float a, float b) { return ((as_type<uint>(b) & 0x7fffffffu) > 0x7f800000u) ? a : b; }
-        \\kernel void fused_k(
+        \\
     );
+    if ((dtype_bits & 0xAAAA) != 0) {
+        try w.writeAll(
+            \\static inline float4 kbf4(ushort4 b) { return as_type<float4>(uint4(b) << 16u); }
+            \\static inline float kbf1(ushort b) { return as_type<float>(uint(b) << 16u); }
+            \\
+        );
+    }
+    if (plan.reduce == .none and plan.out_dtype == .bf16) {
+        try w.writeAll(
+            \\static inline ushort k2bf1(float x) { uint u = as_type<uint>(x); u += ((u & 0x7fffffffu) > 0x7f800000u) ? 0x00400000u : (0x7fffu + ((u >> 16) & 1u)); return ushort(u >> 16); }
+            \\static inline ushort4 k2bf4(float4 x) { return ushort4(k2bf1(x.x), k2bf1(x.y), k2bf1(x.z), k2bf1(x.w)); }
+            \\
+        );
+    }
+    try w.writeAll("kernel void fused_k(");
 
     var bi: usize = 0;
     for (0..plan.num_inputs) |ii| {
         if ((scalar_mask & (@as(u8, 1) << @intCast(ii))) != 0) continue;
-        try w.writeAll("device const float* in");
+        const dt_code: u16 = (dtype_bits >> @intCast(ii * 2)) & 3;
+        try w.writeAll(if (dt_code == 2) "device const ushort* in" else if (dt_code == 1) "device const half* in" else "device const float* in");
         try w.writeUsize(ii);
         try w.writeAll(" [[buffer(");
         try w.writeUsize(bi);
         try w.writeAll(")]], ");
         bi += 1;
     }
-    try w.writeAll("device float* out [[buffer(");
+    const out_decl = if (plan.reduce == .none and plan.out_dtype == .f16)
+        "device half* out [[buffer("
+    else if (plan.reduce == .none and plan.out_dtype == .bf16)
+        "device ushort* out [[buffer("
+    else
+        "device float* out [[buffer(";
+    try w.writeAll(out_decl);
     try w.writeUsize(bi);
     try w.writeAll(")]], constant float* c [[buffer(");
     try w.writeUsize(bi + 1);
@@ -2146,15 +2288,35 @@ fn buildFusedMslInner(
         } else {
             try w.writeAll("  if (base + 3u < n && (base / cols) == ((base + 3u) / cols)) {\n");
         }
-        try emitFusedMslBody(w, plan, scalar_mask, bcast_axis0_mask, true);
-        try w.writeAll("    *(device float4*)(out + base) = v");
-        try w.writeUsize(root_ni);
-        try w.writeAll(";\n    return;\n  }\n");
+        try emitFusedMslBody(w, plan, scalar_mask, bcast_axis0_mask, dtype_bits, true);
+        if (plan.out_dtype == .f16) {
+            try w.writeAll("    *(device half4*)(out + base) = half4(v");
+            try w.writeUsize(root_ni);
+            try w.writeAll(");\n    return;\n  }\n");
+        } else if (plan.out_dtype == .bf16) {
+            try w.writeAll("    *(device ushort4*)(out + base) = k2bf4(v");
+            try w.writeUsize(root_ni);
+            try w.writeAll(");\n    return;\n  }\n");
+        } else {
+            try w.writeAll("    *(device float4*)(out + base) = v");
+            try w.writeUsize(root_ni);
+            try w.writeAll(";\n    return;\n  }\n");
+        }
         try w.writeAll("  for (uint i = base; i < min(base + 4u, n); ++i) {\n");
-        try emitFusedMslBody(w, plan, scalar_mask, bcast_axis0_mask, false);
-        try w.writeAll("    out[i] = v");
-        try w.writeUsize(root_ni);
-        try w.writeAll(";\n  }\n}\n");
+        try emitFusedMslBody(w, plan, scalar_mask, bcast_axis0_mask, dtype_bits, false);
+        if (plan.out_dtype == .f16) {
+            try w.writeAll("    out[i] = half(v");
+            try w.writeUsize(root_ni);
+            try w.writeAll(");\n  }\n}\n");
+        } else if (plan.out_dtype == .bf16) {
+            try w.writeAll("    out[i] = k2bf1(v");
+            try w.writeUsize(root_ni);
+            try w.writeAll(");\n  }\n}\n");
+        } else {
+            try w.writeAll("    out[i] = v");
+            try w.writeUsize(root_ni);
+            try w.writeAll(";\n  }\n}\n");
+        }
         return;
     }
 
@@ -2193,7 +2355,7 @@ fn buildFusedMslInner(
     if (bcast_axis0_mask != 0) {
         try w.writeAll("    if ((base / cols) == ((base + 3u) / cols)) {\n");
     }
-    try emitFusedMslBody(w, plan, scalar_mask, bcast_axis0_mask, true);
+    try emitFusedMslBody(w, plan, scalar_mask, bcast_axis0_mask, dtype_bits, true);
     switch (plan.reduce) {
         .sum => {
             try w.writeAll("    acc4 += v");
@@ -2214,7 +2376,7 @@ fn buildFusedMslInner(
     }
     if (bcast_axis0_mask != 0) {
         try w.writeAll("    } else { for (uint i = base; i < base + 4u; ++i) {\n");
-        try emitFusedMslBody(w, plan, scalar_mask, bcast_axis0_mask, false);
+        try emitFusedMslBody(w, plan, scalar_mask, bcast_axis0_mask, dtype_bits, false);
         switch (plan.reduce) {
             .sum => {
                 try w.writeAll("      acc_s += v");
@@ -2243,7 +2405,7 @@ fn buildFusedMslInner(
         .none => unreachable,
     }
     try w.writeAll("  if (gid == 0u) {\n    for (uint i = n4 * 4u; i < n; ++i) {\n");
-    try emitFusedMslBody(w, plan, scalar_mask, bcast_axis0_mask, false);
+    try emitFusedMslBody(w, plan, scalar_mask, bcast_axis0_mask, dtype_bits, false);
     switch (plan.reduce) {
         .sum => {
             try w.writeAll("      acc += v");
@@ -2322,6 +2484,102 @@ test "MetalContext unary transcendentals and MPS matmul match CPU oracle when av
             var acc: f32 = 0;
             for (0..k) |t| acc += ma[r * k + t] * mb[c * k + t];
             try std.testing.expectApproxEqAbs(acc, mc[r * cols + c], 1e-3);
+        }
+    }
+
+    // 3. Fused f16 & bf16 MSL codegen + live GPU execution (`exp(in0 + in1)` where in0 is f16, in1 is bf16)
+    var fplan = fusion_mod.FusedPlan{ .node_count = 4, .num_inputs = 2, .num_consts = 0, .reduce = .none };
+    fplan.nodes[0] = .{ .op = .input, .a = 0, .b = 0 };
+    fplan.nodes[1] = .{ .op = .input, .a = 1, .b = 0 };
+    fplan.nodes[2] = .{ .op = .add, .a = 0, .b = 1 };
+    fplan.nodes[3] = .{ .op = .exp, .a = 2, .b = 0 };
+    fplan.computeHash();
+    var msl_buf: [4096]u8 = undefined;
+    const msl_src = buildFusedMsl(&msl_buf, &fplan, 0, 0, 1 | (2 << 2)).?;
+    try std.testing.expect(std.mem.indexOf(u8, msl_src, "device const half* in0") != null);
+    try std.testing.expect(std.mem.indexOf(u8, msl_src, "device const ushort* in1") != null);
+
+    var heap = heap_mod.Heap.init(std.testing.allocator, 0);
+    defer heap.deinit();
+    const fn_len: usize = 65_539; // page-aligned NoCopy + non-multiple-of-4 tail
+    const d0 = try heap.allocDense(.f16, fn_len, null);
+    defer heap.releaseHeader(&d0.header);
+    const d1 = try heap.allocDense(.bf16, fn_len, null);
+    defer heap.releaseHeader(&d1.header);
+    const dout = try heap.allocDense(.f32, fn_len, null);
+    defer heap.releaseHeader(&dout.header);
+    const p0 = d0.payloadMut(.f16);
+    const p1 = d1.payloadMut(.bf16);
+    for (0..fn_len) |i| {
+        p0[i] = @floatCast(@as(f32, @floatFromInt(i % 11)) * 0.1 - 0.5);
+        p1[i] = heap_mod.f32ToBf16(@as(f32, @floatFromInt(i % 7)) * 0.125);
+    }
+    const denses_arr = [_]?*const DenseHeader{ d0, d1 };
+    const scalars_arr = [_]f64{ 0.0, 0.0 };
+    try std.testing.expect(ctx.evalFusedF32Resident(&fplan, &denses_arr, &scalars_arr, 0, 0, dout, fn_len, 0, 0) == .array);
+    const pout = dout.payloadConst(.f32);
+    for ([_]usize{ 0, 1, 3, 4, 1024, fn_len - 2, fn_len - 1 }) |idx| {
+        const expected = @exp(@as(f32, @floatCast(p0[idx])) + heap_mod.bf16ToF32(p1[idx]));
+        try std.testing.expectApproxEqRel(expected, pout[idx], 1e-4);
+    }
+
+    // 4. Fused epilogue output downcast (`out_dtype = .f16` & `.bf16`), MPS bf16 GEMM, and 2D row ops on f16/bf16
+    var bf_plan = fplan;
+    bf_plan.out_dtype = .bf16;
+    bf_plan.computeHash();
+    const d_bf_out = try heap.allocDense(.bf16, fn_len, null);
+    defer heap.releaseHeader(&d_bf_out.header);
+    try std.testing.expect(ctx.evalFusedF32Resident(&bf_plan, &denses_arr, &scalars_arr, 0, 0, d_bf_out, fn_len, 0, 0) == .array);
+    const pbf = d_bf_out.payloadConst(.bf16);
+    for ([_]usize{ 0, 1, 3, 4, 1024, fn_len - 2, fn_len - 1 }) |idx| {
+        const expected = @exp(@as(f32, @floatCast(p0[idx])) + heap_mod.bf16ToF32(p1[idx]));
+        try std.testing.expectApproxEqRel(expected, heap_mod.bf16ToF32(pbf[idx]), 2e-2);
+    }
+
+    {
+        const bm: usize = 32;
+        const bn: usize = 24;
+        const bk: usize = 16;
+        const dims_a = [_]usize{ bm, bk };
+        const dims_b = [_]usize{ bk, bn };
+        const dims_c = [_]usize{ bm, bn };
+        const ba = try heap.allocDense(.bf16, bm * bk, &dims_a);
+        defer heap.releaseHeader(&ba.header);
+        const bb = try heap.allocDense(.bf16, bk * bn, &dims_b);
+        defer heap.releaseHeader(&bb.header);
+        const bc = try heap.allocDense(.bf16, bm * bn, &dims_c);
+        defer heap.releaseHeader(&bc.header);
+        for (ba.payloadMut(.bf16), 0..) |*slot, idx| slot.* = heap_mod.f32ToBf16(@as(f32, @floatFromInt(idx % 5)) * 0.25);
+        for (bb.payloadMut(.bf16), 0..) |*slot, idx| slot.* = heap_mod.f32ToBf16(@as(f32, @floatFromInt(idx % 7)) * 0.5 - 1.0);
+        try std.testing.expect(ctx.matmulBatchedResident(u16, ba, bb, bc, 1, bm, bn, bk, false, false));
+
+        const brow_sum = try heap.allocDense(.f32, bm, null);
+        defer heap.releaseHeader(&brow_sum.header);
+        const brow_arg = try heap.allocDense(.i32, bm, null);
+        defer heap.releaseHeader(&brow_arg.header);
+        try std.testing.expect(ctx.reduceRowsF32Resident(.sum, bc, brow_sum, bm, bn));
+        try std.testing.expect(ctx.argmaxRowsF32Resident(true, bc, brow_arg, bm, bn));
+
+        const bc_host = bc.payloadConst(.bf16);
+        const bsum_host = brow_sum.payloadConst(.f32);
+        const barg_host = brow_arg.payloadConst(.i32);
+        for (0..bm) |r| {
+            var rsum: f32 = 0;
+            var best_v: f32 = -std.math.inf(f32);
+            var best_c: i32 = 0;
+            for (0..bn) |c| {
+                var acc: f32 = 0;
+                for (0..bk) |t| acc += heap_mod.bf16ToF32(ba.payloadConst(.bf16)[r * bk + t]) * heap_mod.bf16ToF32(bb.payloadConst(.bf16)[t * bn + c]);
+                const got = heap_mod.bf16ToF32(bc_host[r * bn + c]);
+                try std.testing.expectApproxEqAbs(acc, got, 5e-2);
+                rsum += got;
+                if (c == 0 or got > best_v) {
+                    best_v = got;
+                    best_c = @intCast(c);
+                }
+            }
+            try std.testing.expectApproxEqAbs(rsum, bsum_host[r], 1e-3);
+            try std.testing.expectEqual(best_c, barg_host[r]);
         }
     }
 }

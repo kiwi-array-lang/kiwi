@@ -138,6 +138,7 @@ pub const HeapKind = enum(u8) {
     dense_array,
     strided_view,
     range_array,
+    string_array,
     dict,
     table,
     closure,
@@ -329,6 +330,23 @@ pub const RangeArray = struct {
     len: usize,
 };
 
+pub var empty_string_offsets = [1]u32{0};
+
+/// Arrow-layout UTF-8 / byte-slice column (`offsets: u32[len + 1]`, `bytes: u8[total_bytes]`).
+/// Eliminates per-row `DenseHeader(.u8)` allocations while preserving 100% K list-of-strings
+/// semantics (`@col == \`A`, `#col == len`, `col[i]` yields `.u8` string) and zero-copy Arrow `"u"` export.
+pub const StringArray = struct {
+    header: ObjHeader align(8),
+    len: usize,
+    offsets: []u32,
+    bytes: []u8,
+
+    pub inline fn sliceAt(self: *const StringArray, idx: usize) []const u8 {
+        std.debug.assert(idx < self.len);
+        return self.bytes[self.offsets[idx]..self.offsets[idx + 1]];
+    }
+};
+
 pub const AdverbKind = enum(u8) {
     over, // /
     scan, // \
@@ -407,7 +425,7 @@ fn ObjectPool(comptime T: type, comptime max_count: usize) type {
         head: ?*FreeNode = null,
         count: usize = 0,
 
-        inline fn alloc(self: *Self, backing: std.mem.Allocator) KError!*T {
+        pub inline fn alloc(self: *Self, backing: std.mem.Allocator) KError!*T {
             if (self.head) |node| {
                 self.head = node.next;
                 self.count -= 1;
@@ -416,7 +434,7 @@ fn ObjectPool(comptime T: type, comptime max_count: usize) type {
             return backing.create(T);
         }
 
-        inline fn free(self: *Self, backing: std.mem.Allocator, ptr: *T, enabled: bool) void {
+        pub inline fn free(self: *Self, backing: std.mem.Allocator, ptr: *T, enabled: bool) void {
             if (enabled and self.count < max_count) {
                 const node: *FreeNode = @ptrCast(@alignCast(ptr));
                 node.next = self.head;
@@ -515,11 +533,14 @@ pub const LargeBufferPool = struct {
 };
 
 /// Rounds a dense total allocation size (`dense_payload_offset + min_payload_bytes`)
-/// up to a power-of-two size class (minimum 64 bytes) so COW appends grow
-/// geometrically and large blocks pool cleanly across all dtypes.
+/// up to a pooled size class (64 B..64 MiB, with 1.5*2^k half-steps >= 1 MiB) or
+/// 256 KiB page-aligned chunks above 64 MiB to eliminate multi-column RSS bloat.
 pub fn roundedDenseTotalBytes(min_payload_bytes: usize) KError!usize {
     const needed = std.math.add(usize, dense_payload_offset, min_payload_bytes) catch return error.OutOfMemory;
     if (needed <= 64) return 64;
+    if (needed > (@as(usize, 1) << LargeBufferPool.max_bin_shift)) {
+        return std.mem.alignForward(usize, needed, 256 * 1024);
+    }
     return std.math.ceilPowerOfTwo(usize, needed) catch return error.OutOfMemory;
 }
 
@@ -527,8 +548,10 @@ pub fn roundedDenseTotalBytes(min_payload_bytes: usize) KError!usize {
 pub const Heap = struct {
     backing: std.mem.Allocator,
     pool: LargeBufferPool,
+    shape_pool: ObjectPool(ShapeMeta, 512) = .{},
     strided_pool: ObjectPool(StridedView, 512) = .{},
     range_pool: ObjectPool(RangeArray, 256) = .{},
+    string_pool: ObjectPool(StringArray, 256) = .{},
     dict_pool: ObjectPool(DictObj, 128) = .{},
     table_pool: ObjectPool(TableObj, 64) = .{},
     closure_pool: ObjectPool(ClosureObj, 256) = .{},
@@ -542,8 +565,10 @@ pub const Heap = struct {
 
     pub fn deinit(self: *Heap) void {
         self.pool.drain(self.backing);
+        self.shape_pool.drain(self.backing);
         self.strided_pool.drain(self.backing);
         self.range_pool.drain(self.backing);
+        self.string_pool.drain(self.backing);
         self.dict_pool.drain(self.backing);
         self.table_pool.drain(self.backing);
         self.closure_pool.drain(self.backing);
@@ -578,12 +603,12 @@ pub const Heap = struct {
 
         var shape_ptr: ?*ShapeMeta = null;
         if (rank >= 2) {
-            const meta = try self.backing.create(ShapeMeta);
+            const meta = try self.shape_pool.alloc(self.backing);
             meta.dims = @splat(0);
             @memcpy(meta.dims[0..rank], dims.?);
             shape_ptr = meta;
         }
-        errdefer if (shape_ptr) |m| self.backing.destroy(m);
+        errdefer if (shape_ptr) |m| self.shape_pool.free(self.backing, m, self.poolEnabled());
 
         const raw: []align(dense_align_bytes) u8 = self.pool.take(total_bytes) orelse blk: {
             if (comptime is_apple_page_align) {
@@ -653,6 +678,32 @@ pub const Heap = struct {
             .len = len,
         };
         return r;
+    }
+
+    pub fn allocStringArray(self: *Heap, len: usize, total_bytes: usize) KError!*StringArray {
+        if (total_bytes > std.math.maxInt(u32)) return error.OutOfMemory;
+        const sa = try self.string_pool.alloc(self.backing);
+        errdefer self.string_pool.free(self.backing, sa, self.poolEnabled());
+        const offs: []u32 = if (len == 0)
+            &empty_string_offsets
+        else
+            try self.backing.alloc(u32, std.math.add(usize, len, 1) catch return error.OutOfMemory);
+        errdefer if (len != 0) self.backing.free(offs);
+        const data: []u8 = if (len == 0 or total_bytes == 0)
+            &.{}
+        else
+            try self.backing.alloc(u8, total_bytes);
+        if (len != 0) {
+            offs[0] = 0;
+            offs[len] = @intCast(total_bytes);
+        }
+        sa.* = .{
+            .header = ObjHeader.init(.string_array, .val),
+            .len = len,
+            .offsets = offs,
+            .bytes = data,
+        };
+        return sa;
     }
 
     pub fn allocDict(self: *Heap, keys: Value, values: Value) KError!*DictObj {
@@ -774,7 +825,7 @@ pub const Heap = struct {
                 if (hdr.dtype == .val) {
                     for (dense.payloadConst(.val)) |elem| self.release(elem);
                 }
-                if (dense.shape) |meta| self.backing.destroy(meta);
+                if (dense.shape) |meta| self.shape_pool.free(self.backing, meta, self.poolEnabled());
                 const total_bytes = DenseHeader.allocTotalBytes(dense.cap_bytes);
                 const slice = dense.rawBytes()[0..total_bytes];
                 if (!self.pool.put(slice)) {
@@ -789,6 +840,12 @@ pub const Heap = struct {
             .range_array => {
                 const r: *RangeArray = @fieldParentPtr("header", hdr);
                 self.range_pool.free(self.backing, r, self.poolEnabled());
+            },
+            .string_array => {
+                const sa: *StringArray = @fieldParentPtr("header", hdr);
+                if (sa.bytes.len != 0) self.backing.free(sa.bytes);
+                if (sa.len != 0) self.backing.free(sa.offsets);
+                self.string_pool.free(self.backing, sa, self.poolEnabled());
             },
             .dict => {
                 const d: *DictObj = @fieldParentPtr("header", hdr);

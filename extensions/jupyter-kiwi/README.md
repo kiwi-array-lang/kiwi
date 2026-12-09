@@ -15,7 +15,7 @@ pip install kiwi-array-jupyter
 kiwi-array-jupyter-install --user
 ```
 
-Installing `kiwi-array-jupyter` automatically pulls in `kiwi-array>=0.7.1`, which bundles the self-contained native `libkiwi_bridge` library and `kiwi` CLI (~1.0 MB). No separate backend packages are required.
+Installing `kiwi-array-jupyter` automatically pulls in `kiwi-array>=0.8.0`, which bundles the self-contained native `libkiwi_bridge` library and `kiwi` CLI (~1.1 MB). No separate backend packages are required.
 
 ## Features
 

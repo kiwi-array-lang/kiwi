@@ -19,7 +19,10 @@ const RangeArray = heap_mod.RangeArray;
 const MorselPool = morsel_mod.MorselPool;
 
 pub const chunk_len: usize = 256;
-pub const simd_bytes: usize = if (builtin.cpu.arch == .wasm32 and !std.Target.wasm.featureSetHas(builtin.cpu.features, .simd128)) 8 else 32;
+pub const simd_bytes: usize = if (builtin.cpu.arch == .wasm32)
+    (if (std.Target.wasm.featureSetHas(builtin.cpu.features, .simd128)) 16 else 1)
+else
+    32;
 pub const parallel_min_len: usize = 131_072;
 
 pub const BinaryOp = enum(u8) {
@@ -76,7 +79,7 @@ fn scalarAs(comptime T: type, v: Value) T {
     };
 }
 
-inline fn simdLanes(comptime T: type) usize {
+pub inline fn simdLanes(comptime T: type) usize {
     return @max(@as(usize, 1), simd_bytes / @sizeOf(T));
 }
 
@@ -176,7 +179,34 @@ inline fn convertElem(comptime WorkT: type, x: anytype) WorkT {
 }
 
 /// Loads `out.len` elements starting at logical index `start` from `hdr` into L1 buffer `out`.
+/// Narrow signed integer buffers (`i8`/`i16`/`i32`) share `loadChunkCore(i64)` (bit-exact, halves code size).
 pub fn loadChunk(comptime WorkT: type, hdr: *const ObjHeader, start: usize, out: []WorkT) void {
+    if (out.len == 0) return;
+    if (comptime (WorkT == u8 or WorkT == i8 or WorkT == i16 or WorkT == i32)) {
+        const dt: DType = switch (WorkT) {
+            u8 => .u8,
+            i8 => .i8,
+            i16 => .i16,
+            i32 => .i32,
+            else => unreachable,
+        };
+        if (array_mod.contiguousSlice(dt, hdr)) |s| {
+            @memcpy(out, s[start .. start + out.len]);
+            return;
+        }
+        var tmp: [64]i64 = undefined;
+        var off: usize = 0;
+        while (off < out.len) : (off += 64) {
+            const step = @min(@as(usize, 64), out.len - off);
+            loadChunkCore(i64, hdr, start + off, tmp[0..step]);
+            for (out[off .. off + step], tmp[0..step]) |*d, v| d.* = @intCast(v);
+        }
+        return;
+    }
+    loadChunkCore(WorkT, hdr, start, out);
+}
+
+noinline fn loadChunkCore(comptime WorkT: type, hdr: *const ObjHeader, start: usize, out: []WorkT) void {
     const count = out.len;
     if (count == 0) return;
 
@@ -357,17 +387,11 @@ fn simdIntBinaryChecked(comptime T: type, comptime op: BinaryOp, a: []const T, b
         return true;
     }
 
-    // Widened SIMD multiply for i8/i16/i32 (exact in 2x width, zero LLVM u1-vector bugs)
-    if (comptime op == .mul and (T == i8 or T == i16 or T == i32)) {
-        const WideT = switch (T) {
-            i8 => i16,
-            i16 => i32,
-            i32 => i64,
-            else => unreachable,
-        };
-        const WVec = @Vector(lanes, WideT);
-        const lo: WVec = @splat(std.math.minInt(T));
-        const hi: WVec = @splat(std.math.maxInt(T));
+    // Widened SIMD multiply for i32 (exact in i64, zero LLVM u1-vector bugs)
+    if (comptime op == .mul and T == i32) {
+        const WVec = @Vector(lanes, i64);
+        const lo: WVec = @splat(std.math.minInt(i32));
+        const hi: WVec = @splat(std.math.maxInt(i32));
         while (i + lanes <= n) : (i += lanes) {
             const va: WVec = @intCast(@as(Vec, a[i..][0..lanes].*));
             const vb: WVec = @intCast(@as(Vec, b[i..][0..lanes].*));
@@ -423,7 +447,7 @@ pub fn simdFloatBinary(comptime T: type, comptime op: BinaryOp, a: []const T, b:
 }
 
 /// Packs `count <= 64` comparison results into a single `u64` bitmask word using Zig `@Vector`.
-fn simdCompareWord(comptime T: type, comptime op: CompareOp, a: []const T, b: []const T) u64 {
+pub fn simdCompareWord(comptime T: type, comptime op: CompareOp, a: []const T, b: []const T) u64 {
     std.debug.assert(a.len == b.len and a.len <= 64);
     const n = a.len;
     const lanes = simdLanes(T);
@@ -492,8 +516,22 @@ pub fn binaryArraysReuse(
         const dst_words = out.payloadMut(.bit);
         if (array_mod.contiguousSlice(.bit, left_hdr)) |lw| {
             if (array_mod.contiguousSlice(.bit, right_hdr)) |rw| {
-                for (dst_words, lw, rw) |*d, a, b| {
-                    d.* = if (op == .min) (a & b) else (a | b);
+                if ((comptime morsel_mod.supported) and pool != null and dst_words.len >= 16_384) {
+                    const Ctx = struct { op: BinaryOp, lw: []const u64, rw: []const u64, dw: []u64 };
+                    const worker = struct {
+                        fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                            if (c.op == .min) {
+                                for (c.dw[r.start..r.end], c.lw[r.start..r.end], c.rw[r.start..r.end]) |*d, a, b| d.* = a & b;
+                            } else {
+                                for (c.dw[r.start..r.end], c.lw[r.start..r.end], c.rw[r.start..r.end]) |*d, a, b| d.* = a | b;
+                            }
+                        }
+                    }.run;
+                    _ = pool.?.run(dst_words.len, 8192, 8, Ctx{ .op = op, .lw = lw, .rw = rw, .dw = dst_words }, worker);
+                } else {
+                    for (dst_words, lw, rw) |*d, a, b| {
+                        d.* = if (op == .min) (a & b) else (a | b);
+                    }
                 }
                 array_mod.clearUnusedBitTail(dst_words, len);
                 return Value.obj(&out.header);
@@ -530,6 +568,12 @@ pub fn binaryArraysReuse(
     return binaryIntWithPromotion(heap, target_dt, op, left_hdr, right_hdr, len, l_dims, null, 0, reuse);
 }
 
+noinline fn simdFloatBinaryDispatch(comptime T: type, op: BinaryOp, a: []const T, b: []const T, dst: []T) void {
+    switch (op) {
+        inline else => |cop| simdFloatBinary(T, cop, a, b, dst),
+    }
+}
+
 fn binaryFloatImpl(
     heap: *Heap,
     pool: ?*MorselPool,
@@ -557,18 +601,14 @@ fn binaryFloatImpl(
                     const Ctx = struct { op: BinaryOp, a: []const T, b: []const T, d: []T };
                     const worker = struct {
                         fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                            switch (ctx.op) {
-                                inline else => |cop| simdFloatBinary(T, cop, ctx.a[r.start..r.end], ctx.b[r.start..r.end], ctx.d[r.start..r.end]),
-                            }
+                            simdFloatBinaryDispatch(T, ctx.op, ctx.a[r.start..r.end], ctx.b[r.start..r.end], ctx.d[r.start..r.end]);
                         }
                     }.run;
                     _ = p.run(len, morsel_mod.default_grain, 8, Ctx{ .op = op, .a = ls, .b = rs, .d = dst }, worker);
                     return Value.obj(&out.header);
                 }
             }
-            switch (op) {
-                inline else => |cop| simdFloatBinary(T, cop, ls, rs, dst),
-            }
+            simdFloatBinaryDispatch(T, op, ls, rs, dst);
             return Value.obj(&out.header);
         }
     }
@@ -581,9 +621,7 @@ fn binaryFloatImpl(
         const count = @min(chunk_len, len - i);
         loadChunk(T, left_hdr, i, a_buf[0..count]);
         loadChunk(T, right_hdr, i, b_buf[0..count]);
-        switch (op) {
-            inline else => |cop| simdFloatBinary(T, cop, a_buf[0..count], b_buf[0..count], dst[i .. i + count]),
-        }
+        simdFloatBinaryDispatch(T, op, a_buf[0..count], b_buf[0..count], dst[i .. i + count]);
     }
     return Value.obj(&out.header);
 }
@@ -591,7 +629,7 @@ fn binaryFloatImpl(
 /// Computes `left op right` starting in `dt`. If any SIMD chunk overflows, promotes
 /// the already-computed prefix `0..i` once into the next wider signed integer `DType`
 /// and resumes from `i` — zero pre-scans and zero wasted prefix work.
-fn binaryIntWithPromotion(
+noinline fn binaryIntWithPromotion(
     heap: *Heap,
     dt: DType,
     op: BinaryOp,
@@ -678,6 +716,10 @@ fn widenPrefixInto(comptime OutT: type, prev: *const DenseHeader, dst: []OutT) v
 // ---------------------------------------------------------------------------
 
 pub fn compareArrays(heap: *Heap, op: CompareOp, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader) KError!Value {
+    return compareArraysWithPool(heap, null, op, left_hdr, right_hdr);
+}
+
+pub fn compareArraysWithPool(heap: *Heap, pool: ?*MorselPool, op: CompareOp, left_hdr: *const ObjHeader, right_hdr: *const ObjHeader) KError!Value {
     var l_scratch: [1]usize = undefined;
     var r_scratch: [1]usize = undefined;
     const l_dims = array_mod.arrayDims(left_hdr, &l_scratch);
@@ -706,36 +748,57 @@ pub fn compareArrays(heap: *Heap, op: CompareOp, left_hdr: *const ObjHeader, rig
         }
     }
 
-    const work_dt: DType = if (cmp_dt == .bit) .i8 else cmp_dt;
-    switch (work_dt) {
-        inline .i8, .i16, .i32, .i64, .f32, .f64 => |dt| {
+    // Parallel contiguous fast path for `.f64`, `.f32`, `.i64`, `.i32`
+    switch (cmp_dt) {
+        inline .f64, .f32, .i64, .i32 => |dt| {
             const T = dt.ElemType();
-            const fast_left = array_mod.contiguousSlice(dt, left_hdr);
-            const fast_right = array_mod.contiguousSlice(dt, right_hdr);
-            var a_buf: [64]T = undefined;
-            var b_buf: [64]T = undefined;
-
-            var base: usize = 0;
-            var w_idx: usize = 0;
-            while (base < len) : ({
-                base += 64;
-                w_idx += 1;
-            }) {
-                const count = @min(@as(usize, 64), len - base);
-                const a_slice = if (fast_left) |ls| ls[base .. base + count] else b: {
-                    loadChunk(T, left_hdr, base, a_buf[0..count]);
-                    break :b a_buf[0..count];
-                };
-                const b_slice = if (fast_right) |rs| rs[base .. base + count] else b: {
-                    loadChunk(T, right_hdr, base, b_buf[0..count]);
-                    break :b b_buf[0..count];
-                };
-                dst_words[w_idx] = switch (op) {
-                    inline else => |cop| simdCompareWord(T, cop, a_slice, b_slice),
-                };
+            if (array_mod.contiguousSlice(dt, left_hdr)) |ls| {
+                if (array_mod.contiguousSlice(dt, right_hdr)) |rs| {
+                    if (comptime (morsel_mod.supported and (dt == .i32 or dt == .i64 or dt == .f32 or dt == .f64))) {
+                        if (pool != null and len >= parallel_min_len) {
+                            const Ctx = struct { op: CompareOp, a: []const T, b: []const T, dw: []u64, n: usize };
+                            const worker = struct {
+                                fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                                    compareWordRange(T, c.op, c.a, c.b, c.dw, r.start, r.end, c.n);
+                                }
+                            }.run;
+                            _ = pool.?.run(dst_words.len, 2048, 8, Ctx{ .op = op, .a = ls, .b = rs, .dw = dst_words, .n = len }, worker);
+                            return Value.obj(&out.header);
+                        }
+                    }
+                    compareWordRange(T, op, ls, rs, dst_words, 0, dst_words.len, len);
+                    return Value.obj(&out.header);
+                }
             }
         },
-        else => unreachable,
+        else => {},
+    }
+
+    // Compact mixed-width / strided fallback (only 2 chunked types `f64` and `i64` instead of 6!)
+    if (cmp_dt.isFloat()) {
+        var a_buf: [64]f64 = undefined;
+        var b_buf: [64]f64 = undefined;
+        for (0..dst_words.len) |wi| {
+            const base = wi << 6;
+            const cnt = @min(@as(usize, 64), len - base);
+            loadChunk(f64, left_hdr, base, a_buf[0..cnt]);
+            loadChunk(f64, right_hdr, base, b_buf[0..cnt]);
+            dst_words[wi] = switch (op) {
+                inline else => |cop| simdCompareWord(f64, cop, a_buf[0..cnt], b_buf[0..cnt]),
+            };
+        }
+    } else {
+        var a_buf: [64]i64 = undefined;
+        var b_buf: [64]i64 = undefined;
+        for (0..dst_words.len) |wi| {
+            const base = wi << 6;
+            const cnt = @min(@as(usize, 64), len - base);
+            loadChunk(i64, left_hdr, base, a_buf[0..cnt]);
+            loadChunk(i64, right_hdr, base, b_buf[0..cnt]);
+            dst_words[wi] = switch (op) {
+                inline else => |cop| simdCompareWord(i64, cop, a_buf[0..cnt], b_buf[0..cnt]),
+            };
+        }
     }
     return Value.obj(&out.header);
 }
@@ -794,17 +857,11 @@ fn simdIntBinaryScalarChecked(
         return true;
     }
 
-    if (comptime op == .mul and (T == i8 or T == i16 or T == i32)) {
-        const WideT = switch (T) {
-            i8 => i16,
-            i16 => i32,
-            i32 => i64,
-            else => unreachable,
-        };
-        const WVec = @Vector(lanes, WideT);
-        const wsc: WVec = @splat(@as(WideT, sc));
-        const lo: WVec = @splat(std.math.minInt(T));
-        const hi: WVec = @splat(std.math.maxInt(T));
+    if (comptime op == .mul and T == i32) {
+        const WVec = @Vector(lanes, i64);
+        const wsc: WVec = @splat(@as(i64, sc));
+        const lo: WVec = @splat(std.math.minInt(i32));
+        const hi: WVec = @splat(std.math.maxInt(i32));
         while (i + lanes <= n) : (i += lanes) {
             const va: WVec = @intCast(@as(Vec, a[i..][0..lanes].*));
             const prod = va * wsc;
@@ -826,6 +883,19 @@ fn simdIntBinaryScalarChecked(
         dst[i] = res[0];
     }
     return true;
+}
+
+noinline fn simdFloatBinaryScalarDispatch(
+    comptime T: type,
+    op: BinaryOp,
+    a: []const T,
+    sc: T,
+    scalar_on_left: bool,
+    dst: []T,
+) void {
+    switch (op) {
+        inline else => |cop| simdFloatBinaryScalar(T, cop, a, sc, scalar_on_left, dst),
+    }
 }
 
 pub fn simdFloatBinaryScalar(
@@ -868,7 +938,7 @@ pub fn simdFloatBinaryScalar(
     }
 }
 
-fn simdCompareScalarWord(comptime T: type, comptime op: CompareOp, a: []const T, sc: T) u64 {
+pub fn simdCompareScalarWord(comptime T: type, comptime op: CompareOp, a: []const T, sc: T) u64 {
     std.debug.assert(a.len <= 64);
     const n = a.len;
     const lanes = simdLanes(T);
@@ -909,8 +979,20 @@ pub fn binaryArrayScalar(
     return binaryArrayScalarReuse(heap, op, arr_hdr, scalar, scalar_on_left, null);
 }
 
-pub fn binaryArrayScalarReuse(
+pub inline fn binaryArrayScalarReuse(
     heap: *Heap,
+    op: BinaryOp,
+    arr_hdr: *const ObjHeader,
+    scalar: Value,
+    scalar_on_left: bool,
+    reuse: ?*DenseHeader,
+) KError!Value {
+    return binaryArrayScalarWithPool(heap, null, op, arr_hdr, scalar, scalar_on_left, reuse);
+}
+
+pub noinline fn binaryArrayScalarWithPool(
+    heap: *Heap,
+    _: ?*MorselPool,
     op: BinaryOp,
     arr_hdr: *const ObjHeader,
     scalar: Value,
@@ -971,18 +1053,14 @@ pub fn binaryArrayScalarReuse(
                 errdefer heap.releaseHeader(&out.header);
                 const dst = out.payloadMut(dt);
                 if (array_mod.contiguousSlice(dt, arr_hdr)) |src| {
-                    switch (op) {
-                        inline else => |cop| simdFloatBinaryScalar(T, cop, src, sc, scalar_on_left, dst),
-                    }
+                    simdFloatBinaryScalarDispatch(T, op, src, sc, scalar_on_left, dst);
                 } else {
                     var buf: [chunk_len]T = undefined;
                     var i: usize = 0;
                     while (i < len) : (i += chunk_len) {
                         const count = @min(chunk_len, len - i);
                         loadChunk(T, arr_hdr, i, buf[0..count]);
-                        switch (op) {
-                            inline else => |cop| simdFloatBinaryScalar(T, cop, buf[0..count], sc, scalar_on_left, dst[i .. i + count]),
-                        }
+                        simdFloatBinaryScalarDispatch(T, op, buf[0..count], sc, scalar_on_left, dst[i .. i + count]);
                     }
                 }
                 break :blk Value.obj(&out.header);
@@ -994,7 +1072,7 @@ pub fn binaryArrayScalarReuse(
     return binaryIntScalarWithPromotion(heap, work_dt, op, arr_hdr, scalar, scalar_on_left, len, out_dims, null, 0, reuse);
 }
 
-fn binaryIntScalarWithPromotion(
+noinline fn binaryIntScalarWithPromotion(
     heap: *Heap,
     dt: DType,
     op: BinaryOp,
@@ -1054,6 +1132,26 @@ fn binaryIntScalarWithPromotion(
     };
 }
 
+noinline fn compareWordRange(
+    comptime T: type,
+    op: CompareOp,
+    a: []const T,
+    b: []const T,
+    dst_words: []u64,
+    w_start: usize,
+    w_end: usize,
+    total_len: usize,
+) void {
+    var wi = w_start;
+    while (wi < w_end) : (wi += 1) {
+        const base = wi << 6;
+        const cnt = @min(@as(usize, 64), total_len - base);
+        dst_words[wi] = switch (op) {
+            inline else => |cop| simdCompareWord(T, cop, a[base .. base + cnt], b[base .. base + cnt]),
+        };
+    }
+}
+
 noinline fn compareScalarWordRange(
     comptime T: type,
     op: CompareOp,
@@ -1074,21 +1172,19 @@ noinline fn compareScalarWordRange(
     }
 }
 
-pub fn compareArrayScalar(
+pub noinline fn compareArrayScalar(
     heap: *Heap,
     pool: ?*MorselPool,
-    op: CompareOp,
+    in_op: CompareOp,
     arr_hdr: *const ObjHeader,
     scalar: Value,
     scalar_on_left: bool,
 ) KError!Value {
-    if (scalar_on_left) {
-        return switch (op) {
-            .less => compareArrayScalar(heap, pool, .more, arr_hdr, scalar, false),
-            .more => compareArrayScalar(heap, pool, .less, arr_hdr, scalar, false),
-            .equal => compareArrayScalar(heap, pool, .equal, arr_hdr, scalar, false),
-        };
-    }
+    const op: CompareOp = if (scalar_on_left) switch (in_op) {
+        .less => .more,
+        .more => .less,
+        .equal => .equal,
+    } else in_op;
 
     var scratch: [1]usize = undefined;
     const dims = array_mod.arrayDims(arr_hdr, &scratch);
@@ -1163,21 +1259,29 @@ pub fn compareArrayScalar(
                     }
                 }
                 compareScalarWordRange(T, op, s, sc, dst_words, 0, dst_words.len, len);
-            } else {
-                var buf: [64]T = undefined;
-                var base: usize = 0;
-                var w_idx: usize = 0;
-                while (base < len) : ({
-                    base += 64;
-                    w_idx += 1;
-                }) {
-                    const count = @min(@as(usize, 64), len - base);
-                    loadChunk(T, arr_hdr, base, buf[0..count]);
-                    compareScalarWordRange(T, op, buf[0..count], sc, dst_words[w_idx .. w_idx + 1], 0, 1, count);
-                }
+                return Value.obj(&out.header);
             }
         },
         else => unreachable,
+    }
+    if (work_dt.isFloat()) {
+        const sc = scalarAs(f64, scalar);
+        var buf: [64]f64 = undefined;
+        for (0..dst_words.len) |wi| {
+            const base = wi << 6;
+            const cnt = @min(@as(usize, 64), len - base);
+            loadChunk(f64, arr_hdr, base, buf[0..cnt]);
+            compareScalarWordRange(f64, op, buf[0..cnt], sc, dst_words[wi .. wi + 1], 0, 1, cnt);
+        }
+    } else {
+        const sc = scalarAs(i64, scalar);
+        var buf: [64]i64 = undefined;
+        for (0..dst_words.len) |wi| {
+            const base = wi << 6;
+            const cnt = @min(@as(usize, 64), len - base);
+            loadChunk(i64, arr_hdr, base, buf[0..cnt]);
+            compareScalarWordRange(i64, op, buf[0..cnt], sc, dst_words[wi .. wi + 1], 0, 1, cnt);
+        }
     }
     return Value.obj(&out.header);
 }
@@ -1187,6 +1291,10 @@ pub fn compareArrayScalar(
 // ---------------------------------------------------------------------------
 
 pub fn scanFlat(heap: *Heap, comptime op: ScanOp, hdr: *const ObjHeader) KError!Value {
+    return scanFlatWithPool(heap, null, op, hdr);
+}
+
+pub noinline fn scanFlatWithPool(heap: *Heap, pool: ?*MorselPool, comptime op: ScanOp, hdr: *const ObjHeader) KError!Value {
     if (!hdr.dtype.isNumeric()) return error.Type;
     var scratch: [1]usize = undefined;
     const dims = array_mod.arrayDims(hdr, &scratch);
@@ -1259,6 +1367,71 @@ pub fn scanFlat(heap: *Heap, comptime op: ScanOp, hdr: *const ObjHeader) KError!
                 if (len == 0) break :blk Value.obj(&out.header);
                 const dst = out.payloadMut(dt);
                 const fast = array_mod.contiguousSlice(dt, hdr);
+                if (comptime (morsel_mod.supported and (op == .min or op == .max))) {
+                    if (fast != null and pool != null and len >= parallel_min_len) {
+                        const s = fast.?;
+                        const nchunks: usize = 16;
+                        const csz = (len + nchunks - 1) / nchunks;
+                        const actual_chunks = (len + csz - 1) / csz;
+                        var ends: [16]T = undefined;
+                        const Pass1 = struct { s: []const T, d: []T, ends: *[16]T, csz: usize };
+                        const w1 = struct {
+                            fn run(c: Pass1, _: usize, r: morsel_mod.Range) void {
+                                for (r.start..r.end) |ci| {
+                                    const lo = ci * c.csz;
+                                    const hi = @min(c.s.len, lo + c.csz);
+                                    var a = c.s[lo];
+                                    c.d[lo] = a;
+                                    for (lo + 1 .. hi) |k| {
+                                        a = if (op == .min) @min(a, c.s[k]) else @max(a, c.s[k]);
+                                        c.d[k] = a;
+                                    }
+                                    c.ends[ci] = a;
+                                }
+                            }
+                        }.run;
+                        _ = pool.?.run(actual_chunks, 1, 8, Pass1{ .s = s, .d = dst, .ends = &ends, .csz = csz }, w1);
+                        for (1..actual_chunks) |ci| {
+                            ends[ci] = if (op == .min) @min(ends[ci - 1], ends[ci]) else @max(ends[ci - 1], ends[ci]);
+                        }
+                        if (actual_chunks > 1) {
+                            const Pass2 = struct { d: []T, ends: *const [16]T, csz: usize };
+                            const w2 = struct {
+                                fn run(c: Pass2, _: usize, r: morsel_mod.Range) void {
+                                    const lanes = simdLanes(T);
+                                    const Vec = @Vector(lanes, T);
+                                    for (r.start..r.end) |idx0| {
+                                        const ci = idx0 + 1;
+                                        const pref = c.ends[ci - 1];
+                                        if (pref != pref) {
+                                            // Propagate NaN across remainder if `@min`/`@max` yields NaN? Zig `@min`/`@max` ignores NaN; scalar loop below
+                                        }
+                                        const lo = ci * c.csz;
+                                        const hi = @min(c.d.len, lo + c.csz);
+                                        const vp: Vec = @splat(pref);
+                                        var k = lo;
+                                        while (k + lanes <= hi) : (k += lanes) {
+                                            const dv: Vec = c.d[k..][0..lanes].*;
+                                            c.d[k..][0..lanes].* = if (op == .min) @min(dv, vp) else @max(dv, vp);
+                                            const last = c.d[k + lanes - 1];
+                                            if (last == last and pref == pref and (if (op == .min) last < pref else last > pref)) {
+                                                k = hi;
+                                                break; // Monotonic running scan already surpassed `pref` for this chunk!
+                                            }
+                                        }
+                                        while (k < hi) : (k += 1) {
+                                            const cur = c.d[k];
+                                            if (cur == cur and pref == pref and (if (op == .min) cur <= pref else cur >= pref)) break;
+                                            c.d[k] = if (op == .min) @min(cur, pref) else @max(cur, pref);
+                                        }
+                                    }
+                                }
+                            }.run;
+                            _ = pool.?.run(actual_chunks - 1, 1, 8, Pass2{ .d = dst, .ends = &ends, .csz = csz }, w2);
+                        }
+                        break :blk Value.obj(&out.header);
+                    }
+                }
                 var buf: [chunk_len]T = undefined;
                 var acc: T = 0;
                 var i: usize = 0;
@@ -1289,6 +1462,87 @@ pub fn scanFlat(heap: *Heap, comptime op: ScanOp, hdr: *const ObjHeader) KError!
     }
 
     const start_dt: DType = if (hdr.dtype == .bit) .i8 else hdr.dtype;
+    if (comptime (morsel_mod.supported and op == .add)) {
+        if (start_dt == .i64 and pool != null and len >= parallel_min_len) {
+            if (array_mod.contiguousSlice(.i64, hdr)) |src64| {
+                const out = try heap.allocDense(.i64, len, out_dims);
+                errdefer heap.releaseHeader(&out.header);
+                const dst = out.payloadMut(.i64);
+                const nchunks: usize = 16;
+                const csz = (len + nchunks - 1) / nchunks;
+                const actual_chunks = (len + csz - 1) / csz;
+                var lo_arr: [16]i64 = undefined;
+                var hi_arr: [16]i64 = undefined;
+                var tot_arr: [16]i64 = undefined;
+                var ov = std.atomic.Value(bool).init(false);
+
+                const Pass1 = struct { s: []const i64, d: []i64, lo: *[16]i64, hi: *[16]i64, tot: *[16]i64, csz: usize, ov: *std.atomic.Value(bool) };
+                const w1 = struct {
+                    fn run(c: Pass1, _: usize, r: morsel_mod.Range) void {
+                        for (r.start..r.end) |ci| {
+                            if (c.ov.load(.monotonic)) return;
+                            const s0 = ci * c.csz;
+                            const s1 = @min(c.s.len, s0 + c.csz);
+                            var acc: i64 = 0;
+                            var mn: i64 = std.math.maxInt(i64);
+                            var mx: i64 = std.math.minInt(i64);
+                            for (s0..s1) |k| {
+                                const add_r = @addWithOverflow(acc, c.s[k]);
+                                if (add_r[1] != 0) {
+                                    c.ov.store(true, .monotonic);
+                                    return;
+                                }
+                                acc = add_r[0];
+                                c.d[k] = acc;
+                                if (acc < mn) mn = acc;
+                                if (acc > mx) mx = acc;
+                            }
+                            c.lo[ci] = mn;
+                            c.hi[ci] = mx;
+                            c.tot[ci] = acc;
+                        }
+                    }
+                }.run;
+                _ = pool.?.run(actual_chunks, 1, 8, Pass1{ .s = src64, .d = dst, .lo = &lo_arr, .hi = &hi_arr, .tot = &tot_arr, .csz = csz, .ov = &ov }, w1);
+                if (ov.load(.monotonic)) return error.Domain;
+
+                var offs: [16]i64 = @splat(0);
+                var running: i64 = tot_arr[0];
+                for (1..actual_chunks) |ci| {
+                    offs[ci] = running;
+                    if (@addWithOverflow(running, lo_arr[ci])[1] != 0 or @addWithOverflow(running, hi_arr[ci])[1] != 0) {
+                        return error.Domain;
+                    }
+                    const nr = @addWithOverflow(running, tot_arr[ci]);
+                    if (nr[1] != 0) return error.Domain;
+                    running = nr[0];
+                }
+                if (actual_chunks > 1) {
+                    const Pass2 = struct { d: []i64, offs: *const [16]i64, csz: usize };
+                    const w2 = struct {
+                        fn run(c: Pass2, _: usize, r: morsel_mod.Range) void {
+                            const V4 = @Vector(4, i64);
+                            for (r.start..r.end) |idx0| {
+                                const ci = idx0 + 1;
+                                const off = c.offs[ci];
+                                if (off == 0) continue;
+                                const s0 = ci * c.csz;
+                                const s1 = @min(c.d.len, s0 + c.csz);
+                                const vo: V4 = @splat(off);
+                                var k = s0;
+                                while (k + 4 <= s1) : (k += 4) {
+                                    c.d[k..][0..4].* = @as(V4, c.d[k..][0..4].*) + vo;
+                                }
+                                while (k < s1) : (k += 1) c.d[k] += off;
+                            }
+                        }
+                    }.run;
+                    _ = pool.?.run(actual_chunks - 1, 1, 8, Pass2{ .d = dst, .offs = &offs, .csz = csz }, w2);
+                }
+                return Value.obj(&out.header);
+            }
+        }
+    }
     return scanIntWithPromotion(heap, start_dt, op, hdr, len, out_dims, null, 0);
 }
 
@@ -1397,7 +1651,21 @@ pub fn reduceFlat(heap: *Heap, pool: ?*MorselPool, op: ReduceOp, hdr: *const Obj
             return switch (op) {
                 .sum => blk: {
                     var total: i64 = 0;
-                    for (words) |w| total += @intCast(@popCount(w));
+                    if ((comptime morsel_mod.supported) and pool != null and words.len >= 16_384) {
+                        var partials: [morsel_mod.max_workers]i64 = @splat(0);
+                        const Ctx = struct { words: []const u64, partials: *[morsel_mod.max_workers]i64 };
+                        const worker = struct {
+                            fn run(c: Ctx, w: usize, r: morsel_mod.Range) void {
+                                var sub: i64 = 0;
+                                for (c.words[r.start..r.end]) |wd| sub += @intCast(@popCount(wd));
+                                c.partials[w] += sub;
+                            }
+                        }.run;
+                        const used = pool.?.run(words.len, 8192, 8, Ctx{ .words = words, .partials = &partials }, worker);
+                        for (partials[0..used]) |pv| total += pv;
+                    } else {
+                        for (words) |w| total += @intCast(@popCount(w));
+                    }
                     break :blk try heap.intValue(total);
                 },
                 .min => blk: {
@@ -1478,6 +1746,12 @@ fn reduceFloatSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) T
     return res;
 }
 
+noinline fn reduceFloatSliceDispatch(comptime T: type, op: ReduceOp, slice: []const T) T {
+    return switch (op) {
+        inline else => |cop| reduceFloatSlice(T, cop, slice),
+    };
+}
+
 fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op: ReduceOp, hdr: *const ObjHeader, len: usize) T {
     if (array_mod.contiguousSlice(dt, hdr)) |slice| {
         if (if (comptime morsel_mod.supported) pool else null) |p| {
@@ -1490,9 +1764,7 @@ fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op:
                 const Ctx = struct { op: ReduceOp, src: []const T, partials: *[morsel_mod.max_workers]T };
                 const worker = struct {
                     fn run(ctx: Ctx, w: usize, r: morsel_mod.Range) void {
-                        const sub = switch (ctx.op) {
-                            inline else => |cop| reduceFloatSlice(T, cop, ctx.src[r.start..r.end]),
-                        };
+                        const sub = reduceFloatSliceDispatch(T, ctx.op, ctx.src[r.start..r.end]);
                         ctx.partials[w] = switch (ctx.op) {
                             .sum => ctx.partials[w] + sub,
                             .min => @min(ctx.partials[w], sub),
@@ -1512,24 +1784,18 @@ fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op:
                 return total;
             }
         }
-        return switch (op) {
-            inline else => |cop| reduceFloatSlice(T, cop, slice),
-        };
+        return reduceFloatSliceDispatch(T, op, slice);
     }
 
     var buf: [chunk_len]T = undefined;
     const first_count = @min(chunk_len, len);
     loadChunk(T, hdr, 0, buf[0..first_count]);
-    var acc = switch (op) {
-        inline else => |cop| reduceFloatSlice(T, cop, buf[0..first_count]),
-    };
+    var acc = reduceFloatSliceDispatch(T, op, buf[0..first_count]);
     var i: usize = first_count;
     while (i < len) : (i += chunk_len) {
         const count = @min(chunk_len, len - i);
         loadChunk(T, hdr, i, buf[0..count]);
-        const sub = switch (op) {
-            inline else => |cop| reduceFloatSlice(T, cop, buf[0..count]),
-        };
+        const sub = reduceFloatSliceDispatch(T, op, buf[0..count]);
         acc = switch (op) {
             .sum => acc + sub,
             .min => @min(acc, sub),
@@ -1616,6 +1882,12 @@ fn reduceIntSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) i64
     return @as(i64, res);
 }
 
+noinline fn reduceIntSliceDispatch(comptime T: type, op: ReduceOp, slice: []const T) i64 {
+    return switch (op) {
+        inline else => |cop| reduceIntSlice(T, cop, slice),
+    };
+}
+
 fn reduceIntImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op: ReduceOp, hdr: *const ObjHeader, len: usize) KError!i64 {
     if (array_mod.contiguousSlice(dt, hdr)) |slice| {
         if (if (comptime morsel_mod.supported) pool else null) |p| {
@@ -1628,9 +1900,7 @@ fn reduceIntImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op: R
                 const Ctx = struct { op: ReduceOp, src: []const T, partials: *[morsel_mod.max_workers]i64 };
                 const worker = struct {
                     fn run(ctx: Ctx, w: usize, r: morsel_mod.Range) void {
-                        const sub = switch (ctx.op) {
-                            inline else => |cop| reduceIntSlice(T, cop, ctx.src[r.start..r.end]),
-                        };
+                        const sub = reduceIntSliceDispatch(T, ctx.op, ctx.src[r.start..r.end]);
                         ctx.partials[w] = switch (ctx.op) {
                             .sum => ctx.partials[w] +% sub,
                             .min => @min(ctx.partials[w], sub),
@@ -1650,24 +1920,18 @@ fn reduceIntImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op: R
                 return total;
             }
         }
-        return switch (op) {
-            inline else => |cop| reduceIntSlice(T, cop, slice),
-        };
+        return reduceIntSliceDispatch(T, op, slice);
     }
 
     var buf: [chunk_len]T = undefined;
     const first_count = @min(chunk_len, len);
     loadChunk(T, hdr, 0, buf[0..first_count]);
-    var acc = switch (op) {
-        inline else => |cop| reduceIntSlice(T, cop, buf[0..first_count]),
-    };
+    var acc = reduceIntSliceDispatch(T, op, buf[0..first_count]);
     var i: usize = first_count;
     while (i < len) : (i += chunk_len) {
         const count = @min(chunk_len, len - i);
         loadChunk(T, hdr, i, buf[0..count]);
-        const sub = switch (op) {
-            inline else => |cop| reduceIntSlice(T, cop, buf[0..count]),
-        };
+        const sub = reduceIntSliceDispatch(T, op, buf[0..count]);
         acc = switch (op) {
             .sum => acc +% sub,
             .min => @min(acc, sub),
@@ -1699,36 +1963,15 @@ const where_byte_lut: [256]@Vector(8, u8) = blk: {
     break :blk tbl;
 };
 
-/// `&b` on a packed `.bit` vector -> `i32` indices of set bits.
-/// Uses 64-bit all-zero / all-one fast paths and a 2 KB L1-resident byte->8-lane SIMD LUT
-/// (compiles to AVX2 `vpmovzxbd`+`vpaddd`+`vmovdqu` on x86_64, NEON on ARM64, SIMD128 on Wasm).
-pub fn whereBitMask(heap: *Heap, hdr: *const ObjHeader) KError!Value {
-    if (hdr.dtype != .bit) return error.Type;
-    if (hdr.rank != 1) return error.Rank;
-    const len = array_mod.arrayLen(hdr);
-    if (len > std.math.maxInt(i32)) return error.Unsupported;
-
-    const dense = try array_mod.ensureDense(heap, @constCast(hdr));
-    defer heap.releaseHeader(&dense.header);
-    const words = dense.payloadConst(.bit);
-
-    var count: usize = 0;
-    for (words) |w| count += @popCount(w);
-
-    const out = try heap.allocDense(.i32, count, null);
-    errdefer heap.releaseHeader(&out.header);
-    const dst = out.payloadMut(.i32);
-    if (count == 0) return Value.obj(&out.header);
-
+noinline fn expandWhereBitWords(words: []const u64, w_base: usize, dst: []i32) void {
     const V8 = @Vector(8, i32);
     const iota8: V8 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
 
     var pos: usize = 0;
-    for (words, 0..) |raw_word, w_idx| {
+    for (words, 0..) |raw_word, w_rel| {
         if (raw_word == 0) continue;
-        const word_base: i32 = @intCast(w_idx << 6);
+        const word_base: i32 = @intCast((w_base + w_rel) << 6);
 
-        // All-ones 64-bit word: emit 8 consecutive 8-wide vectors without LUT lookups
         if (raw_word == std.math.maxInt(u64) and pos + 64 <= dst.len) {
             inline for (0..8) |bi| {
                 dst[pos + bi * 8 ..][0..8].* = @as(V8, @splat(word_base + @as(i32, bi * 8))) + iota8;
@@ -1737,7 +1980,6 @@ pub fn whereBitMask(heap: *Heap, hdr: *const ObjHeader) KError!Value {
             continue;
         }
 
-        // Ultra-sparse word (1-2 bits set): avoid scanning 8 bytes
         const w_pop = @popCount(raw_word);
         if (w_pop <= 2) {
             var w = raw_word;
@@ -1749,7 +1991,6 @@ pub fn whereBitMask(heap: *Heap, hdr: *const ObjHeader) KError!Value {
             continue;
         }
 
-        // General case: 8-bit byte -> 8-lane SIMD LUT expansion (branchless inner store)
         inline for (0..8) |bi| {
             const b: u8 = @truncate(raw_word >> (bi * 8));
             if (b != 0) {
@@ -1769,6 +2010,84 @@ pub fn whereBitMask(heap: *Heap, hdr: *const ObjHeader) KError!Value {
             }
         }
     }
+}
+
+pub fn whereBitMask(heap: *Heap, hdr: *const ObjHeader) KError!Value {
+    return whereBitMaskWithPool(heap, null, hdr);
+}
+
+/// `&b` on a packed `.bit` vector -> `i32` indices of set bits.
+/// Uses 64-bit all-zero / all-one fast paths, a 2 KB L1-resident byte->8-lane SIMD LUT,
+/// and 2-pass parallel `MorselPool` block expansion for `>= 1M` bit vectors.
+pub fn whereBitMaskWithPool(heap: *Heap, pool: ?*MorselPool, hdr: *const ObjHeader) KError!Value {
+    if (hdr.dtype != .bit) return error.Type;
+    if (hdr.rank != 1) return error.Rank;
+    const len = array_mod.arrayLen(hdr);
+    if (len > std.math.maxInt(i32)) return error.Unsupported;
+
+    const dense = try array_mod.ensureDense(heap, @constCast(hdr));
+    defer heap.releaseHeader(&dense.header);
+    const words = dense.payloadConst(.bit);
+
+    if ((comptime morsel_mod.supported) and pool != null and words.len >= 16_384) {
+        const blk_words: usize = 2048;
+        const nblocks = (words.len + blk_words - 1) / blk_words;
+        const offs = try heap.backing.alloc(usize, nblocks + 1);
+        defer heap.backing.free(offs);
+
+        const CntCtx = struct { words: []const u64, offs: []usize, bw: usize };
+        const cnt_w = struct {
+            fn run(c: CntCtx, _: usize, r: morsel_mod.Range) void {
+                for (r.start..r.end) |b| {
+                    const s = b * c.bw;
+                    const e = @min(c.words.len, s + c.bw);
+                    var sub: usize = 0;
+                    for (c.words[s..e]) |w| sub += @popCount(w);
+                    c.offs[b] = sub;
+                }
+            }
+        }.run;
+        _ = pool.?.run(nblocks, 1, 8, CntCtx{ .words = words, .offs = offs, .bw = blk_words }, cnt_w);
+
+        var total: usize = 0;
+        for (0..nblocks) |b| {
+            const c = offs[b];
+            offs[b] = total;
+            total += c;
+        }
+        offs[nblocks] = total;
+
+        const out = try heap.allocDense(.i32, total, null);
+        errdefer heap.releaseHeader(&out.header);
+        if (total == 0) return Value.obj(&out.header);
+        const dst = out.payloadMut(.i32);
+
+        const ExpCtx = struct { words: []const u64, offs: []const usize, dst: []i32, bw: usize };
+        const exp_w = struct {
+            fn run(c: ExpCtx, _: usize, r: morsel_mod.Range) void {
+                for (r.start..r.end) |b| {
+                    const out_s = c.offs[b];
+                    const out_e = c.offs[b + 1];
+                    if (out_s == out_e) continue;
+                    const s = b * c.bw;
+                    const e = @min(c.words.len, s + c.bw);
+                    expandWhereBitWords(c.words[s..e], s, c.dst[out_s..out_e]);
+                }
+            }
+        }.run;
+        _ = pool.?.run(nblocks, 1, 8, ExpCtx{ .words = words, .offs = offs, .dst = dst, .bw = blk_words }, exp_w);
+        return Value.obj(&out.header);
+    }
+
+    var count: usize = 0;
+    for (words) |w| count += @popCount(w);
+
+    const out = try heap.allocDense(.i32, count, null);
+    errdefer heap.releaseHeader(&out.header);
+    const dst = out.payloadMut(.i32);
+    if (count == 0) return Value.obj(&out.header);
+
+    expandWhereBitWords(words, 0, dst);
     return Value.obj(&out.header);
 }
 
@@ -1831,6 +2150,10 @@ pub fn whereIntCounts(heap: *Heap, hdr: *const ObjHeader) KError!Value {
 /// Uses O(N) 256-entry L1 counting sort for `u8`/`i8`, 2-pass bit sort for `bit`,
 /// and stable 8-bit LSD radix sort for `i16`/`i32`/`i64`/`f32`/`f64`.
 pub fn gradeVector(heap: *Heap, hdr: *const ObjHeader, ascending: bool) KError!Value {
+    return gradeVectorWithPool(heap, null, hdr, ascending);
+}
+
+pub fn gradeVectorWithPool(heap: *Heap, pool: ?*MorselPool, hdr: *const ObjHeader, ascending: bool) KError!Value {
     if (hdr.rank != 1) return error.Rank;
     const len = array_mod.arrayLen(hdr);
     if (len > std.math.maxInt(i32)) return error.Unsupported;
@@ -1861,11 +2184,11 @@ pub fn gradeVector(heap: *Heap, hdr: *const ObjHeader, ascending: bool) KError!V
                 }
             }
         },
-        // O(N) 256-entry L1 counting sort (~25 lines!)
         .u8, .i8 => |dt_tag| switch (dt_tag) {
             inline .u8, .i8 => |dt| {
                 const items = dense.payloadConst(dt);
-                var counts: [256]usize = @splat(0);
+                var counts: [256]usize = undefined;
+                @memset(&counts, 0);
                 for (items) |x| {
                     const bucket: u8 = if (dt == .i8) @as(u8, @bitCast(x)) ^ 0x80 else x;
                     counts[bucket] += 1;
@@ -1893,17 +2216,16 @@ pub fn gradeVector(heap: *Heap, hdr: *const ObjHeader, ascending: bool) KError!V
             },
             else => unreachable,
         },
-        // Small-range O(N) counting sort (span <= 131072), else stable 8-bit LSD radix sort
-        .i16 => try gradeSignedIntFast(i16, u32, heap, dense.payloadConst(.i16), dst, ascending),
-        .i32 => try gradeSignedIntFast(i32, u32, heap, dense.payloadConst(.i32), dst, ascending),
+        .i16 => try gradeSignedIntFast(i16, u32, heap, pool, dense.payloadConst(.i16), dst, ascending),
+        .i32 => try gradeSignedIntFast(i32, u32, heap, pool, dense.payloadConst(.i32), dst, ascending),
         .f16, .bf16 => {
             const tmp = try heap.backing.alloc(f32, len);
             defer heap.backing.free(tmp);
             loadChunk(f32, &dense.header, 0, tmp);
-            try radixGradeNumeric(u32, heap, tmp, dst, ascending);
+            try radixGradeU32Direct(heap.backing, pool, @ptrCast(tmp.ptr), .f32_t, len, dst, ascending);
         },
-        .f32 => try radixGradeNumeric(u32, heap, dense.payloadConst(.f32), dst, ascending),
-        .i64 => try gradeSignedIntFast(i64, u64, heap, dense.payloadConst(.i64), dst, ascending),
+        .f32 => try radixGradeU32Direct(heap.backing, pool, @ptrCast(dense.payloadConst(.f32).ptr), .f32_t, len, dst, ascending),
+        .i64 => try gradeSignedIntFast(i64, u64, heap, pool, dense.payloadConst(.i64), dst, ascending),
         .f64 => try radixGradeNumeric(u64, heap, dense.payloadConst(.f64), dst, ascending),
         else => return error.Type,
     }
@@ -2179,6 +2501,256 @@ noinline fn maskedFloatDotRange(comptime T: type, a: []const T, b: []const T, wo
     return acc_s + @reduce(.Add, acc_v);
 }
 
+fn filterBitWordsSpan(
+    elem_bytes: u8,
+    src_bytes: [*]const u8,
+    words: []const u64,
+    w_start: usize,
+    w_end: usize,
+    active_len: usize,
+    dst_bytes: [*]u8,
+    out_offset: usize,
+) void {
+    if (w_start >= w_end or active_len == 0) return;
+    const last_wi = (active_len - 1) >> 6;
+    const rem = active_len & 63;
+    const tail_mask: u64 = if (rem == 0) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
+    var k = out_offset;
+
+    switch (elem_bytes) {
+        1 => {
+            var wi = w_start;
+            while (wi < w_end and wi <= last_wi) : (wi += 1) {
+                var w = if (wi == last_wi) (words[wi] & tail_mask) else words[wi];
+                const base = wi << 6;
+                while (w != 0) {
+                    dst_bytes[k] = src_bytes[base + @ctz(w)];
+                    k += 1;
+                    w &= w - 1;
+                }
+            }
+        },
+        2 => {
+            const s16: [*]const u16 = @ptrCast(@alignCast(src_bytes));
+            const d16: [*]u16 = @ptrCast(@alignCast(dst_bytes));
+            var wi = w_start;
+            while (wi < w_end and wi <= last_wi) : (wi += 1) {
+                var w = if (wi == last_wi) (words[wi] & tail_mask) else words[wi];
+                const base = wi << 6;
+                while (w != 0) {
+                    d16[k] = s16[base + @ctz(w)];
+                    k += 1;
+                    w &= w - 1;
+                }
+            }
+        },
+        4 => {
+            const s32: [*]const u32 = @ptrCast(@alignCast(src_bytes));
+            const d32: [*]u32 = @ptrCast(@alignCast(dst_bytes));
+            var wi = w_start;
+            while (wi < w_end and wi <= last_wi) : (wi += 1) {
+                var w = if (wi == last_wi) (words[wi] & tail_mask) else words[wi];
+                const base = wi << 6;
+                while (w != 0) {
+                    d32[k] = s32[base + @ctz(w)];
+                    k += 1;
+                    w &= w - 1;
+                }
+            }
+        },
+        else => {
+            const s64: [*]const u64 = @ptrCast(@alignCast(src_bytes));
+            const d64: [*]u64 = @ptrCast(@alignCast(dst_bytes));
+            var wi = w_start;
+            while (wi < w_end and wi <= last_wi) : (wi += 1) {
+                var w = if (wi == last_wi) (words[wi] & tail_mask) else words[wi];
+                const base = wi << 6;
+                while (w != 0) {
+                    d64[k] = s64[base + @ctz(w)];
+                    k += 1;
+                    w &= w - 1;
+                }
+            }
+        },
+    }
+}
+
+pub fn hasBitSetFrom(words: []const u64, from_idx: usize, bit_len: usize) bool {
+    if (from_idx >= bit_len) return false;
+    var wi = from_idx >> 6;
+    const last_wi = (bit_len - 1) >> 6;
+    const rem = bit_len & 63;
+    const tail_mask: u64 = if (rem == 0) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
+    while (wi <= last_wi) : (wi += 1) {
+        var w = words[wi];
+        if (wi == (from_idx >> 6)) w &= (~@as(u64, 0)) << @intCast(from_idx & 63);
+        if (wi == last_wi) w &= tail_mask;
+        if (w != 0) return true;
+    }
+    return false;
+}
+
+pub noinline fn popcountBits(words: []const u64, active_len: usize) usize {
+    if (active_len == 0) return 0;
+    const active_words = ((active_len - 1) >> 6) + 1;
+    const rem = active_len & 63;
+    const tail_mask: u64 = if (rem == 0) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
+    var total: usize = 0;
+    for (0..active_words) |wi| {
+        const w = if (wi + 1 == active_words) (words[wi] & tail_mask) else words[wi];
+        total += @popCount(w);
+    }
+    return total;
+}
+
+/// Zero-`idx_vec` direct 1D bitmask filter `x[&m]` for contiguous dense/strided vectors and `StringArray`.
+/// Returns `null` when non-contiguous or `.val`/`.bit` so caller can fall back cleanly.
+pub noinline fn filter1DBitMask(
+    heap: *Heap,
+    pool: ?*MorselPool,
+    x_hdr: *const ObjHeader,
+    m_hdr: *const ObjHeader,
+) KError!?Value {
+    if (x_hdr.rank != 1 or m_hdr.rank != 1 or m_hdr.dtype != .bit) return null;
+    const words = array_mod.contiguousSlice(.bit, m_hdr) orelse return null;
+    const x_len = array_mod.arrayLen(x_hdr);
+    const m_len = array_mod.arrayLen(m_hdr);
+    if (m_len > x_len and hasBitSetFrom(words, x_len, m_len)) return error.Index;
+    const active_len = @min(x_len, m_len);
+
+    if (x_hdr.kind == .string_array) {
+        const sa: *const heap_mod.StringArray = @fieldParentPtr("header", x_hdr);
+        if (active_len == 0) {
+            const empty = try heap.allocStringArray(0, 0);
+            return Value.obj(&empty.header);
+        }
+        const last_wi = (active_len - 1) >> 6;
+        const rem = active_len & 63;
+        const tail_mask: u64 = if (rem == 0) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
+        var out_len: usize = 0;
+        var total_bytes: usize = 0;
+        var wi: usize = 0;
+        while (wi <= last_wi) : (wi += 1) {
+            var w = if (wi == last_wi) (words[wi] & tail_mask) else words[wi];
+            const base = wi << 6;
+            while (w != 0) {
+                const idx = base + @ctz(w);
+                out_len += 1;
+                total_bytes += sa.offsets[idx + 1] - sa.offsets[idx];
+                w &= w - 1;
+            }
+        }
+        const out_sa = try heap.allocStringArray(out_len, total_bytes);
+        var k: usize = 0;
+        var bpos: usize = 0;
+        out_sa.offsets[0] = 0;
+        wi = 0;
+        while (wi <= last_wi) : (wi += 1) {
+            var w = if (wi == last_wi) (words[wi] & tail_mask) else words[wi];
+            const base = wi << 6;
+            while (w != 0) {
+                const s = sa.sliceAt(base + @ctz(w));
+                if (s.len > 0) {
+                    @memcpy(out_sa.bytes[bpos .. bpos + s.len], s);
+                    bpos += s.len;
+                }
+                k += 1;
+                out_sa.offsets[k] = @intCast(bpos);
+                w &= w - 1;
+            }
+        }
+        return Value.obj(&out_sa.header);
+    }
+
+    const dt = x_hdr.dtype;
+    if (dt == .val or dt == .bit) return null;
+    const eb: u8 = @intCast(dt.elemBytes());
+    const src_bytes: [*]const u8 = if (x_hdr.kind == .dense_array) blk: {
+        const xd: *const DenseHeader = @fieldParentPtr("header", x_hdr);
+        if (comptime heap_mod.is_gpu_host) {
+            if (xd.header.flags.gpu_dirty) if (heap_mod.gpu_sync_fn) |f| f(xd);
+        }
+        break :blk xd.rawBytesConst() + heap_mod.dense_payload_offset;
+    } else if (x_hdr.kind == .strided_view) blk: {
+        const sv: *const StridedView = @fieldParentPtr("header", x_hdr);
+        if (!sv.isContiguous()) return null;
+        if (comptime heap_mod.is_gpu_host) {
+            if (sv.base.header.flags.gpu_dirty) if (heap_mod.gpu_sync_fn) |f| f(sv.base);
+        }
+        break :blk sv.base.rawBytesConst() + heap_mod.dense_payload_offset + sv.elem_offset * eb;
+    } else return null;
+
+    if (active_len == 0) {
+        const empty = try heap.allocDense(dt, 0, null);
+        return Value.obj(&empty.header);
+    }
+
+    const active_words = ((active_len - 1) >> 6) + 1;
+    const rem = active_len & 63;
+    const tail_mask: u64 = if (rem == 0) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
+
+    if ((comptime morsel_mod.supported) and pool != null and active_words >= 4096) {
+        const blk_words: usize = 1024;
+        const nblocks = (active_words + blk_words - 1) / blk_words;
+        const offs = try heap.backing.alloc(usize, nblocks + 1);
+        defer heap.backing.free(offs);
+
+        const CntCtx = struct { words: []const u64, aw: usize, tm: u64, offs: []usize, bw: usize };
+        const cnt_w = struct {
+            fn run(c: CntCtx, _: usize, r: morsel_mod.Range) void {
+                for (r.start..r.end) |b| {
+                    const s = b * c.bw;
+                    const e = @min(c.aw, s + c.bw);
+                    var sub: usize = 0;
+                    for (s..e) |wi| {
+                        const w = if (wi + 1 == c.aw) (c.words[wi] & c.tm) else c.words[wi];
+                        sub += @popCount(w);
+                    }
+                    c.offs[b] = sub;
+                }
+            }
+        }.run;
+        _ = pool.?.run(nblocks, 1, 8, CntCtx{ .words = words, .aw = active_words, .tm = tail_mask, .offs = offs, .bw = blk_words }, cnt_w);
+
+        var total: usize = 0;
+        for (0..nblocks) |b| {
+            const cnt = offs[b];
+            offs[b] = total;
+            total += cnt;
+        }
+        offs[nblocks] = total;
+
+        const out = try heap.allocDense(dt, total, null);
+        if (total == 0) return Value.obj(&out.header);
+        const dst_bytes = out.rawBytes() + heap_mod.dense_payload_offset;
+
+        const GatCtx = struct { eb: u8, src: [*]const u8, words: []const u64, al: usize, aw: usize, offs: []const usize, dst: [*]u8, bw: usize };
+        const gat_w = struct {
+            fn run(c: GatCtx, _: usize, r: morsel_mod.Range) void {
+                for (r.start..r.end) |b| {
+                    if (c.offs[b] == c.offs[b + 1]) continue;
+                    const s = b * c.bw;
+                    const e = @min(c.aw, s + c.bw);
+                    filterBitWordsSpan(c.eb, c.src, c.words, s, e, c.al, c.dst, c.offs[b]);
+                }
+            }
+        }.run;
+        _ = pool.?.run(nblocks, 1, 8, GatCtx{ .eb = eb, .src = src_bytes, .words = words, .al = active_len, .aw = active_words, .offs = offs, .dst = dst_bytes, .bw = blk_words }, gat_w);
+        return Value.obj(&out.header);
+    }
+
+    var total: usize = 0;
+    for (0..active_words) |wi| {
+        const w = if (wi + 1 == active_words) (words[wi] & tail_mask) else words[wi];
+        total += @popCount(w);
+    }
+    const out = try heap.allocDense(dt, total, null);
+    if (total > 0) {
+        filterBitWordsSpan(eb, src_bytes, words, 0, active_words, active_len, out.rawBytes() + heap_mod.dense_payload_offset, 0);
+    }
+    return Value.obj(&out.header);
+}
+
 /// Zero-allocation fused `+/x[&m]` over packed `.bit` mask `m`. Returns `null` to fall back.
 pub noinline fn maskedSum(
     heap: *Heap,
@@ -2289,7 +2861,292 @@ pub noinline fn maskedDot(
     }
 }
 
-fn gradeSignedIntFast(comptime T: type, comptime K: type, heap: *Heap, items: []const T, dst: []i32, ascending: bool) KError!void {
+const Radix32Kind = enum(u8) { i16_t, i32_t, f32_t };
+
+inline fn readRadixKey32(raw_ptr: [*]const u8, kind: Radix32Kind, idx: usize, ascending: bool) u32 {
+    return switch (kind) {
+        .i32_t => toRadixKey(u32, @as([*]const i32, @ptrCast(@alignCast(raw_ptr)))[idx], ascending),
+        .i16_t => toRadixKey(u32, @as([*]const i16, @ptrCast(@alignCast(raw_ptr)))[idx], ascending),
+        .f32_t => toRadixKey(u32, @as([*]const f32, @ptrCast(@alignCast(raw_ptr)))[idx], ascending),
+    };
+}
+
+/// Zero-`keys`-buffer, parallel striped stable 8-bit LSD radix grade for `i16`/`i32`/`f32`/`f16`/`bf16`.
+/// Saves `4 * N` bytes of scratch RAM and parallelizes histogram + scatter passes across `MorselPool`!
+noinline fn radixGradeU32Direct(
+    alloc: std.mem.Allocator,
+    pool: ?*MorselPool,
+    raw_ptr: [*]const u8,
+    kind: Radix32Kind,
+    len: usize,
+    dst: []i32,
+    ascending: bool,
+) KError!void {
+    if (len <= 32) {
+        var keys_buf: [32]u32 = undefined;
+        for (0..len) |i| {
+            keys_buf[i] = readRadixKey32(raw_ptr, kind, i, ascending);
+            dst[i] = @intCast(i);
+        }
+        var i: usize = 1;
+        while (i < len) : (i += 1) {
+            const idx = dst[i];
+            const key = keys_buf[@intCast(idx)];
+            var j = i;
+            while (j > 0 and keys_buf[@intCast(dst[j - 1])] > key) : (j -= 1) {
+                dst[j] = dst[j - 1];
+            }
+            dst[j] = idx;
+        }
+        return;
+    }
+
+    const use_par = (comptime morsel_mod.supported) and pool != null and len >= parallel_min_len;
+    const nstripes: usize = if (use_par) 8 else 1;
+    const stripe_sz = (len + nstripes - 1) / nstripes;
+    const P = (len + stripe_sz - 1) / stripe_sz;
+
+    // 4-byte histograms per stripe (`8 * 4 * 256 * 8 = 64 KiB` max, allocate on heap only if `use_par` to keep stack tiny)
+    var single_hist: [1][4][256]usize = undefined;
+    const stripe_hists: [][4][256]usize = if (use_par)
+        (alloc.alloc([4][256]usize, P) catch return error.OutOfMemory)
+    else
+        single_hist[0..1];
+    defer if (use_par) alloc.free(stripe_hists);
+
+    if ((comptime morsel_mod.supported) and use_par) {
+        const HCtx = struct { raw: [*]const u8, kind: Radix32Kind, asc: bool, len: usize, ssz: usize, h: [][4][256]usize };
+        const hw = struct {
+            fn run(c: HCtx, _: usize, r: morsel_mod.Range) void {
+                for (r.start..r.end) |s| {
+                    @memset(std.mem.asBytes(&c.h[s]), 0);
+                    const lo = s * c.ssz;
+                    const hi = @min(c.len, lo + c.ssz);
+                    if (c.kind == .i32_t) {
+                        const arr = @as([*]const i32, @ptrCast(@alignCast(c.raw)))[lo..hi];
+                        for (arr) |v| {
+                            const k = toRadixKey(u32, v, c.asc);
+                            inline for (0..4) |p| c.h[s][p][@as(u8, @truncate(k >> @intCast(p * 8)))] += 1;
+                        }
+                    } else {
+                        for (lo..hi) |idx| {
+                            const k = readRadixKey32(c.raw, c.kind, idx, c.asc);
+                            inline for (0..4) |p| c.h[s][p][@as(u8, @truncate(k >> @intCast(p * 8)))] += 1;
+                        }
+                    }
+                }
+            }
+        }.run;
+        _ = pool.?.run(P, 1, 8, HCtx{ .raw = raw_ptr, .kind = kind, .asc = ascending, .len = len, .ssz = stripe_sz, .h = stripe_hists }, hw);
+    } else {
+        @memset(std.mem.asBytes(&stripe_hists[0]), 0);
+        for (0..len) |idx| {
+            const k = readRadixKey32(raw_ptr, kind, idx, ascending);
+            inline for (0..4) |p| stripe_hists[0][p][@as(u8, @truncate(k >> @intCast(p * 8)))] += 1;
+        }
+    }
+
+    var total_hist: [4][256]usize = undefined;
+    @memset(std.mem.asBytes(&total_hist), 0);
+    for (0..P) |s| {
+        inline for (0..4) |p| {
+            for (0..256) |b| total_hist[p][b] += stripe_hists[s][p][b];
+        }
+    }
+
+    var active_passes: [4]u8 = undefined;
+    var active_count: usize = 0;
+    const first_key = readRadixKey32(raw_ptr, kind, 0, ascending);
+    inline for (0..4) |p| {
+        const b0: u8 = @truncate(first_key >> @intCast(p * 8));
+        if (total_hist[p][b0] != len) {
+            active_passes[active_count] = @intCast(p);
+            active_count += 1;
+        }
+    }
+
+    if (active_count == 0) {
+        for (dst, 0..) |*slot, i| slot.* = @intCast(i);
+        return;
+    }
+
+    // Convert stripe_hists[0..P][p0] into stable prefix offsets for Pass 0
+    const p0 = active_passes[0];
+    {
+        var acc: usize = 0;
+        for (0..256) |b| {
+            for (0..P) |s| {
+                const cnt = stripe_hists[s][p0][b];
+                stripe_hists[s][p0][b] = acc;
+                acc += cnt;
+            }
+        }
+    }
+
+    if (active_count == 1) {
+        const shift0: u5 = @intCast(@as(usize, p0) * 8);
+        if ((comptime morsel_mod.supported) and use_par) {
+            const S1Ctx = struct { raw: [*]const u8, kind: Radix32Kind, asc: bool, len: usize, ssz: usize, p0: u8, shift: u5, h: [][4][256]usize, dst: []i32 };
+            const sw = struct {
+                fn run(c: S1Ctx, _: usize, r: morsel_mod.Range) void {
+                    for (r.start..r.end) |s| {
+                        var offs = &c.h[s][c.p0];
+                        const lo = s * c.ssz;
+                        const hi = @min(c.len, lo + c.ssz);
+                        for (lo..hi) |idx| {
+                            const k = readRadixKey32(c.raw, c.kind, idx, c.asc);
+                            const b: u8 = @truncate(k >> c.shift);
+                            c.dst[offs[b]] = @intCast(idx);
+                            offs[b] += 1;
+                        }
+                    }
+                }
+            }.run;
+            _ = pool.?.run(P, 1, 8, S1Ctx{ .raw = raw_ptr, .kind = kind, .asc = ascending, .len = len, .ssz = stripe_sz, .p0 = p0, .shift = shift0, .h = stripe_hists, .dst = dst }, sw);
+        } else {
+            var offs = &stripe_hists[0][p0];
+            for (0..len) |idx| {
+                const k = readRadixKey32(raw_ptr, kind, idx, ascending);
+                const b: u8 = @truncate(k >> shift0);
+                dst[offs[b]] = @intCast(idx);
+                offs[b] += 1;
+            }
+        }
+        return;
+    }
+
+    // Multi-pass `(key32 << 32) | idx32` ping-pong (`a_buf`, `b_buf`) — ZERO separate `keys` allocation!
+    const a_buf = alloc.alloc(u64, len) catch return error.OutOfMemory;
+    defer alloc.free(a_buf);
+    const b_buf = alloc.alloc(u64, if (active_count > 2) len else 0) catch return error.OutOfMemory;
+    defer alloc.free(b_buf);
+
+    var cur_out: []u64 = a_buf;
+    {
+        const shift0: u5 = @intCast(@as(usize, p0) * 8);
+        if ((comptime morsel_mod.supported) and use_par) {
+            const P0Ctx = struct { raw: [*]const u8, kind: Radix32Kind, asc: bool, len: usize, ssz: usize, p0: u8, shift: u5, h: [][4][256]usize, out: []u64 };
+            const p0w = struct {
+                fn run(c: P0Ctx, _: usize, r: morsel_mod.Range) void {
+                    for (r.start..r.end) |s| {
+                        var offs = &c.h[s][c.p0];
+                        const lo = s * c.ssz;
+                        const hi = @min(c.len, lo + c.ssz);
+                        if (c.kind == .i32_t) {
+                            const arr = @as([*]const i32, @ptrCast(@alignCast(c.raw)))[lo..hi];
+                            for (arr, lo..) |v, idx| {
+                                const k = toRadixKey(u32, v, c.asc);
+                                const b: u8 = @truncate(k >> c.shift);
+                                c.out[offs[b]] = (@as(u64, k) << 32) | @as(u64, @as(u32, @intCast(idx)));
+                                offs[b] += 1;
+                            }
+                        } else {
+                            for (lo..hi) |idx| {
+                                const k = readRadixKey32(c.raw, c.kind, idx, c.asc);
+                                const b: u8 = @truncate(k >> c.shift);
+                                c.out[offs[b]] = (@as(u64, k) << 32) | @as(u64, @as(u32, @intCast(idx)));
+                                offs[b] += 1;
+                            }
+                        }
+                    }
+                }
+            }.run;
+            _ = pool.?.run(P, 1, 8, P0Ctx{ .raw = raw_ptr, .kind = kind, .asc = ascending, .len = len, .ssz = stripe_sz, .p0 = p0, .shift = shift0, .h = stripe_hists, .out = cur_out }, p0w);
+        } else {
+            var offs = &stripe_hists[0][p0];
+            for (0..len) |idx| {
+                const k = readRadixKey32(raw_ptr, kind, idx, ascending);
+                const b: u8 = @truncate(k >> shift0);
+                cur_out[offs[b]] = (@as(u64, k) << 32) | @as(u64, @as(u32, @intCast(idx)));
+                offs[b] += 1;
+            }
+        }
+    }
+
+    // Subsequent passes (`1 .. active_count`): parallel striped count + scatter when `use_par`, else direct prefix scatter
+    var pass_hists: [8][256]usize = undefined;
+    for (active_passes[1..active_count], 1..) |p, step_i| {
+        const is_final = (step_i + 1 == active_count);
+        const cur_in = cur_out;
+        const next_out: []u64 = if (is_final) &[_]u64{} else (if (cur_in.ptr == a_buf.ptr) b_buf else a_buf);
+        const shift64: u6 = @intCast(32 + @as(usize, p) * 8);
+
+        if ((comptime morsel_mod.supported) and use_par) {
+            const CntCtx = struct { src: []const u64, ssz: usize, shift: u6, ph: *[8][256]usize };
+            const cw = struct {
+                fn run(c: CntCtx, _: usize, r: morsel_mod.Range) void {
+                    for (r.start..r.end) |s| {
+                        c.ph[s] = @splat(0);
+                        const lo = s * c.ssz;
+                        const hi = @min(c.src.len, lo + c.ssz);
+                        for (c.src[lo..hi]) |pair| {
+                            c.ph[s][@as(u8, @truncate(pair >> c.shift))] += 1;
+                        }
+                    }
+                }
+            }.run;
+            _ = pool.?.run(P, 1, 8, CntCtx{ .src = cur_in, .ssz = stripe_sz, .shift = shift64, .ph = &pass_hists }, cw);
+
+            var acc: usize = 0;
+            for (0..256) |b| {
+                for (0..P) |s| {
+                    const cnt = pass_hists[s][b];
+                    pass_hists[s][b] = acc;
+                    acc += cnt;
+                }
+            }
+
+            const ScatCtx = struct { src: []const u64, ssz: usize, shift: u6, ph: *[8][256]usize, out64: []u64, dst32: []i32, final: bool };
+            const scw = struct {
+                fn run(c: ScatCtx, _: usize, r: morsel_mod.Range) void {
+                    for (r.start..r.end) |s| {
+                        var offs = &c.ph[s];
+                        const lo = s * c.ssz;
+                        const hi = @min(c.src.len, lo + c.ssz);
+                        if (c.final) {
+                            for (c.src[lo..hi]) |pair| {
+                                const b: u8 = @truncate(pair >> c.shift);
+                                c.dst32[offs[b]] = @bitCast(@as(u32, @truncate(pair)));
+                                offs[b] += 1;
+                            }
+                        } else {
+                            for (c.src[lo..hi]) |pair| {
+                                const b: u8 = @truncate(pair >> c.shift);
+                                c.out64[offs[b]] = pair;
+                                offs[b] += 1;
+                            }
+                        }
+                    }
+                }
+            }.run;
+            _ = pool.?.run(P, 1, 8, ScatCtx{ .src = cur_in, .ssz = stripe_sz, .shift = shift64, .ph = &pass_hists, .out64 = next_out, .dst32 = dst, .final = is_final }, scw);
+        } else {
+            var acc: usize = 0;
+            for (&total_hist[p]) |*c| {
+                const n = c.*;
+                c.* = acc;
+                acc += n;
+            }
+            var offs = &total_hist[p];
+            if (is_final) {
+                for (cur_in) |pair| {
+                    const b: u8 = @truncate(pair >> shift64);
+                    dst[offs[b]] = @bitCast(@as(u32, @truncate(pair)));
+                    offs[b] += 1;
+                }
+            } else {
+                for (cur_in) |pair| {
+                    const b: u8 = @truncate(pair >> shift64);
+                    next_out[offs[b]] = pair;
+                    offs[b] += 1;
+                }
+            }
+        }
+        cur_out = next_out;
+    }
+}
+
+fn gradeSignedIntFast(comptime T: type, comptime K: type, heap: *Heap, pool: ?*MorselPool, items: []const T, dst: []i32, ascending: bool) KError!void {
     const len = items.len;
     if (len >= 64) {
         var lo: i64 = items[0];
@@ -2338,6 +3195,10 @@ fn gradeSignedIntFast(comptime T: type, comptime K: type, heap: *Heap, items: []
                 return;
             }
         }
+    }
+    if (comptime K == u32) {
+        const rk: Radix32Kind = if (T == i16) .i16_t else .i32_t;
+        return radixGradeU32Direct(heap.backing, pool, @ptrCast(items.ptr), rk, len, dst, ascending);
     }
     try radixGradeNumeric(K, heap, items, dst, ascending);
 }
@@ -2396,7 +3257,8 @@ fn radixGradeNumeric(comptime K: type, heap: *Heap, items: anytype, dst: []i32, 
 fn radixSortIndices(comptime K: type, alloc: std.mem.Allocator, keys: []const K, dst: []i32) KError!void {
     const len = keys.len;
     const n_passes = @sizeOf(K);
-    var hist: [n_passes][256]usize = @splat(@splat(0));
+    var hist: [n_passes][256]usize = undefined;
+    @memset(std.mem.asBytes(&hist), 0);
 
     for (keys) |k| {
         inline for (0..n_passes) |p| {
@@ -2440,50 +3302,6 @@ fn radixSortIndices(comptime K: type, alloc: std.mem.Allocator, keys: []const K,
             const b: u8 = @truncate(k >> shift);
             dst[offs[b]] = @intCast(i);
             offs[b] += 1;
-        }
-        return;
-    }
-
-    if (comptime K == u32) {
-        // Pack (key: u32, idx: u32) into u64 so multi-pass radix reads sequentially with zero random gathers.
-        const a_buf = alloc.alloc(u64, len) catch return error.OutOfMemory;
-        defer alloc.free(a_buf);
-        const b_buf = alloc.alloc(u64, len) catch return error.OutOfMemory;
-        defer alloc.free(b_buf);
-
-        var cur_in: []u64 = a_buf;
-        var cur_out: []u64 = a_buf;
-        {
-            const p0 = active_passes[0];
-            const shift: std.math.Log2Int(u32) = @intCast(@as(usize, p0) * 8);
-            var offs = &hist[p0];
-            for (keys, 0..) |k, i| {
-                const b: u8 = @truncate(k >> shift);
-                cur_out[offs[b]] = (@as(u64, k) << 32) | @as(u64, @as(u32, @intCast(i)));
-                offs[b] += 1;
-            }
-        }
-        for (active_passes[1 .. active_count - 1]) |p| {
-            cur_in = cur_out;
-            cur_out = if (cur_in.ptr == a_buf.ptr) b_buf else a_buf;
-            const shift: u6 = @intCast(32 + @as(usize, p) * 8);
-            var offs = &hist[p];
-            for (cur_in) |pair| {
-                const b: u8 = @truncate(pair >> shift);
-                cur_out[offs[b]] = pair;
-                offs[b] += 1;
-            }
-        }
-        // Final pass unpacks indices directly into `dst` (saves an extra unpack pass)
-        {
-            const pf = active_passes[active_count - 1];
-            const shift: u6 = @intCast(32 + @as(usize, pf) * 8);
-            var offs = &hist[pf];
-            for (cur_out) |pair| {
-                const b: u8 = @truncate(pair >> shift);
-                dst[offs[b]] = @bitCast(@as(u32, @truncate(pair)));
-                offs[b] += 1;
-            }
         }
         return;
     }
@@ -2549,8 +3367,19 @@ pub fn findScalarSimd(comptime T: type, hay: []const T, needle: T) ?usize {
     return null;
 }
 
+fn findVectorHash(comptime K: type, alloc: std.mem.Allocator, hay_keys: []const K, qry_keys: []const K, dst: []i32, not_found: i32) KError!void {
+    var map: std.AutoHashMapUnmanaged(K, i32) = .empty;
+    defer map.deinit(alloc);
+    try map.ensureTotalCapacity(alloc, @intCast(hay_keys.len));
+    for (hay_keys, 0..) |x, i| {
+        const gop = map.getOrPutAssumeCapacity(x);
+        if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+    }
+    for (qry_keys, dst) |q, *d| d.* = map.get(q) orelse not_found;
+}
+
 /// `haystack ? queries` on rank-1 numeric/byte vectors -> `i32` indices (`len` on miss).
-/// Uses O(N+M) 256-entry L1 LUT for `u8`/`i8`, and O(N+M) hash lookup for wider types.
+/// Uses O(N+M) 256-entry L1 LUT for `u8`/`i8`, and O(N+M) `u32`/`u64` hash lookup for wider types.
 pub fn findVector(heap: *Heap, haystack_hdr: *const ObjHeader, queries_hdr: *const ObjHeader) KError!Value {
     if (haystack_hdr.rank != 1 or queries_hdr.rank != 1) return error.Rank;
     if (haystack_hdr.dtype != queries_hdr.dtype) return error.Type;
@@ -2569,70 +3398,60 @@ pub fn findVector(heap: *Heap, haystack_hdr: *const ObjHeader, queries_hdr: *con
     const not_found: i32 = @intCast(hlen);
 
     switch (hay_dense.header.dtype) {
-        // O(N+M) 256-entry L1 LUT for u8 / i8 (~18 lines!)
-        .u8, .i8 => |dt_tag| switch (dt_tag) {
-            inline .u8, .i8 => |dt| {
-                const hay = hay_dense.payloadConst(dt);
-                const qry = qry_dense.payloadConst(dt);
-                var lut: [256]i32 = @splat(not_found);
-                for (hay, 0..) |x, i| {
-                    const b: u8 = @bitCast(x);
-                    if (lut[b] == not_found) lut[b] = @intCast(i);
-                }
-                for (qry, dst) |q, *d| d.* = lut[@as(u8, @bitCast(q))];
-            },
-            else => unreachable,
-        },
-        .i16, .i32, .i64, .sym => |dt_tag| switch (dt_tag) {
-            inline .i16, .i32, .i64, .sym => |dt| {
-                const T = dt.ElemType();
-                const hay = hay_dense.payloadConst(dt);
-                const qry = qry_dense.payloadConst(dt);
-                var map: std.AutoHashMapUnmanaged(T, i32) = .empty;
-                defer map.deinit(heap.backing);
-                try map.ensureTotalCapacity(heap.backing, @intCast(hlen));
-                for (hay, 0..) |x, i| {
-                    const gop = map.getOrPutAssumeCapacity(x);
-                    if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
-                }
-                for (qry, dst) |q, *d| d.* = map.get(q) orelse not_found;
-            },
-            else => unreachable,
-        },
-        .f16, .bf16 => {
-            const hay_tmp = try heap.backing.alloc(f32, hlen);
-            defer heap.backing.free(hay_tmp);
-            loadChunk(f32, &hay_dense.header, 0, hay_tmp);
-            const qry_tmp = try heap.backing.alloc(f32, qlen);
-            defer heap.backing.free(qry_tmp);
-            loadChunk(f32, &qry_dense.header, 0, qry_tmp);
-            var map: std.AutoHashMapUnmanaged(u32, i32) = .empty;
-            defer map.deinit(heap.backing);
-            try map.ensureTotalCapacity(heap.backing, @intCast(hlen));
-            for (hay_tmp, 0..) |x, i| {
-                const key = canonicalFloatKey(f32, u32, x);
-                const gop = map.getOrPutAssumeCapacity(key);
-                if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+        .u8, .i8 => {
+            const hay = (hay_dense.rawBytesConst() + heap_mod.dense_payload_offset)[0..hlen];
+            const qry = (qry_dense.rawBytesConst() + heap_mod.dense_payload_offset)[0..qlen];
+            var lut: [256]i32 = undefined;
+            @memset(&lut, not_found);
+            for (hay, 0..) |b, i| {
+                if (lut[b] == not_found) lut[b] = @intCast(i);
             }
-            for (qry_tmp, dst) |q, *d| d.* = map.get(canonicalFloatKey(f32, u32, q)) orelse not_found;
+            for (qry, dst) |q, *d| d.* = lut[q];
         },
-        .f32, .f64 => |dt_tag| switch (dt_tag) {
-            inline .f32, .f64 => |dt| {
-                const T = dt.ElemType();
-                const Bits = @Int(.unsigned, @bitSizeOf(T));
-                const hay = hay_dense.payloadConst(dt);
-                const qry = qry_dense.payloadConst(dt);
-                var map: std.AutoHashMapUnmanaged(Bits, i32) = .empty;
-                defer map.deinit(heap.backing);
-                try map.ensureTotalCapacity(heap.backing, @intCast(hlen));
-                for (hay, 0..) |x, i| {
-                    const key = canonicalFloatKey(T, Bits, x);
-                    const gop = map.getOrPutAssumeCapacity(key);
-                    if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
-                }
-                for (qry, dst) |q, *d| d.* = map.get(canonicalFloatKey(T, Bits, q)) orelse not_found;
-            },
-            else => unreachable,
+        .i32, .sym => {
+            const hay: [*]const u32 = @ptrCast(@alignCast(hay_dense.rawBytesConst() + heap_mod.dense_payload_offset));
+            const qry: [*]const u32 = @ptrCast(@alignCast(qry_dense.rawBytesConst() + heap_mod.dense_payload_offset));
+            try findVectorHash(u32, heap.backing, hay[0..hlen], qry[0..qlen], dst, not_found);
+        },
+        .i64 => {
+            const hay: [*]const u64 = @ptrCast(@alignCast(hay_dense.rawBytesConst() + heap_mod.dense_payload_offset));
+            const qry: [*]const u64 = @ptrCast(@alignCast(qry_dense.rawBytesConst() + heap_mod.dense_payload_offset));
+            try findVectorHash(u64, heap.backing, hay[0..hlen], qry[0..qlen], dst, not_found);
+        },
+        .i16 => {
+            const hay_keys = try heap.backing.alloc(u32, hlen + qlen);
+            defer heap.backing.free(hay_keys);
+            const qry_keys = hay_keys[hlen..];
+            for (hay_dense.payloadConst(.i16), hay_keys[0..hlen]) |x, *k| k.* = @as(u16, @bitCast(x));
+            for (qry_dense.payloadConst(.i16), qry_keys) |x, *k| k.* = @as(u16, @bitCast(x));
+            try findVectorHash(u32, heap.backing, hay_keys[0..hlen], qry_keys, dst, not_found);
+        },
+        .f16, .bf16, .f32 => {
+            const hay_keys = try heap.backing.alloc(u32, hlen + qlen);
+            defer heap.backing.free(hay_keys);
+            const qry_keys = hay_keys[hlen..];
+            var fbuf: [chunk_len]f32 = undefined;
+            var i: usize = 0;
+            while (i < hlen) : (i += chunk_len) {
+                const cnt = @min(chunk_len, hlen - i);
+                loadChunk(f32, &hay_dense.header, i, fbuf[0..cnt]);
+                for (fbuf[0..cnt], hay_keys[i .. i + cnt]) |x, *k| k.* = canonicalFloatKey(f32, u32, x);
+            }
+            i = 0;
+            while (i < qlen) : (i += chunk_len) {
+                const cnt = @min(chunk_len, qlen - i);
+                loadChunk(f32, &qry_dense.header, i, fbuf[0..cnt]);
+                for (fbuf[0..cnt], qry_keys[i .. i + cnt]) |x, *k| k.* = canonicalFloatKey(f32, u32, x);
+            }
+            try findVectorHash(u32, heap.backing, hay_keys[0..hlen], qry_keys, dst, not_found);
+        },
+        .f64 => {
+            const hay_keys = try heap.backing.alloc(u64, hlen + qlen);
+            defer heap.backing.free(hay_keys);
+            const qry_keys = hay_keys[hlen..];
+            for (hay_dense.payloadConst(.f64), hay_keys[0..hlen]) |x, *k| k.* = canonicalFloatKey(f64, u64, x);
+            for (qry_dense.payloadConst(.f64), qry_keys) |x, *k| k.* = canonicalFloatKey(f64, u64, x);
+            try findVectorHash(u64, heap.backing, hay_keys[0..hlen], qry_keys, dst, not_found);
         },
         else => return error.Type,
     }
@@ -3015,19 +3834,6 @@ fn denseNoCopySpan(dense: *const DenseHeader, elem_offset: usize, elem_size: usi
     };
 }
 
-fn RowMatrixSlice(comptime T: type) type {
-    return struct {
-        rows: usize,
-        cols: usize,
-        ld: usize,
-        trans: bool = false,
-        data: []const T,
-        base_dense: *const DenseHeader,
-        elem_offset: usize = 0,
-        owned: ?*DenseHeader = null,
-    };
-}
-
 fn inspectRowListDType(hdr: *const ObjHeader) ?struct { dt: DType, rows: usize, cols: usize } {
     if (hdr.kind != .dense_array or hdr.dtype != .val or hdr.rank != 1) return null;
     const d: *const DenseHeader = @fieldParentPtr("header", hdr);
@@ -3049,99 +3855,27 @@ fn inspectRowListDType(hdr: *const ObjHeader) ?struct { dt: DType, rows: usize, 
     return .{ .dt = dt, .rows = rows, .cols = cols };
 }
 
-fn extractRowMatrix(comptime dt: DType, heap: *Heap, hdr: *const ObjHeader, rows: usize, cols: usize) KError!RowMatrixSlice(dt.ElemType()) {
-    const T = dt.ElemType();
+fn packRowListToDense2D(heap: *Heap, dt: DType, hdr: *const ObjHeader, rows: usize, cols: usize) KError!*DenseHeader {
+    const dims = [_]usize{ rows, cols };
+    const packed_mat = try heap.allocDense(dt, rows * cols, &dims);
+    errdefer heap.releaseHeader(&packed_mat.header);
     const d: *const DenseHeader = @fieldParentPtr("header", hdr);
     const slots = d.payloadConst(.val);
-
-    // Zero-copy fast paths: all rows are contiguous or transposed StridedView slices of one DenseHeader
-    if (slots[0].asObj().kind == .strided_view) {
-        const v0: *const StridedView = @fieldParentPtr("header", slots[0].asObj());
-        const base = v0.base;
-        const start = v0.elem_offset;
-        if (v0.strides[0] == 1) {
-            var contiguous = true;
-            for (slots[1..], 1..) |sv, r| {
-                const rh = sv.asObj();
-                if (rh.kind != .strided_view) {
-                    contiguous = false;
-                    break;
-                }
-                const vr: *const StridedView = @fieldParentPtr("header", rh);
-                if (vr.base != base or vr.strides[0] != 1 or vr.elem_offset != start + r * cols) {
-                    contiguous = false;
-                    break;
-                }
-            }
-            if (contiguous) {
-                return .{
-                    .rows = rows,
-                    .cols = cols,
-                    .ld = cols,
-                    .trans = false,
-                    .data = base.payloadConst(dt)[start .. start + rows * cols],
-                    .base_dense = base,
-                    .elem_offset = start,
-                    .owned = null,
-                };
-            }
-        } else if (v0.strides[0] == @as(isize, @intCast(rows))) {
-            // Zero-copy transposed matrix (e.g. from `+a` where `a` is `cols x rows` row-major)
-            var transposed = true;
-            for (slots[1..], 1..) |sv, r| {
-                const rh = sv.asObj();
-                if (rh.kind != .strided_view) {
-                    transposed = false;
-                    break;
-                }
-                const vr: *const StridedView = @fieldParentPtr("header", rh);
-                if (vr.base != base or vr.strides[0] != v0.strides[0] or vr.elem_offset != start + r) {
-                    transposed = false;
-                    break;
-                }
-            }
-            if (transposed) {
-                return .{
-                    .rows = rows,
-                    .cols = cols,
-                    .ld = rows,
-                    .trans = true,
-                    .data = base.payloadConst(dt)[start .. start + rows * cols],
-                    .base_dense = base,
-                    .elem_offset = start,
-                    .owned = null,
-                };
-            }
-        }
-    }
-
-    // General pack path: copy each row into one contiguous temporary DenseHeader
-    const packed_mat = try heap.allocDense(dt, rows * cols, null);
-    errdefer heap.releaseHeader(&packed_mat.header);
-    const dst = packed_mat.payloadMut(dt);
+    const eb = dt.elemBytes();
+    const row_bytes = cols * eb;
+    const dst_base = packed_mat.rawBytes() + heap_mod.dense_payload_offset;
     for (slots, 0..) |sv, r| {
         const rh = sv.asObj();
-        const row_dst = dst[r * cols .. (r + 1) * cols];
-        if (array_mod.contiguousSlice(dt, rh)) |src| {
-            @memcpy(row_dst, src);
-        } else {
-            loadChunk(T, rh, 0, row_dst);
-        }
+        const row_dense = try array_mod.ensureDense(heap, @constCast(rh));
+        defer heap.releaseHeader(&row_dense.header);
+        const src_bytes = (row_dense.rawBytesConst() + heap_mod.dense_payload_offset)[0..row_bytes];
+        @memcpy(dst_base[r * row_bytes .. (r + 1) * row_bytes], src_bytes);
     }
-    return .{
-        .rows = rows,
-        .cols = cols,
-        .ld = cols,
-        .trans = false,
-        .data = packed_mat.payloadConst(dt),
-        .base_dense = packed_mat,
-        .elem_offset = 0,
-        .owned = packed_mat,
-    };
+    return packed_mat;
 }
 
-/// Fused matrix multiplication on K's list-of-rows representation (`M N#vec`, `(+/*)\:[A; B]`).
-/// Returns `null` if either operand is not a rectangular float list-of-rows of matching inner dim.
+/// Fused matrix multiplication on K's explicit `.val` list-of-rows representation (`(+/*)\:[A; B]`).
+/// Packs rows into temporary rank-2 `DenseHeader`s and delegates to `matmul2DWithGpu`.
 pub fn tryMatmulRowLists(
     heap: *Heap,
     gpu: ?*gpu_mod.GpuContext,
@@ -3157,73 +3891,22 @@ pub fn tryMatmulRowLists(
     const k = la_meta.cols;
     const n = rb_meta.cols;
 
-    return switch (la_meta.dt) {
-        inline .f32, .f64 => |dt| blk: {
-            const T = dt.ElemType();
-            const a_mat = try extractRowMatrix(dt, heap, left_hdr, m, k);
-            defer if (a_mat.owned) |o| heap.releaseHeader(&o.header);
-            const b_mat = try extractRowMatrix(dt, heap, right_hdr, k, n);
-            defer if (b_mat.owned) |o| heap.releaseHeader(&o.header);
+    const a_mat = try packRowListToDense2D(heap, la_meta.dt, left_hdr, m, k);
+    defer heap.releaseHeader(&a_mat.header);
+    const b_mat = try packRowListToDense2D(heap, rb_meta.dt, right_hdr, k, n);
+    defer heap.releaseHeader(&b_mat.header);
 
-            const flat_c = try heap.allocDense(dt, m * n, null);
-            defer heap.releaseHeader(&flat_c.header);
+    const c_val = try matmul2DWithGpu(heap, gpu, pool, &a_mat.header, &b_mat.header);
+    defer heap.release(c_val);
 
-            var did_gpu = false;
-            if (comptime gpu_mod.is_gpu_host) {
-                if (gpu) |g| {
-                    const a_cols = if (a_mat.trans) m else k;
-                    const b_cols = if (b_mat.trans) k else n;
-                    const ops = std.math.mul(usize, std.math.mul(usize, m, n) catch std.math.maxInt(usize), k) catch std.math.maxInt(usize);
-                    const any_resident = a_mat.base_dense.header.flags.gpu_cached or b_mat.base_dense.header.flags.gpu_cached;
-                    if ((any_resident or ops >= g.matmulMinOps(T)) and a_mat.elem_offset == 0 and a_mat.ld == a_cols and b_mat.elem_offset == 0 and b_mat.ld == b_cols) {
-                        did_gpu = g.matmulResident(T, a_mat.base_dense, b_mat.base_dense, flat_c, m, n, k, a_mat.trans, b_mat.trans);
-                    }
-                }
-            }
-            if (!did_gpu) {
-                const c_slice = flat_c.payloadMut(dt);
-                if (gpu) |g| {
-                    const ops = std.math.mul(usize, std.math.mul(usize, m, n) catch std.math.maxInt(usize), k) catch std.math.maxInt(usize);
-                    if (ops >= g.matmulMinOps(T)) {
-                        if (comptime dt == .f32) {
-                            did_gpu = g.matmulF32NoCopy(
-                                m,
-                                n,
-                                k,
-                                a_mat.data,
-                                a_mat.ld,
-                                a_mat.trans,
-                                b_mat.data,
-                                b_mat.ld,
-                                b_mat.trans,
-                                c_slice,
-                                n,
-                                denseNoCopySpan(a_mat.base_dense, a_mat.elem_offset, 4),
-                                denseNoCopySpan(b_mat.base_dense, b_mat.elem_offset, 4),
-                                denseNoCopySpan(flat_c, 0, 4),
-                            );
-                        } else if (comptime dt == .f64 and gpu_mod.is_cuda) {
-                            did_gpu = g.matmulF64(m, n, k, a_mat.data, a_mat.ld, a_mat.trans, b_mat.data, b_mat.ld, b_mat.trans, c_slice, n);
-                        }
-                    }
-                }
-                if (!did_gpu) {
-                    blas_mod.matmulWithPool(T, pool, m, n, k, a_mat.data, a_mat.ld, a_mat.trans, b_mat.data, b_mat.ld, b_mat.trans, c_slice, n);
-                }
-            }
-
-            // Wrap contiguous flat_c into K list-of-rows via zero-copy StridedView row slices
-            const out_list = try array_mod.initDense(heap, .val, m);
-            errdefer heap.release(out_list);
-            const out_slots = @as(*DenseHeader, @fieldParentPtr("header", out_list.asObj())).payloadMut(.val);
-            @memset(out_slots, Value.nil());
-            for (0..m) |r| {
-                out_slots[r] = try array_mod.sliceAxis0(heap, &flat_c.header, r * n, n, 1);
-            }
-            break :blk out_list;
-        },
-        else => null,
-    };
+    const out_list = try array_mod.initDense(heap, .val, m);
+    errdefer heap.release(out_list);
+    const out_slots = @as(*DenseHeader, @fieldParentPtr("header", out_list.asObj())).payloadMut(.val);
+    @memset(out_slots, Value.nil());
+    for (0..m) |r| {
+        out_slots[r] = try array_mod.getAxis0Item(heap, c_val.asObj(), r);
+    }
+    return out_list;
 }
 
 // ---------------------------------------------------------------------------
@@ -3325,10 +4008,10 @@ fn reduceContiguousIntSlice(comptime T: type, comptime op: ReduceOp, slice: []co
 
 /// Contiguous/strided 2D axis-1 row reduction: `(M, N) -> (M,)`.
 /// Powers idiomatic `+/ 'z`, `|/ 'z`, `&/ 'z` without boxing row views.
-pub fn reduceRows2D(
+pub noinline fn reduceRows2D(
     heap: *Heap,
     pool: ?*MorselPool,
-    comptime op: ReduceOp,
+    op: ReduceOp,
     hdr: *const ObjHeader,
 ) KError!Value {
     if (hdr.rank < 2) return error.Rank;
@@ -3340,31 +4023,9 @@ pub fn reduceRows2D(
     for (dims[0 .. dims.len - 1]) |d| rows *= d;
     const out_dims: ?[]const usize = if (dims.len > 2) dims[0 .. dims.len - 1] else null;
 
-    // Fast path for contiguous row-major floats (`f16`/`bf16` stream via L1 `f32`, `f32`/`f64` direct)
     if (hdr.dtype.isFloat()) {
-        if (hdr.dtype.isHalfFloat()) {
-            const out = try heap.allocDense(.f32, rows, out_dims);
-            errdefer heap.releaseHeader(&out.header);
-            const dst = out.payloadMut(.f32);
-            var buf: [chunk_len]f32 = undefined;
-            for (0..rows) |row| {
-                var acc: f32 = if (op == .sum) 0.0 else if (op == .min) std.math.inf(f32) else -std.math.inf(f32);
-                var c: usize = 0;
-                while (c < cols) : (c += chunk_len) {
-                    const cnt = @min(chunk_len, cols - c);
-                    loadChunk(f32, hdr, row * cols + c, buf[0..cnt]);
-                    const rval = reduceFloatSlice(f32, op, buf[0..cnt]);
-                    acc = switch (op) {
-                        .sum => acc + rval,
-                        .min => @min(acc, rval),
-                        .max => @max(acc, rval),
-                    };
-                }
-                dst[row] = acc;
-            }
-            return Value.obj(&out.header);
-        }
-        return switch (hdr.dtype) {
+        const work_dt: DType = if (hdr.dtype == .f64) .f64 else .f32;
+        return switch (work_dt) {
             inline .f32, .f64 => |dt| blk: {
                 const T = dt.ElemType();
                 const out = try heap.allocDense(dt, rows, out_dims);
@@ -3373,46 +4034,24 @@ pub fn reduceRows2D(
 
                 if (array_mod.contiguousSlice(dt, hdr)) |src| {
                     if ((comptime morsel_mod.supported) and pool != null and rows * cols >= parallel_min_len and rows >= 8) {
-                        const Ctx = struct { src: []const T, dst: []T, cols: usize };
+                        const Ctx = struct { src: []const T, dst: []T, cols: usize, op: ReduceOp };
                         const worker = struct {
                             fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
                                 for (r.start..r.end) |row| {
-                                    ctx.dst[row] = reduceFloatSlice(T, op, ctx.src[row * ctx.cols .. (row + 1) * ctx.cols]);
+                                    ctx.dst[row] = reduceFloatSliceDispatch(T, ctx.op, ctx.src[row * ctx.cols .. (row + 1) * ctx.cols]);
                                 }
                             }
                         }.run;
                         const grain = @max(@as(usize, 1), 65536 / @max(cols, 1));
-                        _ = pool.?.run(rows, grain, 8, Ctx{ .src = src, .dst = dst, .cols = cols }, worker);
+                        _ = pool.?.run(rows, grain, 8, Ctx{ .src = src, .dst = dst, .cols = cols, .op = op }, worker);
                     } else {
                         for (0..rows) |row| {
-                            dst[row] = reduceFloatSlice(T, op, src[row * cols .. (row + 1) * cols]);
+                            dst[row] = reduceFloatSliceDispatch(T, op, src[row * cols .. (row + 1) * cols]);
                         }
                     }
                     break :blk Value.obj(&out.header);
                 }
 
-                // Strided 2D (e.g. transposed matrix `+z`)
-                if (hdr.rank == 2) {
-                    const view: *const StridedView = @fieldParentPtr("header", hdr);
-                    const base_src = view.base.payloadConst(dt);
-                    const s0 = view.strides[0];
-                    const s1 = view.strides[1];
-                    for (0..rows) |r| {
-                        const row_base: isize = @as(isize, @intCast(view.elem_offset)) + @as(isize, @intCast(r)) * s0;
-                        var acc: T = if (op == .sum) 0 else base_src[@intCast(row_base)];
-                        const start_c: usize = if (op == .sum) 0 else 1;
-                        for (start_c..cols) |c| {
-                            const v = base_src[@intCast(row_base + @as(isize, @intCast(c)) * s1)];
-                            acc = switch (op) {
-                                .sum => acc + v,
-                                .min => @min(acc, v),
-                                .max => @max(acc, v),
-                            };
-                        }
-                        dst[r] = acc;
-                    }
-                    break :blk Value.obj(&out.header);
-                }
                 var buf: [chunk_len]T = undefined;
                 for (0..rows) |row| {
                     var acc: T = if (op == .sum) 0 else if (op == .min) std.math.inf(T) else -std.math.inf(T);
@@ -3420,7 +4059,7 @@ pub fn reduceRows2D(
                     while (c < cols) : (c += chunk_len) {
                         const cnt = @min(chunk_len, cols - c);
                         loadChunk(T, hdr, row * cols + c, buf[0..cnt]);
-                        const rval = reduceFloatSlice(T, op, buf[0..cnt]);
+                        const rval = reduceFloatSliceDispatch(T, op, buf[0..cnt]);
                         acc = switch (op) {
                             .sum => acc + rval,
                             .min => @min(acc, rval),
@@ -3435,47 +4074,34 @@ pub fn reduceRows2D(
         };
     }
 
-    // Signed integer 2D matrices (`i8`/`i16`/`i32`/`i64`)
     if (hdr.dtype.isSignedInt()) {
         const out_dt: DType = if (op == .sum) .i64 else hdr.dtype;
         const out = try heap.allocDense(out_dt, rows, out_dims);
         errdefer heap.releaseHeader(&out.header);
-        switch (hdr.dtype) {
-            inline .i8, .i16, .i32, .i64 => |dt| {
-                const T = dt.ElemType();
-                if (array_mod.contiguousSlice(dt, hdr)) |src| {
-                    if (comptime op == .sum) {
-                        const dst = out.payloadMut(.i64);
-                        for (0..rows) |r| dst[r] = reduceContiguousIntSlice(T, .sum, src[r * cols .. (r + 1) * cols]);
-                    } else {
-                        const dst = out.payloadMut(dt);
-                        for (0..rows) |r| dst[r] = @intCast(reduceContiguousIntSlice(T, op, src[r * cols .. (r + 1) * cols]));
-                    }
-                    return Value.obj(&out.header);
+        var buf: [chunk_len]i64 = undefined;
+        for (0..rows) |row| {
+            var acc: i64 = if (op == .sum) 0 else if (op == .min) std.math.maxInt(i64) else std.math.minInt(i64);
+            var c: usize = 0;
+            while (c < cols) : (c += chunk_len) {
+                const cnt = @min(chunk_len, cols - c);
+                loadChunk(i64, hdr, row * cols + c, buf[0..cnt]);
+                for (buf[0..cnt]) |v| {
+                    acc = switch (op) {
+                        .sum => acc +% v,
+                        .min => @min(acc, v),
+                        .max => @max(acc, v),
+                    };
                 }
-                const view: *const StridedView = @fieldParentPtr("header", hdr);
-                const base_src = view.base.payloadConst(dt);
-                const s0 = view.strides[0];
-                const s1 = view.strides[1];
-                for (0..rows) |r| {
-                    const row_base: isize = @as(isize, @intCast(view.elem_offset)) + @as(isize, @intCast(r)) * s0;
-                    if (comptime op == .sum) {
-                        var acc: i64 = 0;
-                        for (0..cols) |c| acc +%= @as(i64, base_src[@intCast(row_base + @as(isize, @intCast(c)) * s1)]);
-                        out.payloadMut(.i64)[r] = acc;
-                    } else {
-                        var acc: T = base_src[@intCast(row_base)];
-                        for (1..cols) |c| {
-                            const v = base_src[@intCast(row_base + @as(isize, @intCast(c)) * s1)];
-                            acc = if (op == .min) @min(acc, v) else @max(acc, v);
-                        }
-                        out.payloadMut(dt)[r] = acc;
-                    }
-                }
-                return Value.obj(&out.header);
-            },
-            else => unreachable,
+            }
+            switch (out_dt) {
+                .i8 => out.payloadMut(.i8)[row] = @intCast(acc),
+                .i16 => out.payloadMut(.i16)[row] = @intCast(acc),
+                .i32 => out.payloadMut(.i32)[row] = @intCast(acc),
+                .i64 => out.payloadMut(.i64)[row] = acc,
+                else => unreachable,
+            }
         }
+        return Value.obj(&out.header);
     }
     return error.Type;
 }
@@ -3501,20 +4127,80 @@ pub fn argmaxRows2D(
     errdefer heap.releaseHeader(&out.header);
     const dst = out.payloadMut(.i32);
 
-    if (hdr.dtype.isHalfFloat()) {
-        var buf: [chunk_len]f32 = undefined;
+    if (hdr.dtype.isFloat()) {
+        switch (hdr.dtype) {
+            inline .f32, .f64 => |dt| {
+                const T = dt.ElemType();
+                if (array_mod.contiguousSlice(dt, hdr)) |src| {
+                    if ((comptime morsel_mod.supported) and pool != null and rows * cols >= parallel_min_len and rows >= 8) {
+                        const Ctx = struct { src: []const T, dst: []i32, cols: usize, desc: bool };
+                        const worker = struct {
+                            fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                                for (r.start..r.end) |row| {
+                                    ctx.dst[row] = argmaxContiguousSlice(T, ctx.src[row * ctx.cols .. (row + 1) * ctx.cols], ctx.desc);
+                                }
+                            }
+                        }.run;
+                        const grain = @max(@as(usize, 1), 65536 / @max(cols, 1));
+                        _ = pool.?.run(rows, grain, 8, Ctx{ .src = src, .dst = dst, .cols = cols, .desc = descending }, worker);
+                    } else {
+                        for (0..rows) |row| {
+                            dst[row] = argmaxContiguousSlice(T, src[row * cols .. (row + 1) * cols], descending);
+                        }
+                    }
+                    return Value.obj(&out.header);
+                }
+            },
+            else => {},
+        }
+        var buf: [chunk_len]f64 = undefined;
         for (0..rows) |row| {
             var best_idx: usize = 0;
-            var best: f32 = if (descending) -std.math.inf(f32) else std.math.inf(f32);
+            var best: f64 = 0;
             var have_best = false;
             var c: usize = 0;
             while (c < cols) : (c += chunk_len) {
                 const cnt = @min(chunk_len, cols - c);
-                loadChunk(f32, hdr, row * cols + c, buf[0..cnt]);
+                loadChunk(f64, hdr, row * cols + c, buf[0..cnt]);
                 for (0..cnt) |k| {
                     const v = buf[k];
-                    const better = !have_best or (if (descending) ((best != best and v == v) or (v == v and v > best)) else ((best == best and v != v) or (v < best)));
-                    if (better) {
+                    if (!have_best) {
+                        best = v;
+                        best_idx = c + k;
+                        have_best = true;
+                        if (!descending and best != best) break;
+                    } else if (!descending) {
+                        if (best != best) break;
+                        if (v != v or v < best) {
+                            best = v;
+                            best_idx = c + k;
+                            if (v != v) break;
+                        }
+                    } else if ((best != best and v == v) or (v == v and v > best)) {
+                        best = v;
+                        best_idx = c + k;
+                    }
+                }
+                if (!descending and have_best and best != best) break;
+            }
+            dst[row] = @intCast(best_idx);
+        }
+        return Value.obj(&out.header);
+    }
+
+    if (hdr.dtype.isSignedInt() or hdr.dtype == .u8) {
+        var buf: [chunk_len]i64 = undefined;
+        for (0..rows) |row| {
+            var best_idx: usize = 0;
+            var best: i64 = 0;
+            var have_best = false;
+            var c: usize = 0;
+            while (c < cols) : (c += chunk_len) {
+                const cnt = @min(chunk_len, cols - c);
+                loadChunk(i64, hdr, row * cols + c, buf[0..cnt]);
+                for (0..cnt) |k| {
+                    const v = buf[k];
+                    if (!have_best or (if (descending) v > best else v < best)) {
                         best = v;
                         best_idx = c + k;
                         have_best = true;
@@ -3525,69 +4211,10 @@ pub fn argmaxRows2D(
         }
         return Value.obj(&out.header);
     }
-
-    switch (hdr.dtype) {
-        inline .f32, .f64, .i8, .i16, .i32, .i64, .u8 => |dt| {
-            const T = dt.ElemType();
-            if (array_mod.contiguousSlice(dt, hdr)) |src| {
-                if ((comptime morsel_mod.supported) and pool != null and rows * cols >= parallel_min_len and rows >= 8) {
-                    const Ctx = struct { src: []const T, dst: []i32, cols: usize, desc: bool };
-                    const worker = struct {
-                        fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                            for (r.start..r.end) |row| {
-                                ctx.dst[row] = argmaxContiguousSlice(T, ctx.src[row * ctx.cols .. (row + 1) * ctx.cols], ctx.desc);
-                            }
-                        }
-                    }.run;
-                    const grain = @max(@as(usize, 1), 65536 / @max(cols, 1));
-                    _ = pool.?.run(rows, grain, 8, Ctx{ .src = src, .dst = dst, .cols = cols, .desc = descending }, worker);
-                } else {
-                    for (0..rows) |row| {
-                        dst[row] = argmaxContiguousSlice(T, src[row * cols .. (row + 1) * cols], descending);
-                    }
-                }
-                return Value.obj(&out.header);
-            }
-            const view: *const StridedView = @fieldParentPtr("header", hdr);
-            const base_src = view.base.payloadConst(dt);
-            const s0 = view.strides[0];
-            const s1 = view.strides[1];
-            const is_float = @typeInfo(T) == .float;
-            for (0..rows) |r| {
-                const row_base: isize = @as(isize, @intCast(view.elem_offset)) + @as(isize, @intCast(r)) * s0;
-                var best_idx: usize = 0;
-                var best: T = base_src[@intCast(row_base)];
-                for (1..cols) |c| {
-                    const v = base_src[@intCast(row_base + @as(isize, @intCast(c)) * s1)];
-                    if (comptime is_float) {
-                        if (!descending) {
-                            if (best != best) break;
-                            if (v != v or v < best) {
-                                best = v;
-                                best_idx = c;
-                            }
-                        } else {
-                            if ((best != best and v == v) or (v == v and v > best)) {
-                                best = v;
-                                best_idx = c;
-                            }
-                        }
-                    } else {
-                        if (if (descending) v > best else v < best) {
-                            best = v;
-                            best_idx = c;
-                        }
-                    }
-                }
-                dst[r] = @intCast(best_idx);
-            }
-            return Value.obj(&out.header);
-        },
-        else => return error.Type,
-    }
+    return error.Type;
 }
 
-fn broadcast2DFloatSlice(
+noinline fn broadcast2DFloatSlice(
     comptime T: type,
     op: BinaryOp,
     m: []const T,
@@ -3599,24 +4226,20 @@ fn broadcast2DFloatSlice(
     by_row: bool,
     swap: bool,
 ) void {
-    switch (op) {
-        inline else => |cop| {
-            for (row_start..row_end) |row| {
-                const mr = m[row * cols .. (row + 1) * cols];
-                const dr = d[row * cols .. (row + 1) * cols];
-                if (by_row) {
-                    if (swap) simdFloatBinary(T, cop, v, mr, dr) else simdFloatBinary(T, cop, mr, v, dr);
-                } else {
-                    simdFloatBinaryScalar(T, cop, mr, v[row], swap, dr);
-                }
-            }
-        },
+    for (row_start..row_end) |row| {
+        const mr = m[row * cols .. (row + 1) * cols];
+        const dr = d[row * cols .. (row + 1) * cols];
+        if (by_row) {
+            if (swap) simdFloatBinaryDispatch(T, op, v, mr, dr) else simdFloatBinaryDispatch(T, op, mr, v, dr);
+        } else {
+            simdFloatBinaryScalarDispatch(T, op, mr, v[row], swap, dr);
+        }
     }
 }
 
 /// 2D broadcast `(M, N) op (M,)` (leading-axis / column broadcast, `by_row = false`)
 /// or `(M, N) op\: (N,)` (trailing-axis / row bias broadcast, `by_row = true`).
-pub fn broadcast2DReuse(
+pub noinline fn broadcast2DReuse(
     heap: *Heap,
     pool: ?*MorselPool,
     op: BinaryOp,
@@ -3686,9 +4309,7 @@ pub fn broadcast2DReuse(
                         while (c < cols) : (c += chunk_len) {
                             const cnt = @min(chunk_len, cols - c);
                             loadChunk(T, mat_hdr, row_off + c, m_chunk[0..cnt]);
-                            switch (op) {
-                                inline else => |cop| simdFloatBinaryScalar(T, cop, m_chunk[0..cnt], sc_buf[0], swap, dst[row_off + c .. row_off + c + cnt]),
-                            }
+                            broadcast2DFloatSlice(T, op, m_chunk[0..cnt], sc_buf[0..1], dst[row_off + c .. row_off + c + cnt], 0, 1, cnt, false, swap);
                         }
                     } else {
                         var c: usize = 0;
@@ -3696,13 +4317,7 @@ pub fn broadcast2DReuse(
                             const cnt = @min(chunk_len, cols - c);
                             loadChunk(T, mat_hdr, row_off + c, m_chunk[0..cnt]);
                             loadChunk(T, vec_hdr, c, v_chunk[0..cnt]);
-                            switch (op) {
-                                inline else => |cop| if (swap) {
-                                    simdFloatBinary(T, cop, v_chunk[0..cnt], m_chunk[0..cnt], dst[row_off + c .. row_off + c + cnt]);
-                                } else {
-                                    simdFloatBinary(T, cop, m_chunk[0..cnt], v_chunk[0..cnt], dst[row_off + c .. row_off + c + cnt]);
-                                },
-                            }
+                            broadcast2DFloatSlice(T, op, m_chunk[0..cnt], v_chunk[0..cnt], dst[row_off + c .. row_off + c + cnt], 0, 1, cnt, true, swap);
                         }
                     }
                 }

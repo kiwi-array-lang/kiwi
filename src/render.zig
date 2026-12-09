@@ -69,7 +69,7 @@ fn writeValue(
         .obj => {
             const hdr = val.asObj();
             switch (hdr.kind) {
-                .dense_array, .strided_view, .range_array => try writeArray(allocator, out, heap, symbols, hdr, in_parens),
+                .dense_array, .strided_view, .range_array, .string_array => try writeArray(allocator, out, heap, symbols, hdr, in_parens),
                 .dict => try writeDict(allocator, out, heap, symbols, @fieldParentPtr("header", hdr)),
                 .table => try writeTable(allocator, out, heap, symbols, @fieldParentPtr("header", hdr)),
                 else => try out.appendSlice(allocator, "<obj>"),
@@ -181,27 +181,34 @@ fn writeArray(
     var scratch: [1]usize = undefined;
     const dims = array_mod.arrayDims(hdr, &scratch);
 
-    // 2D matrix formatting: each row on its own line (when top-level) or `(r0;r1)` when nested
-    if (dims.len == 2) {
+    // Rank >= 2 shaped array formatting: Growler / ok.js parenthesized multiline style `(row0\n row1)`
+    if (dims.len >= 2) {
         const rows = dims[0];
-        const cols = dims[1];
         if (rows == 0) {
             try out.appendSlice(allocator, "()");
             return;
         }
-        if (in_parens) try out.append(allocator, '(');
-        for (0..rows) |r| {
-            if (r > 0) try out.append(allocator, if (in_parens) ';' else '\n');
-            for (0..cols) |c| {
-                if (c > 0 and hdr.dtype != .u8 and hdr.dtype != .bit and hdr.dtype != .sym) {
-                    try out.append(allocator, ' ');
-                }
-                const elem = try array_mod.getElement(heap, hdr, r * cols + c);
-                defer heap.release(elem);
-                try writeFlatElem(allocator, out, heap, symbols, hdr.dtype, elem);
-            }
+        if (rows == 1) {
+            try out.append(allocator, ',');
+            const row0 = try array_mod.getAxis0Item(heap, hdr, 0);
+            defer heap.release(row0);
+            try writeValue(allocator, out, heap, symbols, row0, true);
+            return;
         }
-        if (in_parens) try out.append(allocator, ')');
+        try out.append(allocator, '(');
+        for (0..rows) |r| {
+            if (r > 0) {
+                if (!in_parens) {
+                    try out.appendSlice(allocator, "\n ");
+                } else {
+                    try out.append(allocator, ';');
+                }
+            }
+            const row = try array_mod.getAxis0Item(heap, hdr, r);
+            defer heap.release(row);
+            try writeValue(allocator, out, heap, symbols, row, true);
+        }
+        try out.append(allocator, ')');
         return;
     }
 
@@ -275,6 +282,31 @@ fn writeArray(
         .val => {
             if (len == 0) {
                 try out.appendSlice(allocator, "()");
+                return;
+            }
+            if (hdr.kind == .string_array) {
+                const sa: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
+                const writeRawStr = struct {
+                    fn run(alloc: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), s: []const u8) KError!void {
+                        if (s.len == 0) return buf.appendSlice(alloc, "\"\"");
+                        if (s.len == 1) try buf.append(alloc, ',');
+                        try buf.append(alloc, '"');
+                        for (s) |b| try writeEscapedByte(alloc, buf, b);
+                        try buf.append(alloc, '"');
+                    }
+                }.run;
+                if (len == 1) {
+                    try out.append(allocator, ',');
+                    return writeRawStr(allocator, out, sa.sliceAt(0));
+                }
+                try out.append(allocator, '(');
+                for (0..len) |i| {
+                    if (i > 0) {
+                        if (!in_parens) try out.appendSlice(allocator, "\n ") else try out.append(allocator, ';');
+                    }
+                    try writeRawStr(allocator, out, sa.sliceAt(i));
+                }
+                try out.append(allocator, ')');
                 return;
             }
             if (len == 1) {
