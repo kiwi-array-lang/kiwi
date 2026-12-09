@@ -27,6 +27,7 @@ const Vm = vm_mod.Vm;
 const isArray = table_mod.isArray;
 const isDict = table_mod.isDict;
 const isTable = table_mod.isTable;
+const isAtom = table_mod.isAtom;
 
 // ---------------------------------------------------------------------------
 // Monadic Verbs
@@ -34,6 +35,15 @@ const isTable = table_mod.isTable;
 
 pub fn evalMonad(vm: *Vm, verb: VerbKind, rhs: Value) KError!Value {
     const heap = vm.heap;
+    if (rhs.isObj()) {
+        const k = rhs.asObj().kind;
+        if (k == .dict or k == .table) {
+            switch (verb) {
+                .minus, .percent, .tilde, .caret, .underscore => return liftMonadDictTable(vm, verb, rhs),
+                else => {},
+            }
+        }
+    }
     return switch (verb) {
         .colon => heap.retain(rhs),
         .plus => monadFlip(vm, rhs),
@@ -373,13 +383,6 @@ fn monadNegate(vm: *Vm, rhs: Value) KError!Value {
     if (rhs.isFloat()) return Value.float(-rhs.asFloat());
     if (rhs.isBool()) return Value.inlineInt(-@as(i64, @intFromBool(rhs.asBool())));
     if (rhs.isChar()) return Value.inlineInt(-@as(i64, @as(i8, @bitCast(rhs.asChar()))));
-    if (isDict(rhs)) {
-        const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
-        const nv = try monadNegate(vm, d.values);
-        defer heap.release(nv);
-        const out = try heap.allocDict(d.keys, nv);
-        return Value.obj(&out.header);
-    }
     if (isArray(rhs)) {
         const hdr = rhs.asObj();
         if (hdr.dtype.isNumeric()) {
@@ -573,8 +576,17 @@ fn monadReverse(heap: *Heap, rhs: Value) KError!Value {
         const out = try heap.allocDict(rk, rv);
         return Value.obj(&out.header);
     }
+    if (isTable(rhs)) {
+        const t: *const TableObj = @fieldParentPtr("header", rhs.asObj());
+        return table_mod.mapTableColumns(heap, t, heap, struct {
+            fn f(h: *Heap, col: Value) KError!Value {
+                return monadReverse(h, col);
+            }
+        }.f);
+    }
     if (isArray(rhs)) return array_mod.reverseAxis0(heap, rhs.asObj());
-    return heap.retain(rhs);
+    if (isAtom(rhs)) return heap.retain(rhs);
+    return error.Type;
 }
 
 fn monadGrade(vm: *Vm, rhs: Value, ascending: bool) KError!Value {
@@ -584,6 +596,9 @@ fn monadGrade(vm: *Vm, rhs: Value, ascending: bool) KError!Value {
         const order = try monadGrade(vm, d.values, ascending);
         defer heap.release(order);
         return indexArrayByArray(heap, d.keys.asObj(), order.asObj());
+    }
+    if (isTable(rhs)) {
+        return gradeTable(vm, @fieldParentPtr("header", rhs.asObj()), ascending);
     }
     if (!isArray(rhs)) return error.Type;
     const hdr = rhs.asObj();
@@ -633,11 +648,16 @@ fn monadGrade(vm: *Vm, rhs: Value, ascending: bool) KError!Value {
     return error.Type;
 }
 
-/// Compact stable bottom-up merge sort for `.val` indices (~1 KB code vs ~12 KB `std.sort.block`).
-fn mergeSortValueIndices(heap: *Heap, items: []const Value, dst: []i32, ascending: bool) KError!void {
+/// Compact stable bottom-up merge sort for index vectors (~1 KB code vs ~12 KB `std.sort.block`).
+noinline fn mergeSortIndicesBy(
+    heap: *Heap,
+    dst: []i32,
+    ascending: bool,
+    ctx: *const anyopaque,
+    cmp: *const fn (*const anyopaque, usize, usize) std.math.Order,
+) KError!void {
     const len = dst.len;
     if (len <= 1) return;
-    // Insertion sort runs of up to 16 elements
     const run: usize = 16;
     var start: usize = 0;
     while (start < len) : (start += run) {
@@ -645,10 +665,9 @@ fn mergeSortValueIndices(heap: *Heap, items: []const Value, dst: []i32, ascendin
         var i = start + 1;
         while (i < end) : (i += 1) {
             const key_idx = dst[i];
-            const key_val = items[@intCast(key_idx)];
             var j = i;
             while (j > start) : (j -= 1) {
-                const ord = compareValuesLex(heap, items[@intCast(dst[j - 1])], key_val);
+                const ord = cmp(ctx, @intCast(dst[j - 1]), @intCast(key_idx));
                 const greater = if (ascending) ord == .gt else ord == .lt;
                 if (!greater) break;
                 dst[j] = dst[j - 1];
@@ -673,8 +692,8 @@ fn mergeSortValueIndices(heap: *Heap, items: []const Value, dst: []i32, ascendin
             var b = mid;
             var k = left;
             while (a < mid and b < right) : (k += 1) {
-                const ord = compareValuesLex(heap, items[@intCast(src_buf[a])], items[@intCast(src_buf[b])]);
-                const take_left = if (ord == .eq) true else if (ascending) ord == .lt else ord == .gt;
+                const ord = cmp(ctx, @intCast(src_buf[a]), @intCast(src_buf[b]));
+                const take_left = if (ascending) ord != .gt else ord != .lt;
                 if (take_left) {
                     dst_buf[k] = src_buf[a];
                     a += 1;
@@ -697,6 +716,17 @@ fn mergeSortValueIndices(heap: *Heap, items: []const Value, dst: []i32, ascendin
         dst_buf = swap;
     }
     if (src_buf.ptr != dst.ptr) @memcpy(dst, src_buf);
+}
+
+fn mergeSortValueIndices(heap: *Heap, items: []const Value, dst: []i32, ascending: bool) KError!void {
+    const Ctx = struct { heap: *Heap, items: []const Value };
+    const ctx = Ctx{ .heap = heap, .items = items };
+    return mergeSortIndicesBy(heap, dst, ascending, @ptrCast(&ctx), struct {
+        fn cmp(raw: *const anyopaque, a: usize, b: usize) std.math.Order {
+            const c: *const Ctx = @ptrCast(@alignCast(raw));
+            return compareValuesLex(c.heap, c.items[a], c.items[b]);
+        }
+    }.cmp);
 }
 
 fn compareValuesLex(heap: *Heap, a: Value, b: Value) std.math.Order {
@@ -2652,7 +2682,8 @@ fn monadIota(vm: *Vm, rhs: Value) KError!Value {
 }
 
 fn monadIsNull(heap: *Heap, rhs: Value) KError!Value {
-    if (!isArray(rhs)) return Value.fromBool(isScalarNull(rhs));
+    if (isAtom(rhs)) return Value.fromBool(isScalarNull(rhs));
+    if (!isArray(rhs)) return error.Type;
     const hdr = rhs.asObj();
     const len = array_mod.arrayLen(hdr);
     // `.bit`/`.i8`/`.i16`/`.i32` cannot represent `int_null` (`minInt(i64)`) -> all-zero `.bit` in O(1) memset!
@@ -2906,7 +2937,7 @@ fn monadType(vm: *Vm, rhs: Value) KError!Value {
         .nil => "n",
         .obj => switch (rhs.asObj().kind) {
             .dict => "a",
-            .table => "A",
+            .table => "M",
             .dense_array, .strided_view, .range_array, .string_array => if (rhs.asObj().rank >= 2) "A" else switch (rhs.asObj().dtype) {
                 .bit => "I",
                 .u8 => "C",
@@ -3200,6 +3231,11 @@ fn dyadArithmetic(vm: *Vm, op: kernels.BinaryOp, lhs: Value, rhs: Value, reuse_l
         }
         return conformBinaryList(vm, binaryToVerb(op), lh, rh);
     }
+    if ((lhs.isObj() and !l_arr) or (rhs.isObj() and !r_arr)) {
+        if (isDict(lhs) or isDict(rhs) or isTable(lhs) or isTable(rhs)) {
+            return liftDyadDictTable(vm, binaryToVerb(op), lhs, rhs);
+        }
+    }
     if (l_arr) {
         const lh = lhs.asObj();
         if (lh.kind == .range_array and rhs.isInt()) {
@@ -3298,6 +3334,11 @@ fn dyadCompare(vm: *Vm, op: kernels.CompareOp, lhs: Value, rhs: Value) KError!Va
             return out;
         }
         return conformBinaryList(vm, compareToVerb(op), lh, rh);
+    }
+    if ((lhs.isObj() and !l_arr) or (rhs.isObj() and !r_arr)) {
+        if (isDict(lhs) or isDict(rhs) or isTable(lhs) or isTable(rhs)) {
+            return liftDyadDictTable(vm, compareToVerb(op), lhs, rhs);
+        }
     }
     if (l_arr) {
         const lh = lhs.asObj();
@@ -3744,6 +3785,9 @@ fn dyadConcat(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
         heap.release(new_vals);
         return Value.obj(&out_tbl.header);
     }
+    if (isTable(lhs) and isDict(rhs)) {
+        return table_mod.tableAppendRow(heap, @fieldParentPtr("header", lhs.asObj()), @fieldParentPtr("header", rhs.asObj()));
+    }
 
     const l_arr = isArray(lhs);
     const r_arr = isArray(rhs);
@@ -3887,36 +3931,30 @@ fn dyadTakeReshape(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
         return evalIndex(vm, rhs, &.{idxs});
     }
 
-    // Dict key take: `keys # dict` -> new Dict with selected keys (missing filled with null)
-    if (isDict(rhs)) {
-        const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
-        const vals = try table_mod.dictLookup(heap, d, lhs);
-        defer heap.release(vals);
-        return table_mod.makeDict(heap, lhs, vals);
-    }
-
     if (lhs.isInt()) {
-        if (table_mod.isTable(rhs)) {
+        if (isTable(rhs)) {
             const t: *const TableObj = @fieldParentPtr("header", rhs.asObj());
-            const ncols = array_mod.arrayLen(t.columns.asObj());
-            const new_vals = try array_mod.initDense(heap, .val, ncols);
-            errdefer heap.release(new_vals);
-            const slots = @as(*DenseHeader, @fieldParentPtr("header", new_vals.asObj())).payloadMut(.val);
-            @memset(slots, Value.nil());
-            for (0..ncols) |c| {
-                const col = try array_mod.getElement(heap, t.values.asObj(), c);
-                defer heap.release(col);
-                slots[c] = try dyadTakeReshape(vm, lhs, col);
-            }
-            const out_tbl = try heap.allocTable(t.columns, new_vals);
-            heap.release(new_vals);
-            return Value.obj(&out_tbl.header);
+            const Ctx = struct { vm: *Vm, lhs: Value };
+            return table_mod.mapTableColumns(heap, t, Ctx{ .vm = vm, .lhs = lhs }, struct {
+                fn f(c: Ctx, col: Value) KError!Value {
+                    return dyadTakeReshape(c.vm, c.lhs, col);
+                }
+            }.f);
+        }
+        if (isDict(rhs)) {
+            const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
+            const nk = try dyadTakeReshape(vm, lhs, d.keys);
+            defer heap.release(nk);
+            const nv = try dyadTakeReshape(vm, lhs, d.values);
+            defer heap.release(nv);
+            return table_mod.makeDict(heap, nk, nv);
         }
         const n = lhs.asInt();
         const count: usize = @intCast(@abs(n));
-        if (!isArray(rhs)) {
+        if (isAtom(rhs)) {
             return table_mod.repeatScalar(heap, rhs, count);
         }
+        if (!isArray(rhs)) return error.Type;
         const rh = rhs.asObj();
         if (rh.rank >= 2) {
             const rlen = array_mod.axis0Len(rh);
@@ -4043,6 +4081,19 @@ fn dyadTakeReshape(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
             }
         }
         return out;
+    }
+
+    // Dict key take: `keys # dict` -> new Dict with selected keys (missing filled with null)
+    if (isDict(rhs)) {
+        const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
+        const vals = try table_mod.dictLookup(heap, d, lhs);
+        defer heap.release(vals);
+        return table_mod.makeDict(heap, lhs, vals);
+    }
+
+    // Table column take: `syms # table` (e.g. `` `b`a#t `` or `(,`a)#t`) -> sub-table
+    if (isTable(rhs) and isArray(lhs) and lhs.asObj().dtype == .sym) {
+        return table_mod.tableLookup(heap, @fieldParentPtr("header", rhs.asObj()), lhs);
     }
 
     // Multi-dimensional reshape (2D list-of-rows or N-D): `2 3#!6`, `0N 3#"abcdefg"`, `2 0N#...`
@@ -4176,21 +4227,22 @@ fn dyadDropCut(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
     }
 
     if (lhs.isInt()) {
-        if (table_mod.isTable(rhs)) {
+        if (isTable(rhs)) {
             const t: *const TableObj = @fieldParentPtr("header", rhs.asObj());
-            const ncols = array_mod.arrayLen(t.columns.asObj());
-            const new_vals = try array_mod.initDense(heap, .val, ncols);
-            errdefer heap.release(new_vals);
-            const slots = @as(*DenseHeader, @fieldParentPtr("header", new_vals.asObj())).payloadMut(.val);
-            @memset(slots, Value.nil());
-            for (0..ncols) |c| {
-                const col = try array_mod.getElement(heap, t.values.asObj(), c);
-                defer heap.release(col);
-                slots[c] = try dyadDropCut(vm, lhs, col);
-            }
-            const out_tbl = try heap.allocTable(t.columns, new_vals);
-            heap.release(new_vals);
-            return Value.obj(&out_tbl.header);
+            const Ctx = struct { vm: *Vm, lhs: Value };
+            return table_mod.mapTableColumns(heap, t, Ctx{ .vm = vm, .lhs = lhs }, struct {
+                fn f(c: Ctx, col: Value) KError!Value {
+                    return dyadDropCut(c.vm, c.lhs, col);
+                }
+            }.f);
+        }
+        if (isDict(rhs)) {
+            const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
+            const nk = try dyadDropCut(vm, lhs, d.keys);
+            defer heap.release(nk);
+            const nv = try dyadDropCut(vm, lhs, d.values);
+            defer heap.release(nv);
+            return table_mod.makeDict(heap, nk, nv);
         }
         if (!isArray(rhs)) return error.Type;
         const rh = rhs.asObj();
@@ -4238,6 +4290,33 @@ fn dyadDropCut(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
             wi += 1;
         }
         return out;
+    }
+
+    // Delete row at index from table: `t _ int_idx`
+    if (isTable(lhs) and rhs.isInt()) {
+        const t: *const TableObj = @fieldParentPtr("header", lhs.asObj());
+        const Ctx = struct { vm: *Vm, rhs: Value };
+        return table_mod.mapTableColumns(heap, t, Ctx{ .vm = vm, .rhs = rhs }, struct {
+            fn f(c: Ctx, col: Value) KError!Value {
+                return dyadDropCut(c.vm, col, c.rhs);
+            }
+        }.f);
+    }
+
+    // Drop column(s) from table: `t _ `a` or `` `a _ t `` (Growler style)
+    if (isTable(lhs) and (rhs.isSym() or (isArray(rhs) and rhs.asObj().dtype == .sym))) {
+        const as_dict = try table_mod.tableToDict(heap, @fieldParentPtr("header", lhs.asObj()));
+        defer heap.release(as_dict);
+        const dropped = try dyadDropCut(vm, as_dict, rhs);
+        defer heap.release(dropped);
+        return table_mod.dictToTable(heap, @fieldParentPtr("header", dropped.asObj()));
+    }
+    if ((lhs.isSym() or (isArray(lhs) and lhs.asObj().dtype == .sym)) and isTable(rhs)) {
+        return dyadDropCut(vm, rhs, lhs);
+    }
+    // Growler-style dict key drop: `` `b _ d `` -> `d _ `b`
+    if ((lhs.isSym() or (isArray(lhs) and lhs.asObj().dtype == .sym)) and isDict(rhs)) {
+        return dyadDropCut(vm, rhs, lhs);
     }
 
     // Delete key(s) from dict: `dict _ key` (e.g. `(`a`b`c!3 4 5)_`b` -> `` `a`c!3 5 ``)
@@ -6562,6 +6641,161 @@ fn canonicalValueKey(v: Value) ?u64 {
         .bool, .char, .sym, .nil => v.raw,
         else => null,
     };
+}
+
+noinline fn liftMonadDictTable(vm: *Vm, verb: VerbKind, rhs: Value) KError!Value {
+    const heap = vm.heap;
+    if (isDict(rhs)) {
+        const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
+        const nv = try evalMonad(vm, verb, d.values);
+        defer heap.release(nv);
+        return table_mod.makeDict(heap, d.keys, nv);
+    }
+    const t: *const TableObj = @fieldParentPtr("header", rhs.asObj());
+    const Ctx = struct { vm: *Vm, verb: VerbKind };
+    return table_mod.mapTableColumns(heap, t, Ctx{ .vm = vm, .verb = verb }, struct {
+        fn f(c: Ctx, col: Value) KError!Value {
+            return evalMonad(c.vm, c.verb, col);
+        }
+    }.f);
+}
+
+noinline fn liftDyadDictTable(vm: *Vm, verb: VerbKind, lhs: Value, rhs: Value) KError!Value {
+    const heap = vm.heap;
+    if (isTable(lhs) and isTable(rhs)) {
+        const da = try table_mod.tableToDict(heap, @fieldParentPtr("header", lhs.asObj()));
+        defer heap.release(da);
+        const db = try table_mod.tableToDict(heap, @fieldParentPtr("header", rhs.asObj()));
+        defer heap.release(db);
+        const res = try liftDyadDictTable(vm, verb, da, db);
+        defer heap.release(res);
+        return table_mod.dictToTable(heap, @fieldParentPtr("header", res.asObj()));
+    }
+    if (isTable(lhs)) {
+        const t: *const TableObj = @fieldParentPtr("header", lhs.asObj());
+        const Ctx = struct { vm: *Vm, verb: VerbKind, rhs: Value };
+        return table_mod.mapTableColumns(heap, t, Ctx{ .vm = vm, .verb = verb, .rhs = rhs }, struct {
+            fn f(c: Ctx, col: Value) KError!Value {
+                return evalDyad(c.vm, c.verb, col, c.rhs);
+            }
+        }.f);
+    }
+    if (isTable(rhs)) {
+        const t: *const TableObj = @fieldParentPtr("header", rhs.asObj());
+        const Ctx = struct { vm: *Vm, verb: VerbKind, lhs: Value };
+        return table_mod.mapTableColumns(heap, t, Ctx{ .vm = vm, .verb = verb, .lhs = lhs }, struct {
+            fn f(c: Ctx, col: Value) KError!Value {
+                return evalDyad(c.vm, c.verb, c.lhs, col);
+            }
+        }.f);
+    }
+    if (isDict(lhs) and isDict(rhs)) {
+        const da: *const DictObj = @fieldParentPtr("header", lhs.asObj());
+        const db: *const DictObj = @fieldParentPtr("header", rhs.asObj());
+        if (try deepMatch(heap, da.keys, db.keys)) {
+            const nv = try evalDyad(vm, verb, da.values, db.values);
+            defer heap.release(nv);
+            return table_mod.makeDict(heap, da.keys, nv);
+        }
+        const alen = array_mod.arrayLen(da.keys.asObj());
+        const blen = array_mod.arrayLen(db.keys.asObj());
+        var keys_list: std.ArrayListUnmanaged(Value) = .empty;
+        defer {
+            for (keys_list.items) |v| heap.release(v);
+            keys_list.deinit(heap.backing);
+        }
+        var vals_list: std.ArrayListUnmanaged(Value) = .empty;
+        defer {
+            for (vals_list.items) |v| heap.release(v);
+            vals_list.deinit(heap.backing);
+        }
+        for (0..alen) |i| {
+            const k = try array_mod.getElement(heap, da.keys.asObj(), i);
+            errdefer heap.release(k);
+            const va = try array_mod.getAxis0Item(heap, da.values.asObj(), i);
+            errdefer heap.release(va);
+            const out_v = if (try table_mod.dictFindKey(heap, db, k)) |bi| blk: {
+                const vb = try array_mod.getAxis0Item(heap, db.values.asObj(), bi);
+                defer heap.release(vb);
+                defer heap.release(va);
+                break :blk try evalDyad(vm, verb, va, vb);
+            } else va;
+            errdefer heap.release(out_v);
+            try keys_list.append(heap.backing, k);
+            try vals_list.append(heap.backing, out_v);
+        }
+        for (0..blen) |i| {
+            const k = try array_mod.getElement(heap, db.keys.asObj(), i);
+            errdefer heap.release(k);
+            if ((try table_mod.dictFindKey(heap, da, k)) == null) {
+                const vb = try array_mod.getAxis0Item(heap, db.values.asObj(), i);
+                errdefer heap.release(vb);
+                try keys_list.append(heap.backing, k);
+                try vals_list.append(heap.backing, vb);
+            } else {
+                heap.release(k);
+            }
+        }
+        const n = keys_list.items.len;
+        var kb = try table_mod.ValListBuilder.init(heap, n);
+        errdefer kb.deinit();
+        for (keys_list.items, 0..) |k, i| kb.slots[i] = heap.retain(k);
+        const tk = try kb.finishTighten();
+        defer heap.release(tk);
+        var vb_b = try table_mod.ValListBuilder.init(heap, n);
+        errdefer vb_b.deinit();
+        for (vals_list.items, 0..) |v, i| vb_b.slots[i] = heap.retain(v);
+        const tv = try vb_b.finishTighten();
+        defer heap.release(tv);
+        const out_d = try heap.allocDict(tk, tv);
+        return Value.obj(&out_d.header);
+    }
+    if (isDict(lhs)) {
+        const d: *const DictObj = @fieldParentPtr("header", lhs.asObj());
+        const nv = try evalDyad(vm, verb, d.values, rhs);
+        defer heap.release(nv);
+        return table_mod.makeDict(heap, d.keys, nv);
+    }
+    const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
+    const nv = try evalDyad(vm, verb, lhs, d.values);
+    defer heap.release(nv);
+    return table_mod.makeDict(heap, d.keys, nv);
+}
+
+fn compareTableRows(heap: *Heap, cols: []const Value, r1: usize, r2: usize) std.math.Order {
+    for (cols) |col| {
+        const a = array_mod.getAxis0Item(heap, col.asObj(), r1) catch return .eq;
+        defer heap.release(a);
+        const b = array_mod.getAxis0Item(heap, col.asObj(), r2) catch return .eq;
+        defer heap.release(b);
+        const ord = compareValuesLex(heap, a, b);
+        if (ord != .eq) return ord;
+    }
+    return .eq;
+}
+
+noinline fn gradeTable(vm: *Vm, t: *const TableObj, ascending: bool) KError!Value {
+    const heap = vm.heap;
+    const ncols = array_mod.arrayLen(t.columns.asObj());
+    const nrows = table_mod.tableRowCount(t);
+    if (ncols == 0 or nrows == 0) return array_mod.initDense(heap, .i32, 0);
+    const vals_d: *const DenseHeader = @fieldParentPtr("header", t.values.asObj());
+    const cols = vals_d.payloadConst(.val);
+    if (ncols == 1) return monadGrade(vm, cols[0], ascending);
+
+    const out = try array_mod.initDense(heap, .i32, nrows);
+    errdefer heap.release(out);
+    const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.i32);
+    for (dst, 0..) |*slot, i| slot.* = @intCast(i);
+    const Ctx = struct { heap: *Heap, cols: []const Value };
+    const ctx = Ctx{ .heap = heap, .cols = cols };
+    try mergeSortIndicesBy(heap, dst, ascending, @ptrCast(&ctx), struct {
+        fn cmp(raw: *const anyopaque, a: usize, b: usize) std.math.Order {
+            const c: *const Ctx = @ptrCast(@alignCast(raw));
+            return compareTableRows(c.heap, c.cols, a, b);
+        }
+    }.cmp);
+    return out;
 }
 
 fn binaryToVerb(op: kernels.BinaryOp) VerbKind {

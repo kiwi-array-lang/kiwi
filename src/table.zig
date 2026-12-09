@@ -30,6 +30,101 @@ pub inline fn isTable(v: Value) bool {
     return v.isObj() and v.asObj().kind == .table;
 }
 
+/// True for scalar/atom/callable/nil values (i.e. NOT an array, dict, or table).
+pub inline fn isAtom(v: Value) bool {
+    if (!v.isObj()) return true;
+    return switch (v.asObj().kind) {
+        .dense_array, .strided_view, .range_array, .string_array, .dict, .table => false,
+        else => true,
+    };
+}
+
+pub const ColMapFn = *const fn (*const anyopaque, Value) KError!Value;
+
+/// Applies `col_fn(ctx, col)` to every column of `t`, returning either a `TableObj` (if `!as_dict`)
+/// or a tightened `DictObj` keyed by `t.columns` (if `as_dict`). Single non-generic instance for small code size.
+pub noinline fn mapTableColumnsRaw(
+    heap: *Heap,
+    t: *const TableObj,
+    ctx: *const anyopaque,
+    col_fn: ColMapFn,
+    as_dict: bool,
+) KError!Value {
+    const ncols = array_mod.arrayLen(t.columns.asObj());
+    const new_vals = try array_mod.initDense(heap, .val, ncols);
+    errdefer heap.release(new_vals);
+    const slots = @as(*DenseHeader, @fieldParentPtr("header", new_vals.asObj())).payloadMut(.val);
+    @memset(slots, Value.nil());
+    for (0..ncols) |c| {
+        const col = try array_mod.getElement(heap, t.values.asObj(), c);
+        defer heap.release(col);
+        slots[c] = try col_fn(ctx, col);
+    }
+    if (as_dict) {
+        const tight = try tightenList(heap, new_vals);
+        defer heap.release(tight);
+        const out_d = try heap.allocDict(t.columns, tight);
+        return Value.obj(&out_d.header);
+    }
+    const out_tbl = try heap.allocTable(t.columns, new_vals);
+    heap.release(new_vals);
+    return Value.obj(&out_tbl.header);
+}
+
+pub inline fn mapTableColumns(
+    heap: *Heap,
+    t: *const TableObj,
+    ctx: anytype,
+    comptime col_fn: fn (@TypeOf(ctx), Value) KError!Value,
+) KError!Value {
+    const Ctx = @TypeOf(ctx);
+    const thunk = struct {
+        fn call(raw: *const anyopaque, col: Value) KError!Value {
+            const p: *const Ctx = @ptrCast(@alignCast(raw));
+            return col_fn(p.*, col);
+        }
+    }.call;
+    return mapTableColumnsRaw(heap, t, @ptrCast(&ctx), thunk, false);
+}
+
+pub inline fn reduceTableColumns(
+    heap: *Heap,
+    t: *const TableObj,
+    ctx: anytype,
+    comptime col_fn: fn (@TypeOf(ctx), Value) KError!Value,
+) KError!Value {
+    const Ctx = @TypeOf(ctx);
+    const thunk = struct {
+        fn call(raw: *const anyopaque, col: Value) KError!Value {
+            const p: *const Ctx = @ptrCast(@alignCast(raw));
+            return col_fn(p.*, col);
+        }
+    }.call;
+    return mapTableColumnsRaw(heap, t, @ptrCast(&ctx), thunk, true);
+}
+
+/// Appends a single row dictionary `row` to table `t` (`t , row`).
+pub noinline fn tableAppendRow(heap: *Heap, t: *const TableObj, row: *const DictObj) KError!Value {
+    const ncols = array_mod.arrayLen(t.columns.asObj());
+    if (ncols != array_mod.arrayLen(row.keys.asObj())) return error.Domain;
+    const new_vals = try array_mod.initDense(heap, .val, ncols);
+    errdefer heap.release(new_vals);
+    const slots = @as(*DenseHeader, @fieldParentPtr("header", new_vals.asObj())).payloadMut(.val);
+    @memset(slots, Value.nil());
+    for (0..ncols) |c| {
+        const col_sym = try array_mod.getElement(heap, t.columns.asObj(), c);
+        const r_idx = (try dictFindKey(heap, row, col_sym)) orelse return error.Domain;
+        const r_val = try array_mod.getAxis0Item(heap, row.values.asObj(), r_idx);
+        defer heap.release(r_val);
+        const col = try array_mod.getElement(heap, t.values.asObj(), c);
+        defer heap.release(col);
+        slots[c] = try appendAny(heap, col, r_val);
+    }
+    const out_tbl = try heap.allocTable(t.columns, new_vals);
+    heap.release(new_vals);
+    return Value.obj(&out_tbl.header);
+}
+
 /// Constructs a K dictionary `keys!values`.
 /// Both `keys` and `values` must be 1D arrays of equal length (or scalar promoted if 1-element key).
 pub fn makeDict(heap: *Heap, keys: Value, values: Value) KError!Value {

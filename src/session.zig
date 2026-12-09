@@ -2022,6 +2022,80 @@ test "OOM fault injection across Session + verbs + tables + render leaks zero by
     try std.testing.checkAllAllocationFailures(std.testing.allocator, sessionOomScenario, .{});
 }
 
+test "uniform table and dict structural, pervasive, and adverb semantics leak zero bytes" {
+    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
+    {
+        const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0 });
+        defer s.destroy();
+
+        const setup =
+            "t:+`a`b!(1 2 3 4;10 20 30 40);" ++
+            "t2:+`a`b!(5 6;50 60);" ++
+            "t3:+`c`d!(100 200 300 400;1 2 3 4);" ++
+            "d:`a`b`c!10 20 30;" ++
+            "d2:`b`c`d!1 2 3;" ++
+            "r:`a`b!9 90;";
+        const init_out = try s.evalRender(acct.allocator(), setup);
+        acct.allocator().free(init_out);
+
+        const cases = [_]struct { expr: []const u8, expected: []const u8 }{
+            // Take / drop on tables & dicts
+            .{ .expr = "2#t", .expected = "+`a`b!(1 2;10 20)" },
+            .{ .expr = "-2#t", .expected = "+`a`b!(3 4;30 40)" },
+            .{ .expr = "0#t", .expected = "+`a`b!(!0;!0)" },
+            .{ .expr = "6#t", .expected = "+`a`b!(1 2 3 4 1 2;10 20 30 40 10 20)" },
+            .{ .expr = "`b`a#t", .expected = "+`b`a!(10 20 30 40;1 2 3 4)" },
+            .{ .expr = "(,`a)#t", .expected = "+(,`a)!,1 2 3 4" },
+            .{ .expr = "2#d", .expected = "`a`b!10 20" },
+            .{ .expr = "-2#d", .expected = "`b`c!20 30" },
+            .{ .expr = "0#d", .expected = "(0#`)!!0" },
+            .{ .expr = "5#d", .expected = "`a`b`c`a`b!10 20 30 10 20" },
+            .{ .expr = "`a`c#d", .expected = "`a`c!10 30" },
+            .{ .expr = "2_t", .expected = "+`a`b!(3 4;30 40)" },
+            .{ .expr = "-2_t", .expected = "+`a`b!(1 2;10 20)" },
+            .{ .expr = "t_1", .expected = "+`a`b!(1 3 4;10 30 40)" },
+            .{ .expr = "`a_t", .expected = "+(,`b)!,10 20 30 40" },
+            .{ .expr = "t_`a", .expected = "+(,`b)!,10 20 30 40" },
+            .{ .expr = "1_d", .expected = "`b`c!20 30" },
+            .{ .expr = "-1_d", .expected = "`a`b!10 20" },
+            .{ .expr = "d_`b", .expected = "`a`c!10 30" },
+            .{ .expr = "`b_d", .expected = "`a`c!10 30" },
+            // Reverse, grade, concat, horizontal join, type
+            .{ .expr = "|t", .expected = "+`a`b!(4 3 2 1;40 30 20 10)" },
+            .{ .expr = "<t", .expected = "0 1 2 3" },
+            .{ .expr = ">t", .expected = "3 2 1 0" },
+            .{ .expr = "<+`k`v!(2 1 1 2;30 20 10 5)", .expected = "2 1 3 0" },
+            .{ .expr = "t,r", .expected = "+`a`b!(1 2 3 4 9;10 20 30 40 90)" },
+            .{ .expr = "t,'t3", .expected = "+`a`b`c`d!(1 2 3 4;10 20 30 40;100 200 300 400;1 2 3 4)" },
+            .{ .expr = "@t", .expected = "`M" },
+            // Adverbs on tables & dicts
+            .{ .expr = "#'t", .expected = "2 2 2 2" },
+            .{ .expr = "{(x`a)+x`b}'t", .expected = "11 22 33 44" },
+            .{ .expr = "+/t", .expected = "`a`b!10 100" },
+            .{ .expr = "+\\t", .expected = "+`a`b!(1 3 6 10;10 30 60 100)" },
+            .{ .expr = "-':t", .expected = "+`a`b!(1 1 1 1;10 10 10 10)" },
+            .{ .expr = "-':d", .expected = "`a`b`c!10 10 10" },
+            // Pervasive unary & binary ops on tables & dicts
+            .{ .expr = "-t", .expected = "+`a`b!(-1 -2 -3 -4;-10 -20 -30 -40)" },
+            .{ .expr = "t+1", .expected = "+`a`b!(2 3 4 5;11 21 31 41)" },
+            .{ .expr = "t+t", .expected = "+`a`b!(2 4 6 8;20 40 60 80)" },
+            .{ .expr = "t=2", .expected = "+`a`b!(0100b;0000b)" },
+            .{ .expr = "~t", .expected = "+`a`b!(0000b;0000b)" },
+            .{ .expr = "^t", .expected = "+`a`b!(0000b;0000b)" },
+            .{ .expr = "d+1", .expected = "`a`b`c!11 21 31" },
+            .{ .expr = "d+d", .expected = "`a`b`c!20 40 60" },
+            .{ .expr = "d+d2", .expected = "`a`b`c`d!10 21 32 3" },
+        };
+
+        for (cases) |c| {
+            const got = try s.evalRender(acct.allocator(), c.expr);
+            defer acct.allocator().free(got);
+            try std.testing.expectEqualStrings(c.expected, got);
+        }
+    }
+    try acct.expectZeroLeaks();
+}
+
 test "SIMD floor and integer mod/divFloor match exact K semantics across edge cases" {
     const AccountingAllocator = @import("accounting_allocator.zig").AccountingAllocator;
     var acct = AccountingAllocator.init(std.testing.allocator);

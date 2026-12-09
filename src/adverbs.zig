@@ -67,6 +67,30 @@ noinline fn evalOver(vm: *Vm, base: Value, args: []const Value) KError!Value {
             const d: *const heap_mod.DictObj = @fieldParentPtr("header", x.asHeapHeader());
             return evalOver(vm, base, &.{d.values});
         }
+        // Table fold: `f/ t` folds across rows (columnar SIMD for builtins, row-dict fold for closures)
+        if (table_mod.isTable(x)) {
+            const t: *const heap_mod.TableObj = @fieldParentPtr("header", x.asHeapHeader());
+            if (base.tag() == .builtin) {
+                const Ctx = struct { vm: *Vm, base: Value };
+                return table_mod.reduceTableColumns(heap, t, Ctx{ .vm = vm, .base = base }, struct {
+                    fn f(c: Ctx, col: Value) KError!Value {
+                        return evalOver(c.vm, c.base, &.{col});
+                    }
+                }.f);
+            }
+            const nrows = table_mod.tableRowCount(t);
+            if (nrows == 0) return error.Domain;
+            var acc = try table_mod.tableLookup(heap, t, Value.inlineInt(0));
+            errdefer heap.release(acc);
+            for (1..nrows) |r| {
+                const row = try table_mod.tableLookup(heap, t, Value.inlineInt(@intCast(r)));
+                defer heap.release(row);
+                const next = try vm.callValue(base, &.{ acc, row });
+                heap.release(acc);
+                acc = next;
+            }
+            return acc;
+        }
         // Builtin SIMD / GPU fast path for 1D `+/`, `&/`, `|/`
         if (base.tag() == .builtin and isArray(x) and x.asObj().rank == 1 and x.asObj().dtype.isNumeric()) {
             switch (base.asBuiltin()) {
@@ -161,10 +185,24 @@ noinline fn evalOver(vm: *Vm, base: Value, args: []const Value) KError!Value {
                 }
             }
         }
-        // Seeded fold: `seed f/ dict` or `seed f/ list`
+        // Seeded fold: `seed f/ dict`, `seed f/ table`, or `seed f/ list`
         if (table_mod.isDict(rhs)) {
             const d: *const heap_mod.DictObj = @fieldParentPtr("header", rhs.asHeapHeader());
             return evalOver(vm, base, &.{ lhs, d.values });
+        }
+        if (table_mod.isTable(rhs)) {
+            const t: *const heap_mod.TableObj = @fieldParentPtr("header", rhs.asHeapHeader());
+            const nrows = table_mod.tableRowCount(t);
+            var acc = heap.retain(lhs);
+            errdefer heap.release(acc);
+            for (0..nrows) |r| {
+                const row = try table_mod.tableLookup(heap, t, Value.inlineInt(@intCast(r)));
+                defer heap.release(row);
+                const next = try vm.callValue(base, &.{ acc, row });
+                heap.release(acc);
+                acc = next;
+            }
+            return acc;
         }
         if (!isArray(rhs)) return vm.callValue(base, &.{ lhs, rhs });
         const rh = rhs.asObj();
@@ -255,19 +293,12 @@ noinline fn evalScan(vm: *Vm, base: Value, args: []const Value) KError!Value {
         // Table scan: `f\ t` scans each column and preserves column names
         if (table_mod.isTable(x)) {
             const t: *const heap_mod.TableObj = @fieldParentPtr("header", x.asHeapHeader());
-            const vh = t.values.asObj();
-            const ncols = array_mod.arrayLen(vh);
-            const out_cols = try array_mod.initDense(heap, .val, ncols);
-            defer heap.release(out_cols);
-            const cslots = @as(*DenseHeader, @fieldParentPtr("header", out_cols.asObj())).payloadMut(.val);
-            @memset(cslots, Value.nil());
-            for (0..ncols) |c| {
-                const col = try array_mod.getElement(heap, vh, c);
-                defer heap.release(col);
-                cslots[c] = try evalScan(vm, base, &.{col});
-            }
-            const tbl = try heap.allocTable(t.columns, out_cols);
-            return Value.obj(&tbl.header);
+            const Ctx = struct { vm: *Vm, base: Value };
+            return table_mod.mapTableColumns(heap, t, Ctx{ .vm = vm, .base = base }, struct {
+                fn f(c: Ctx, col: Value) KError!Value {
+                    return evalScan(c.vm, c.base, &.{col});
+                }
+            }.f);
         }
         if (base.tag() == .builtin and isArray(x) and x.asObj().rank == 1 and x.asObj().dtype.isNumeric()) {
             switch (base.asBuiltin()) {
@@ -554,6 +585,18 @@ noinline fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
             defer heap.release(mapped);
             return table_mod.makeDict(heap, d.keys, mapped);
         }
+        if (table_mod.isTable(x)) {
+            const t: *const heap_mod.TableObj = @fieldParentPtr("header", x.asHeapHeader());
+            const nrows = table_mod.tableRowCount(t);
+            const out = try table_mod.ValListBuilder.init(heap, nrows);
+            errdefer out.deinit();
+            for (0..nrows) |r| {
+                const row = try table_mod.tableLookup(heap, t, Value.inlineInt(@intCast(r)));
+                defer heap.release(row);
+                out.slots[r] = try vm.callValue(base, &.{row});
+            }
+            return out.finishTighten();
+        }
         if (!isArray(x)) return vm.callValue(base, &.{x});
         const hdr = x.asObj();
 
@@ -671,22 +714,49 @@ noinline fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
     if (args.len == 2) {
         const a = args[0];
         const b = args[1];
+        // Fast columnar horizontal join: `t1 ,' t2` -> `+ ((+t1) , (+t2))`
+        if (table_mod.isTable(a) and table_mod.isTable(b) and base.tag() == .builtin and base.asBuiltin() == .concat) {
+            const ta: *const heap_mod.TableObj = @fieldParentPtr("header", a.asHeapHeader());
+            const tb: *const heap_mod.TableObj = @fieldParentPtr("header", b.asHeapHeader());
+            if (table_mod.tableRowCount(ta) != table_mod.tableRowCount(tb)) return error.Length;
+            const da = try table_mod.tableToDict(heap, ta);
+            defer heap.release(da);
+            const db = try table_mod.tableToDict(heap, tb);
+            defer heap.release(db);
+            const merged = try verbs.evalDyad(vm, .comma, da, db);
+            defer heap.release(merged);
+            return table_mod.dictToTable(heap, @fieldParentPtr("header", merged.asObj()));
+        }
+        const a_tbl = table_mod.isTable(a);
+        const b_tbl = table_mod.isTable(b);
         const a_arr = isArray(a);
         const b_arr = isArray(b);
-        if (!a_arr and !b_arr) return vm.callValue(base, &.{ a, b });
-        const len: usize = if (a_arr and b_arr) blk: {
-            const al = array_mod.axis0Len(a.asObj());
-            const bl = array_mod.axis0Len(b.asObj());
+        const a_seq = a_arr or a_tbl;
+        const b_seq = b_arr or b_tbl;
+        if (!a_seq and !b_seq) return vm.callValue(base, &.{ a, b });
+        const al: usize = if (a_arr) array_mod.axis0Len(a.asObj()) else if (a_tbl) table_mod.tableRowCount(@fieldParentPtr("header", a.asHeapHeader())) else 0;
+        const bl: usize = if (b_arr) array_mod.axis0Len(b.asObj()) else if (b_tbl) table_mod.tableRowCount(@fieldParentPtr("header", b.asHeapHeader())) else 0;
+        const len: usize = if (a_seq and b_seq) blk: {
             if (al != bl) return error.Length;
             break :blk al;
-        } else if (a_arr) array_mod.axis0Len(a.asObj()) else array_mod.axis0Len(b.asObj());
+        } else if (a_seq) al else bl;
 
         const out = try table_mod.ValListBuilder.init(heap, len);
         errdefer out.deinit();
         for (0..len) |i| {
-            const ea = if (a_arr) try array_mod.getAxis0Item(heap, a.asObj(), i) else heap.retain(a);
+            const ea = if (a_arr)
+                try array_mod.getAxis0Item(heap, a.asObj(), i)
+            else if (a_tbl)
+                try table_mod.tableLookup(heap, @fieldParentPtr("header", a.asHeapHeader()), Value.inlineInt(@intCast(i)))
+            else
+                heap.retain(a);
             defer heap.release(ea);
-            const eb = if (b_arr) try array_mod.getAxis0Item(heap, b.asObj(), i) else heap.retain(b);
+            const eb = if (b_arr)
+                try array_mod.getAxis0Item(heap, b.asObj(), i)
+            else if (b_tbl)
+                try table_mod.tableLookup(heap, @fieldParentPtr("header", b.asHeapHeader()), Value.inlineInt(@intCast(i)))
+            else
+                heap.retain(b);
             defer heap.release(eb);
             out.slots[i] = try vm.callValue(base, &.{ ea, eb });
         }
@@ -820,6 +890,37 @@ fn evalEachPrior(vm: *Vm, base: Value, args: []const Value) KError!Value {
     const heap = vm.heap;
     if (args.len == 1) {
         const x = args[0];
+        if (table_mod.isDict(x)) {
+            const d: *const heap_mod.DictObj = @fieldParentPtr("header", x.asHeapHeader());
+            const res = try evalEachPrior(vm, base, &.{d.values});
+            defer heap.release(res);
+            return table_mod.makeDict(heap, d.keys, res);
+        }
+        if (table_mod.isTable(x)) {
+            const t: *const heap_mod.TableObj = @fieldParentPtr("header", x.asHeapHeader());
+            if (base.tag() == .builtin) {
+                const Ctx = struct { vm: *Vm, base: Value };
+                return table_mod.mapTableColumns(heap, t, Ctx{ .vm = vm, .base = base }, struct {
+                    fn f(c: Ctx, col: Value) KError!Value {
+                        return evalEachPrior(c.vm, c.base, &.{col});
+                    }
+                }.f);
+            }
+            const nrows = table_mod.tableRowCount(t);
+            const out = try table_mod.ValListBuilder.init(heap, nrows);
+            errdefer out.deinit();
+            if (nrows > 0) {
+                out.slots[0] = try table_mod.tableLookup(heap, t, Value.inlineInt(0));
+                for (1..nrows) |r| {
+                    const cur = try table_mod.tableLookup(heap, t, Value.inlineInt(@intCast(r)));
+                    defer heap.release(cur);
+                    const prev = try table_mod.tableLookup(heap, t, Value.inlineInt(@intCast(r - 1)));
+                    defer heap.release(prev);
+                    out.slots[r] = try vm.callValue(base, &.{ cur, prev });
+                }
+            }
+            return out.finishTighten();
+        }
         if (!isArray(x)) return heap.retain(x);
         const hdr = x.asObj();
         const len = array_mod.axis0Len(hdr);

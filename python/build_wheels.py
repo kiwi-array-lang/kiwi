@@ -165,13 +165,24 @@ def build_wheel(spec: dict[str, str | None], version: str, dist_dir: Path) -> Pa
         with zipfile.ZipFile(whl_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=9) as zf:
             for arcname, data, mode in entries:
                 zi = zipfile.ZipInfo(arcname, date_time=(2026, 12, 5, 0, 0, 0))
+                zi.create_system = 3  # UNIX (required for pip to restore +x bits on Linux/macOS)
                 zi.compress_type = zipfile.ZIP_DEFLATED
-                zi.external_attr = (mode & 0xFFFF) << 16
+                zi.external_attr = (0o100000 | (mode & 0o777)) << 16
                 zf.writestr(zi, data)
             zi_rec = zipfile.ZipInfo(f"{dist_info}/RECORD", date_time=(2026, 12, 5, 0, 0, 0))
+            zi_rec.create_system = 3
             zi_rec.compress_type = zipfile.ZIP_DEFLATED
-            zi_rec.external_attr = 0o644 << 16
+            zi_rec.external_attr = (0o100000 | 0o644) << 16
             zf.writestr(zi_rec, record_bytes)
+
+        # Verify bundled native CLI retains UNIX 0o100755 executable metadata inside the wheel ZIP.
+        with zipfile.ZipFile(whl_path, "r") as zf:
+            cli_info = zf.getinfo(f"{PKG_NAME}/_native/{cli_path.name}")
+            if cli_info.create_system != 3 or (cli_info.external_attr >> 16) != 0o100755:
+                raise RuntimeError(
+                    f"Unexpected ZIP permissions on {cli_info.filename}: "
+                    f"create_system={cli_info.create_system} mode={oct(cli_info.external_attr >> 16)}"
+                )
 
         print(f"Built {whl_path.name} ({whl_path.stat().st_size / 1024:.1f} KB)")
         return whl_path
