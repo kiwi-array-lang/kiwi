@@ -2304,6 +2304,28 @@ test "bounded 1-level AST fusion preserves exact K semantics, shadowing guards, 
     try acct.expectZeroLeaks();
 }
 
+test "direct group counts narrow at signed boundaries and preserve bucket order" {
+    const s = try Session.create(std.testing.allocator, .{ .max_workers = 4 });
+    defer s.destroy();
+    inline for (.{ 127, 128, 32767, 32768 }, .{ heap_mod.DType.i8, heap_mod.DType.i16, heap_mod.DType.i16, heap_mod.DType.i32 }) |count, dt| {
+        const expr = std.fmt.comptimePrint("k:({d}#0),!40000;.(#'=k)", .{count - 1});
+        const r = try s.eval(expr);
+        defer s.heap.release(r);
+        try std.testing.expectEqual(dt, r.asObj().dtype);
+        const dense: *DenseHeader = @fieldParentPtr("header", r.asObj());
+        const counts = dense.payloadConst(dt);
+        try std.testing.expectEqual(40000, counts.len);
+        try std.testing.expectEqual(count, counts[0]);
+        for (counts[1..]) |x| try std.testing.expectEqual(1, x);
+    }
+    const unique = try s.eval("k:40000!7919*!40000;d:#'=k;((!d)~k)&((.d)~40000#1)");
+    defer s.heap.release(unique);
+    try std.testing.expect(unique.isBool() and unique.asBool());
+    const ok = try s.eval("k:(8193#0),(!50000),41807#0;v:100000#1.0;d:=k;((#'=k)~(#'d))&((+/'v@=k)~(+/'v@d))");
+    defer s.heap.release(ok);
+    try std.testing.expect(ok.isBool() and ok.asBool());
+}
+
 test "Stage 1 query kernels: O(N) top-k, wordwise bit NOT, masked sum/dot, parallel & hash group-by match oracle with zero leaks" {
     const AccountingAllocator = @import("accounting_allocator.zig").AccountingAllocator;
     var acct = AccountingAllocator.init(std.testing.allocator);
@@ -2476,7 +2498,7 @@ test "optimized opcodes agree with materialized intermediates at mask and SIMD b
     }
 }
 
-fn prototypeOom(allocator: std.mem.Allocator, source: []const u8) !void {
+fn evalRenderOom(allocator: std.mem.Allocator, source: []const u8) !void {
     const s = try Session.create(allocator, .{});
     defer s.destroy();
     const text = try s.evalRender(allocator, source);
@@ -2487,7 +2509,7 @@ test "empty prototypes survive shape transforms and partial allocation failures"
     const alloc = std.testing.allocator;
     for ([_][]const u8{
         "0 3#(1;2 3)", "2 0#(1;2 3)", "2 3#(0 3#!0)", "*/0#,2 3", "=!0", "0 3#`a`b", "101b", "101B", "0x4142",
-    }) |source| try std.testing.checkAllAllocationFailures(alloc, prototypeOom, .{source});
+    }) |source| try std.testing.checkAllAllocationFailures(alloc, evalRenderOom, .{source});
 }
 
 test "zero extents preserve rank, dtype family and dimensions across views and scans" {
@@ -2639,5 +2661,26 @@ test "reverse dot agrees with materialized products at vector boundaries" {
             defer alloc.free(rendered);
             try std.testing.expectEqualStrings("1b", rendered);
         }
+    }
+}
+
+test "distinct preserves first occurrences and does not mutate shared input" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, evalRenderOom, .{@as([]const u8, "#?0.01*1025!!5000")});
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        "x:0.5+!5000;y:?x;y:y+1;x~0.5+!5000",
+        "x:0.5+!5000;(?((5000#0.5),x))~x",
+        "x:0.5+!5000;(?x,0.5)~x",
+        "x:0.5+!5000;(?|x)~|x",
+        "x:0.5+!5000;(?x,x)~x",
+        "x:0.01*64!!10000;(?x)~0.01*!64",
+        "x:0.01*1023!!10000;(?x)~0.01*!1023",
+        "x:0.01*1025!!10000;(?x)~0.01*!1025",
+        "x:0.01*!1535;(?((5000#0.0),x,x))~x",
+    }) |source| {
+        const result = try s.evalRender(std.testing.allocator, source);
+        defer std.testing.allocator.free(result);
+        try std.testing.expectEqualStrings("1b", result);
     }
 }

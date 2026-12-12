@@ -1168,7 +1168,7 @@ noinline fn groupDirectRange(
     wa: []Acc,
     wf: []u32,
 ) void {
-    const count = Acc == u64;
+    const count = Acc == u32;
     if ((comptime T != u32) and span <= 64) {
         var s0: [64]Acc = @splat(0);
         var s1: [64]Acc = @splat(0);
@@ -1226,6 +1226,11 @@ noinline fn groupDirectRange(
                 i += 1;
                 break;
             }
+        }
+    }
+    if (count) {
+        while (end - i >= 4) : (i += 4) {
+            inline for (0..4) |j| wa[@intCast(@as(i64, k_src[i + j]) - min_v)] += 1;
         }
     }
     while (i < end) : (i += 1) {
@@ -1423,6 +1428,39 @@ fn directLimit(comptime dt: DType, len: usize, fallback: usize) usize {
     return fallback;
 }
 
+// The caller obtains the bounds from a full scan and caps span at keys.len.
+// Require two windows' worth of diversity across eight evenly spaced windows.
+// Fold offsets into an 8 KiB bitmap. Collisions only favor hashing.
+fn preferDirectGroups(keys: anytype, low: i64, span: usize) bool {
+    if (span <= 4096) return true;
+    var bitmap: [1024]u64 = undefined;
+    const bits = bitmap[0..@min(bitmap.len, (span + 63) / 64)];
+    @memset(bits, 0);
+    const width: usize = @min(span / 16, 4096);
+    for (0..8) |i| {
+        const start = (keys.len - width) / 7 * i;
+        for (keys[start..][0..width]) |key| {
+            const slot: u16 = @truncate(@as(u64, @intCast(@as(i64, key) - low)));
+            bits[slot >> 6] |= @as(u64, 1) << @truncate(slot);
+        }
+    }
+    var occupied: usize = 0;
+    for (bits) |word| occupied += @popCount(word);
+    return occupied >= 2 * width;
+}
+
+test "group sampling handles duplicate runs and wide sparse keys" {
+    var keys: [131072]i32 = @splat(0);
+    for (keys[65536..], 0..) |*key, i| key.* = @intCast(i);
+    try std.testing.expect(preferDirectGroups(&keys, 0, 65536));
+    std.mem.reverse(i32, &keys);
+    try std.testing.expect(preferDirectGroups(&keys, 0, 65536));
+    for (&keys, 0..) |*key, i| key.* = if (i % 2 == 0) 0 else 65535;
+    try std.testing.expect(!preferDirectGroups(&keys, 0, 65536));
+    for (keys[0..4096], 0..) |*key, i| key.* = @intCast(i);
+    try std.testing.expect(!preferDirectGroups(&keys, 0, 65536));
+}
+
 fn groupNumeric(
     comptime Acc: type,
     comptime dt: DType,
@@ -1433,22 +1471,7 @@ fn groupNumeric(
     span: usize,
 ) KError!?Value {
     const heap = vm.heap;
-    // Reject low-diversity prefixes before reserving large worker tables.
-    // Fold offsets into an 8 KiB bitmap. Collisions only favor hashing.
-    // Bounds come from the full scan, never the sample.
-    if (span > 4096) {
-        var bitmap: [1024]u64 = undefined;
-        const bits = bitmap[0..@min(bitmap.len, (span + 63) / 64)];
-        @memset(bits, 0);
-        const sample = keys[0..@min(span / 4, 16384)];
-        for (sample) |key| {
-            const slot: u16 = @truncate(@as(u64, @intCast(@as(i64, key) - low)));
-            bits[slot >> 6] |= @as(u64, 1) << @truncate(slot);
-        }
-        var occupied: usize = 0;
-        for (bits) |word| occupied += @popCount(word);
-        if (occupied * 2 < sample.len) return null;
-    }
+    if (!preferDirectGroups(keys, low, span)) return null;
     const pool = if (keys.len >= kernels.parallel_min_len) vm.pool else null;
     const grain = morsel_mod.default_grain;
     // At most one slot per input row across all worker tables.
@@ -1492,21 +1515,39 @@ fn groupNumeric(
     const labels = try array_mod.initDense(heap, dt, n);
     defer heap.release(labels);
     const key_out = @as(*DenseHeader, @fieldParentPtr("header", labels.asObj())).payloadMut(dt);
-    const counts = if (Acc == u64) try heap.backing.alloc(i64, n) else {};
-    defer if (Acc == u64) heap.backing.free(counts);
-    const sums = if (Acc == f64) try heap.allocDense(.f64, n, null) else {};
-    const out = if (Acc == u64) counts else sums.payloadMut(.f64);
-    var seen: usize = 0;
-    for (keys, 0..) |key, row| {
-        const off: usize = @intCast(@as(i64, key) - low);
-        if (first[off] == row) {
-            key_out[seen] = key;
-            out[seen] = if (Acc == u64) @intCast(totals[off]) else totals[off];
-            seen += 1;
-            if (seen == n) break;
-        }
+    // With no duplicates the input already gives the group order.
+    if (Acc == u32 and n == keys.len) {
+        @memcpy(key_out, keys);
+        const ones = try heap.allocDense(.i8, n, null);
+        defer heap.release(Value.obj(&ones.header));
+        @memset(ones.payloadMut(.i8), 1);
+        return Value.obj(&(try heap.allocDict(labels, Value.obj(&ones.header))).header);
     }
-    const result = if (Acc == u64) try packTightInts(heap, counts) else Value.obj(&sums.header);
+    // Counts fit in u32 because the input length does. Choose the narrowest
+    // signed result before gathering, avoiding an intermediate i64 vector.
+    const out_dt: DType = if (Acc == f64) .f64 else blk: {
+        const max = std.mem.max(u32, totals[0..span]);
+        break :blk if (max <= 127) .i8 else if (max <= 32767) .i16 else if (max <= 2147483647) .i32 else .i64;
+    };
+    const result = try array_mod.initDense(heap, out_dt, n);
+    const dst: *DenseHeader = @fieldParentPtr("header", result.asObj());
+    switch (out_dt) {
+        inline .i8, .i16, .i32, .i64, .f64 => |t| {
+            if ((t == .f64) != (Acc == f64)) unreachable;
+            const out = dst.payloadMut(t);
+            var seen: usize = 0;
+            for (keys, 0..) |key, row| {
+                const off: usize = @intCast(@as(i64, key) - low);
+                if (first[off] == row) {
+                    key_out[seen] = key;
+                    out[seen] = if (Acc == u32) @intCast(totals[off]) else totals[off];
+                    seen += 1;
+                    if (seen == n) break;
+                }
+            }
+        },
+        else => unreachable,
+    }
     defer heap.release(result);
     return Value.obj(&(try heap.allocDict(labels, result)).header);
 }
@@ -1532,7 +1573,7 @@ fn groupCountDirect(
 
     if (comptime morsel_mod.supported and (dt == .i32 or dt == .i64)) {
         if (src.len >= 4096 and src.len <= std.math.maxInt(u32))
-            return try groupNumeric(u64, dt, vm, src, &.{}, min_v, span);
+            return try groupNumeric(u32, dt, vm, src, &.{}, min_v, span);
     }
     return try groupCountDirectSerial(heap, hdr, min_v, span, src.len);
 }
@@ -1545,9 +1586,13 @@ noinline fn buildTypedKeysFromIndices(heap: *Heap, kh: *const ObjHeader, first_i
     const src_bytes = kd.rawBytesConst() + heap_mod.dense_payload_offset;
     const out = try array_mod.initDense(heap, dt, n);
     const dst_bytes = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).rawBytes() + heap_mod.dense_payload_offset;
-    for (first_indices, 0..) |fi, i| {
-        const off = @as(usize, fi) * eb;
-        @memcpy(dst_bytes[i * eb .. (i + 1) * eb], src_bytes[off .. off + eb]);
+    // Dispatch by storage width once so each gather is a fixed-size copy.
+    switch (eb) {
+        inline 1, 2, 4, 8 => |width| for (first_indices, 0..) |fi, i| {
+            const off = @as(usize, fi) * width;
+            @memcpy(dst_bytes[i * width ..][0..width], src_bytes[off..][0..width]);
+        },
+        else => unreachable,
     }
     return out;
 }
@@ -2138,13 +2183,35 @@ fn monadUnique(heap: *Heap, rhs: Value) KError!Value {
     return table_mod.tightenList(heap, out);
 }
 
-noinline fn uniqueHash(heap: *Heap, dense: *const DenseHeader) KError!Value {
-    const map = try kernels.KeyIndex.init(heap.backing, dense, .rows);
-    defer map.deinit(heap.backing);
+noinline fn uniqueHash(heap: *Heap, dense: *DenseHeader) KError!Value {
     var kept: std.ArrayListUnmanaged(u32) = .empty;
     defer kept.deinit(heap.backing);
-    for (0..dense.len) |i| {
-        if (map.firstRow(i) == i) try kept.append(heap.backing, @intCast(i));
+    var pos: usize = 0;
+    // Keep repeated keys in a small direct table. Switch on the first
+    // collision, before a long input can pay for repeated probe chains.
+    if (dense.len > 4096) {
+        const small = try kernels.KeyIndex.init(heap.backing, dense, .groups);
+        defer small.deinit(heap.backing);
+        while (pos < dense.len) : (pos += 1) {
+            const row = small.directRow(pos) orelse break;
+            if (row == pos) try kept.append(heap.backing, row);
+        }
+        if (pos == dense.len) return buildTypedKeysFromIndices(heap, &dense.header, kept.items);
+    }
+    const map = try kernels.KeyIndex.init(heap.backing, dense, .rows);
+    defer map.deinit(heap.backing);
+    // Replay only first occurrences. A long constant prefix is read once.
+    for (kept.items) |row| _ = map.firstRow(row);
+    if (pos == kept.items.len) {
+        // Keep an implicit identity permutation until the first duplicate.
+        while (pos < dense.len and map.firstRow(pos) == pos) : (pos += 1) {}
+        if (pos == dense.len) return heap.retain(Value.obj(&dense.header));
+        try kept.ensureTotalCapacity(heap.backing, pos);
+        for (kept.items.len..pos) |j| kept.appendAssumeCapacity(@intCast(j));
+        pos += 1;
+    }
+    for (pos..dense.len) |j| {
+        if (map.firstRow(j) == j) try kept.append(heap.backing, @intCast(j));
     }
     return buildTypedKeysFromIndices(heap, &dense.header, kept.items);
 }
@@ -6415,7 +6482,7 @@ test "direct aggregation preserves first positions across ranges and absent slot
         for ([_]usize{ 1, 2 }) |stride| {
             var first: [257]u32 = @splat(unseen);
             var sums: [257]f64 = @splat(0);
-            var counts: [257]u64 = @splat(0);
+            var counts: [257]u32 = @splat(0);
             for (&keys, &values, 0..) |*k, *v, i| {
                 const off = (i * 37 * stride) % span;
                 k.* = @as(i32, @intCast(off)) - 13;
@@ -6424,13 +6491,13 @@ test "direct aggregation preserves first positions across ranges and absent slot
                 sums[off] += v.*;
                 counts[off] += 1;
             }
-            inline for (.{ u64, f64 }) |Acc| {
+            inline for (.{ u32, f64 }) |Acc| {
                 var wf: [257]u32 = @splat(unseen);
                 var wa: [257]Acc = @splat(0);
                 for ([_]usize{ 0, 259 }, [_]usize{ 259, 513 }) |start, end|
-                    groupDirectRange(Acc, i32, &keys, if (Acc == u64) &.{} else &values, -13, span, start, end, &wa, &wf);
+                    groupDirectRange(Acc, i32, &keys, if (Acc == u32) &.{} else &values, -13, span, start, end, &wa, &wf);
                 try std.testing.expectEqualSlices(u32, &first, &wf);
-                try std.testing.expectEqualSlices(Acc, if (Acc == u64) &counts else &sums, &wa);
+                try std.testing.expectEqualSlices(Acc, if (Acc == u32) &counts else &sums, &wa);
             }
         }
     }

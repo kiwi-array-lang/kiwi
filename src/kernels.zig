@@ -485,11 +485,18 @@ pub fn simdFloatBinary(comptime T: type, comptime op: BinaryOp, a: []const T, b:
     }
 }
 
+// Use full-width masks on AVX-512 without changing reduction order.
+inline fn compareLanes(comptime T: type) usize {
+    if (comptime builtin.cpu.arch == .x86_64 and std.Target.x86.featureSetHas(builtin.cpu.features, .avx512f) and
+        std.Target.x86.featureSetHas(builtin.cpu.features, .avx512bw)) return 64 / @sizeOf(T);
+    return simdLanes(T);
+}
+
 /// Packs `count <= 64` comparison results into a single `u64` bitmask word using Zig `@Vector`.
 pub fn simdCompareWord(comptime T: type, comptime op: CompareOp, a: []const T, b: []const T) u64 {
     std.debug.assert(a.len == b.len and a.len <= 64);
     const n = a.len;
-    const lanes = simdLanes(T);
+    const lanes = compareLanes(T);
     const Vec = @Vector(lanes, T);
     const MaskInt = @Int(.unsigned, lanes);
 
@@ -899,17 +906,19 @@ fn simdIntBinaryScalarChecked(
     }
 
     if (comptime op == .mul and T == i32) {
-        const WVec = @Vector(lanes, i64);
-        const wsc: WVec = @splat(@as(i64, sc));
-        const lo: WVec = @splat(std.math.minInt(i32));
-        const hi: WVec = @splat(std.math.maxInt(i32));
+        // A fixed multiplier is monotone in either direction. Testing both
+        // endpoints proves the whole chunk fits, including negative scales.
+        // The caller discards failed chunks and stages aliased writes.
+        var low: Vec = @splat(0);
+        var high: Vec = @splat(0);
         while (i + lanes <= n) : (i += lanes) {
-            const va: WVec = @intCast(@as(Vec, a[i..][0..lanes].*));
-            const prod = va * wsc;
-            if (@reduce(.Or, (prod < lo) | (prod > hi))) return false;
-            const narrow: Vec = @intCast(prod);
-            dst[i..][0..lanes].* = narrow;
+            const va: Vec = a[i..][0..lanes].*;
+            low = @min(low, va);
+            high = @max(high, va);
+            dst[i..][0..lanes].* = va *% vsc;
         }
+        if (@mulWithOverflow(@reduce(.Min, low), sc)[1] != 0 or
+            @mulWithOverflow(@reduce(.Max, high), sc)[1] != 0) return false;
         while (i < n) : (i += 1) {
             const r = @mulWithOverflow(a[i], sc);
             if (r[1] != 0) return false;
@@ -983,7 +992,7 @@ pub fn simdCompareScalarWord(comptime T: type, comptime op: CompareOp, a: []cons
     std.debug.assert(a.len <= 64);
     const n = a.len;
     // Pack a full 16 comparison bits per iteration on ARM64.
-    const lanes = if (builtin.cpu.arch == .aarch64) @max(16, simdLanes(T)) else simdLanes(T);
+    const lanes = if (builtin.cpu.arch == .aarch64) @max(16, simdLanes(T)) else compareLanes(T);
     const Vec = @Vector(lanes, T);
     const vsc: Vec = @splat(sc);
     const MaskInt = @Int(.unsigned, lanes);
@@ -3516,9 +3525,24 @@ pub const KeyIndex = struct {
 
     // Hash the high product bits so integral floats with identical low
     // words distribute across the table too.
+    inline fn home(self: KeyIndex, key: u64) usize {
+        return @intCast((key *% 0x9E3779B97F4A7C15) >> self.shift);
+    }
+
+    // Only for a fresh direct table. On collision the caller must switch
+    // to the full index and retry this row.
+    pub inline fn directRow(self: KeyIndex, i: usize) ?u32 {
+        const key = readKey(self.data, self.dtype, i);
+        const slot = &self.slots[self.home(key)];
+        if (slot.* == empty) {
+            slot.* = @intCast(i);
+        } else if (readKey(self.data, self.dtype, slot.*) != key) return null;
+        return slot.*;
+    }
+
     inline fn probe(self: KeyIndex, key: u64, first: ?[]const u32) *u32 {
         const mask = self.slots.len - 1;
-        var slot: usize = @intCast((key *% 0x9E3779B97F4A7C15) >> self.shift);
+        var slot = self.home(key);
         while (true) : (slot = (slot + 1) & mask) {
             const id = self.slots[slot];
             if (id == empty or readKey(self.data, self.dtype, if (first) |rows| rows[id] else id) == key)
@@ -5065,5 +5089,26 @@ test "range scan widens once when the last prefix exceeds i32" {
         const last = try array_mod.getElement(&heap, scan.asObj(), n - 1);
         defer heap.release(last);
         try std.testing.expectEqual(if (n == 65536) @as(i64, 2147450880) else @as(i64, 2147516416), last.asInt());
+    }
+}
+
+test "scalar i32 products fit exactly when both extrema fit" {
+    const lo = std.math.minInt(i32);
+    const hi = std.math.maxInt(i32);
+    var src: [257]i32 = undefined;
+    var dst: [257]i32 = undefined;
+    for ([_]i32{ lo, -2, -1, 0, 1, 2, hi }) |scale| {
+        for ([_]i32{ lo, lo + 1, lo / 2 - 1, lo / 2, -1, 0, 1, hi >> 1, (hi >> 1) + 1, hi }) |edge| {
+            for ([_]usize{ 0, 127, 255, 256 }) |index| {
+                @memset(&src, 1);
+                src[index] = edge;
+                const product = @as(i64, edge) * scale;
+                const ok = simdIntBinaryScalarChecked(i32, .mul, &src, scale, false, &dst);
+                try std.testing.expectEqual(product >= lo and product <= hi, ok);
+                if (ok) for (src, dst) |x, y| {
+                    try std.testing.expectEqual(@as(i64, x) * scale, @as(i64, y));
+                };
+            }
+        }
     }
 }
