@@ -1,0 +1,22 @@
+usage: kiwi [-e EXPR]... [--workers N|auto] [--gpu|--device cpu|gpu|auto] [FILE]
+       -h --help    -V --version                REPL:  \h help   \\ quit
+
+   monad     dyad           monad     dyad             adverbs
++  flip      add         !  enum/key  mod/dict      '  each         f'x
+-  negate    subtract    ,  enlist    join         ':  each prior   -':x
+*  first     multiply    #  count     take/shape    /  over         +/x
+%  sqrt      divide      _  floor     drop/cut      \  scan         +\x
+&  where     min/and     ^  null?     fill/except  /:  each right   x,/:y
+|  reverse   max/or      $  string    cast         \:  each left    x,\:y
+<  grade up  less        ?  unique    find
+>  grade dn  greater     @  type      index/apply      right to left
+=  group     equal       .  value     apply list       2*3+4       14
+~  not       match       :  identity  right            (2*3)+4     10
+
+x:3 1 3 2      assign      !4           0 1 2 3    x@<x        sort
+(1;2 3)        list        x[0]         first      x@&x>1      filter
+`a`b!4 9       dict        x[-1]        last       #'=x        counts
++`a`b!(x;!4)   table       x@-1         0N         (+/x)%#x    mean
+{[a;b]a+b}     function    x?9          0N         +\x         running sum
++[2;]          projection  $[c;t;f]     if         -':x        deltas
+#'(1 2;3 4 5)  2 3         @[x;1;+;10]  amend      0N  int null   0n  float null

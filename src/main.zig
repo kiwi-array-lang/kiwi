@@ -3,6 +3,7 @@ pub const kiwi_locations = @import("kiwi_options").locations;
 const builtin = @import("builtin");
 const kiwi = @import("kiwi");
 const version = @import("version.zig");
+const refcard = @embedFile("refcard.txt");
 
 pub const panic = if (builtin.mode == .debug)
     std.debug.FullPanic(std.debug.defaultPanic)
@@ -107,7 +108,7 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
             writeLineFd(std.c.STDOUT_FILENO, version.string);
             return;
         } else if (std.mem.eql(u8, a, "-h") or std.mem.eql(u8, a, "--help")) {
-            writeAllFd(std.c.STDOUT_FILENO, "usage: kiwi [-e EXPR]... [--workers N] [--gpu|--device cpu|gpu|auto] [--version] [FILE]\n");
+            writeAllFd(std.c.STDOUT_FILENO, refcard);
             return;
         } else if (a.len > 0 and a[0] != '-') {
             script_path = a;
@@ -188,6 +189,10 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
         }
         if (!got_any) break;
 
+        if (std.mem.eql(u8, std.mem.trim(u8, line_buf.items, " \t\r\n"), "\\h")) {
+            writeAllFd(std.c.STDOUT_FILENO, refcard);
+            continue;
+        }
         switch (try kiwi.repl_eval.evalLine(alloc, session, line_buf.items)) {
             .empty => {},
             .quit => break,

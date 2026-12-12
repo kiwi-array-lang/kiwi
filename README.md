@@ -34,12 +34,15 @@ Try Kiwi in the browser at [kiwilang.com/repl](https://kiwilang.com/repl/).
 With the CLI installed:
 
 ```sh
+kiwi --help
 kiwi
 kiwi -e "+/!100"
 kiwi path/to/file.k
 ```
 
-Running `kiwi` without arguments starts the local REPL.
+Running `kiwi` without arguments starts the local REPL. Enter `\h` on a
+line by itself to display the [ASCII reference card](src/refcard.txt).
+Enter `\\` to quit. The same card prints with `kiwi -h` or `kiwi --help`.
 
 ## Jupyter & VS Code
 
