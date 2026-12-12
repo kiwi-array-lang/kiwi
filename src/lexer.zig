@@ -150,10 +150,17 @@ inline fn isHexDigit(c: u8) bool {
 }
 
 pub fn tokenize(allocator: std.mem.Allocator, src: []const u8) KError![]Token {
+    return tokenizeLocated(allocator, src, null);
+}
+
+pub fn tokenizeLocated(allocator: std.mem.Allocator, src: []const u8, failure: ?*u32) KError![]Token {
     var tokens: std.ArrayListUnmanaged(Token) = .empty;
     errdefer tokens.deinit(allocator);
 
     var i: usize = 0;
+    errdefer if (failure) |offset| {
+        offset.* = @intCast(i);
+    };
     const n = src.len;
     var at_line_start = true;
     var prev_kind: TokenKind = .eof;

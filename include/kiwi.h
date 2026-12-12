@@ -152,6 +152,12 @@ kiwi_status_t kiwi_export_arrow(kiwi_t* s, const char* name, size_t name_len,
                                 struct ArrowArray* out_array);
 
 /* Diagnostics & stateless syntax highlighting */
+/* Returns 1 for a located evaluation failure. Lines and UTF-8 byte columns start at 1. */
+int kiwi_error_location(kiwi_t* s, uint32_t* line, uint32_t* column);
+/* A caller-chosen source ID follows functions into later evaluations.
+ * Zero means untagged or unavailable. No source registry is retained. */
+kiwi_status_t kiwi_eval_tagged(kiwi_t* s, const char* src, size_t src_len, kiwi_result_t* out, uint32_t source_id);
+uint32_t kiwi_error_source_id(kiwi_t* s);
 const char*   kiwi_status_name(kiwi_status_t status);
 const char*   kiwi_runtime_info(kiwi_t* s, size_t* out_len);
 size_t        kiwi_tokenize(const char* src, size_t src_len,

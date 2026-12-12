@@ -49,6 +49,9 @@ const CallFrame = struct {
 };
 
 pub const Vm = struct {
+    location: if (ast_mod.locations) ?compile_mod.Location else void = if (ast_mod.locations) null else {},
+    input: if (ast_mod.locations) []const u8 else void = if (ast_mod.locations) &.{} else {},
+
     allocator: std.mem.Allocator,
     heap: *Heap,
     symbols: *SymbolTable,
@@ -59,8 +62,6 @@ pub const Vm = struct {
     default_math_fns: [6]?*const anyopaque = @splat(null),
     default_gb_fn: ?*const anyopaque = null,
     globals: std.ArrayListUnmanaged(Value) = .empty,
-    /// Keeps compiled chunks that define child closures alive across REPL turns.
-    retained_codes: std.ArrayListUnmanaged(*Code) = .empty,
     max_steps: u64 = 0, // 0 = unlimited
     steps: u64 = 0,
 
@@ -69,6 +70,9 @@ pub const Vm = struct {
     reg_top: usize = 0,
     call_depth: usize = 0,
 
+    pub fn errorLocation(self: *const Vm) ?compile_mod.Location {
+        return if (ast_mod.locations) self.location else null;
+    }
     pub fn init(allocator: std.mem.Allocator, heap: *Heap, symbols: *SymbolTable) KError!Vm {
         const regs = try allocator.alloc(Value, max_reg_stack);
         @memset(regs, Value.nil());
@@ -87,11 +91,6 @@ pub const Vm = struct {
         self.globals.deinit(self.allocator);
         for (self.regs) |r| self.heap.release(r);
         self.allocator.free(self.regs);
-        for (self.retained_codes.items) |c| {
-            c.deinit(self.allocator, self.heap);
-            self.allocator.destroy(c);
-        }
-        self.retained_codes.deinit(self.allocator);
         if (self.gpu) |g| {
             g.deinit();
             self.gpu = null;
@@ -139,16 +138,22 @@ pub const Vm = struct {
     }
 
     pub fn evalSource(self: *Vm, src: []const u8) KError!Value {
-        const code = try compile_mod.compileSource(self.allocator, self.heap, self.symbols, src);
-        var keep = false;
-        defer if (!keep) {
-            code.deinit(self.allocator, self.heap);
-            self.allocator.destroy(code);
-        };
-        if (code.children.len > 0) {
-            try self.retained_codes.append(self.allocator, code);
-            keep = true;
+        return self.evalTagged(src, 0);
+    }
+
+    pub fn evalTagged(self: *Vm, src: []const u8, source_id: u32) KError!Value {
+        const saved = self.input;
+        if (ast_mod.locations) {
+            self.location = null;
+            self.input = src;
         }
+        defer self.input = saved;
+        var pos: u32 = std.math.maxInt(u32);
+        const code = compile_mod.compileLocated(self.allocator, self.heap, self.symbols, src, if (ast_mod.locations) &pos else null, if (ast_mod.locations) source_id else 0) catch |err| {
+            if (ast_mod.locations and pos <= src.len) self.location = compile_mod.Location.advance(.{ .source_id = source_id }, src[0..pos]);
+            return err;
+        };
+        defer code.release(self.heap);
         self.steps = 0;
         return self.runCode(code, &.{}, &.{});
     }
@@ -158,6 +163,14 @@ pub const Vm = struct {
     /// Returns an owned `Value` (caller must `heap.release`).
     pub fn runCode(self: *Vm, init_code: *const Code, init_args: []const Value, init_upvalues: []const Value) KError!Value {
         return self.runCodeOpts(init_code, init_args, init_upvalues, false);
+    }
+
+    noinline fn recordFailure(self: *Vm, code: *const Code, pc: usize) void {
+        if (self.location == null and pc < code.instructions.len) {
+            const src = if (code.source.len == 0) self.input else code.source;
+            const relative = code.instructions.items(.offset)[pc] -% code.source_start;
+            if (relative <= src.len) self.location = code.origin.advance(src[0..relative]);
+        }
     }
 
     fn runCodeOpts(self: *Vm, init_code: *const Code, init_args: []const Value, init_upvalues: []const Value, move_arg0: bool) KError!Value {
@@ -201,7 +214,7 @@ pub const Vm = struct {
             }
         }
 
-        var insts = code.code;
+        var insts = code.instructions.items(.inst);
         if (insts.len == 0) {
             for (frame) |*slot| {
                 if (slot.isHeap()) self.heap.release(slot.*);
@@ -213,6 +226,8 @@ pub const Vm = struct {
         }
 
         var pc: usize = 0;
+        // Resolve only the innermost failing instruction, before releasing frames.
+        errdefer if (ast_mod.locations) self.recordFailure(code, pc);
 
         // Labeled-switch threaded dispatch loop
         @setEvalBranchQuota(4000);
@@ -364,41 +379,23 @@ pub const Vm = struct {
                 try self.tick();
                 continue :dispatch insts[pc].op;
             },
-            .fast_group_sum => {
+            .fast_group_sum, .fast_group_min, .fast_group_max => {
                 const inst = insts[pc];
-                const res = try self.evalFastGroupAgg(.sum, frame[inst.a], frame[inst.b]);
+                const op: verbs_mod.GroupAggOp = switch (inst.op) {
+                    .fast_group_sum => .sum,
+                    .fast_group_min => .min,
+                    .fast_group_max => .max,
+                    else => unreachable,
+                };
+                const res = try self.evalFastGroupAgg(op, frame[inst.a], frame[inst.b]);
                 self.writeReg(frame, inst.dst, res);
                 pc += 1;
                 try self.tick();
                 continue :dispatch insts[pc].op;
             },
-            .fast_group_min => {
+            .fast_topk_asc, .fast_topk_desc => {
                 const inst = insts[pc];
-                const res = try self.evalFastGroupAgg(.min, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .fast_group_max => {
-                const inst = insts[pc];
-                const res = try self.evalFastGroupAgg(.max, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .fast_topk_asc => {
-                const inst = insts[pc];
-                const res = try self.evalFastTopK(frame[inst.a], frame[inst.b], true);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .fast_topk_desc => {
-                const inst = insts[pc];
-                const res = try self.evalFastTopK(frame[inst.a], frame[inst.b], false);
+                const res = try self.evalFastTopK(frame[inst.a], frame[inst.b], inst.op == .fast_topk_asc);
                 self.writeReg(frame, inst.dst, res);
                 pc += 1;
                 try self.tick();
@@ -439,14 +436,7 @@ pub const Vm = struct {
                 const inst = insts[pc];
                 const inputs = frame[inst.a .. inst.a + 3];
                 const res = try self.evalFastWhereProject(inputs[0], inputs[1], inputs[2]);
-                const old_dst = frame[inst.dst];
-                frame[inst.dst] = Value.nil();
-                for (inputs) |*slot| {
-                    if (slot.isHeap()) self.heap.release(slot.*);
-                    slot.* = Value.nil();
-                }
-                if (old_dst.isHeap()) self.heap.release(old_dst);
-                frame[inst.dst] = res;
+                self.finishInputs(frame, inst.dst, inputs, res);
                 pc += 1;
                 try self.tick();
                 continue :dispatch insts[pc].op;
@@ -455,14 +445,7 @@ pub const Vm = struct {
                 const inst = insts[pc];
                 const inputs = frame[inst.a .. inst.a + 3];
                 const res = try self.evalFastWhereProjectSum(inputs[0], inputs[1], inputs[2]);
-                const old_dst = frame[inst.dst];
-                frame[inst.dst] = Value.nil();
-                for (inputs) |*slot| {
-                    if (slot.isHeap()) self.heap.release(slot.*);
-                    slot.* = Value.nil();
-                }
-                if (old_dst.isHeap()) self.heap.release(old_dst);
-                frame[inst.dst] = res;
+                self.finishInputs(frame, inst.dst, inputs, res);
                 pc += 1;
                 try self.tick();
                 continue :dispatch insts[pc].op;
@@ -471,14 +454,7 @@ pub const Vm = struct {
                 const inst = insts[pc];
                 const inputs = frame[inst.a .. inst.a + 5];
                 const res = try self.evalFastMaskedGb(inputs[0], inputs[1..5]);
-                const old_dst = frame[inst.dst];
-                frame[inst.dst] = Value.nil();
-                for (inputs) |*slot| {
-                    if (slot.isHeap()) self.heap.release(slot.*);
-                    slot.* = Value.nil();
-                }
-                if (old_dst.isHeap()) self.heap.release(old_dst);
-                frame[inst.dst] = res;
+                self.finishInputs(frame, inst.dst, inputs, res);
                 pc += 1;
                 try self.tick();
                 continue :dispatch insts[pc].op;
@@ -488,14 +464,7 @@ pub const Vm = struct {
                 const plan = &code.fused_plans[inst.b];
                 const inputs = frame[inst.a .. inst.a + plan.num_inputs];
                 const res = try @call(.never_inline, Vm.evalFastFused, .{ self, plan, inputs });
-                const old_dst = frame[inst.dst];
-                frame[inst.dst] = Value.nil();
-                for (inputs) |*slot| {
-                    if (slot.isHeap()) self.heap.release(slot.*);
-                    slot.* = Value.nil();
-                }
-                if (old_dst.isHeap()) self.heap.release(old_dst);
-                frame[inst.dst] = res;
+                self.finishInputs(frame, inst.dst, inputs, res);
                 pc += 1;
                 try self.tick();
                 continue :dispatch insts[pc].op;
@@ -530,7 +499,7 @@ pub const Vm = struct {
                     const clos: *ClosureObj = @fieldParentPtr("header", callee.asHeapHeader());
                     if (clos.payload == .bytecode) {
                         const bc = clos.payload.bytecode;
-                        const target: *const Code = @ptrCast(@alignCast(bc.code));
+                        const target: *const Code = bc.code;
                         const arity_ok = (argc == target.arity) or (argc == 1 and target.arity == 0);
                         if (arity_ok) {
                             var has_hole = false;
@@ -566,7 +535,7 @@ pub const Vm = struct {
                                 base = new_base;
                                 needed = new_needed;
                                 frame = new_frame;
-                                insts = target.code;
+                                insts = target.instructions.items(.inst);
                                 pc = 0;
                                 continue :dispatch insts[0].op;
                             }
@@ -607,7 +576,7 @@ pub const Vm = struct {
                 base = caller.base;
                 needed = caller.needed;
                 frame = self.regs[base .. base + needed];
-                insts = code.code;
+                insts = code.instructions.items(.inst);
                 pc = caller.pc;
                 self.writeReg(frame, caller.ret_dst, ret_val);
                 continue :dispatch insts[pc].op;
@@ -876,6 +845,16 @@ pub const Vm = struct {
         return self.heap.retain(frame[idx]);
     }
 
+    // A fused operation consumes the entire input window. Clear it before
+    // writing the result because the destination can alias an input.
+    fn finishInputs(self: *Vm, frame: []Value, dst: u8, inputs: []Value, res: Value) void {
+        for (inputs) |*slot| {
+            if (slot.isHeap()) self.heap.release(slot.*);
+            slot.* = Value.nil();
+        }
+        self.writeReg(frame, dst, res);
+    }
+
     inline fn writeReg(self: *Vm, frame: []Value, idx: u8, val: Value) void {
         if (frame[idx].isHeap()) self.heap.release(frame[idx]);
         frame[idx] = val;
@@ -899,7 +878,7 @@ pub const Vm = struct {
             const clos: *ClosureObj = @fieldParentPtr("header", callee.asHeapHeader());
             if (clos.payload == .bytecode) {
                 const bc = clos.payload.bytecode;
-                const target: *const Code = @ptrCast(@alignCast(bc.code));
+                const target: *const Code = bc.code;
                 if (target.arity == 1) {
                     self.tick() catch |err| {
                         if (owned_arg.isHeap()) self.heap.release(owned_arg);
@@ -941,7 +920,7 @@ pub const Vm = struct {
                 const clos: *ClosureObj = @fieldParentPtr("header", callee.asHeapHeader());
                 switch (clos.payload) {
                     .bytecode => |bc| {
-                        const target: *const Code = @ptrCast(@alignCast(bc.code));
+                        const target: *const Code = bc.code;
                         if (args.len == 0 and target.arity <= 1) {
                             return self.runCode(target, &.{}, bc.upvalues);
                         }
@@ -1061,6 +1040,7 @@ pub const Vm = struct {
                             return Value.float(blas_mod.dot(f64, la, rb));
                         }
                     }
+                    if (kernels.reversedDot(.f64, lh, rh)) |v| return v;
                 }
                 if (lh.dtype == .f32 and rh.dtype == .f32) {
                     const use_gpu_dot = (comptime gpu_mod.is_gpu_host) and
@@ -1074,6 +1054,7 @@ pub const Vm = struct {
                                 return Value.float(@floatCast(blas_mod.dot(f32, la, rb)));
                             }
                         }
+                        if (kernels.reversedDot(.f32, lh, rh)) |v| return v;
                     }
                 }
                 // Zero-intermediate exact SIMD i32 dot product:
@@ -1341,7 +1322,7 @@ pub const Vm = struct {
         return clos.payload == .native and clos.payload.native.fn_ptr == expected;
     }
 
-    fn evalFastFused(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []const Value) KError!Value {
+    fn evalFastFused(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []Value) KError!Value {
         if (plan.is_bool_pred) {
             if (try fusion_mod.execCpuPredFused(self.heap, self.pool, plan, inputs)) |pv| {
                 return pv;
@@ -1405,10 +1386,10 @@ pub const Vm = struct {
         return fusion_mod.execCpuFusedOpts(self.heap, self.pool, plan, &info, true);
     }
 
-    fn evalFusedFallbackNode(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []const Value, ni: u8) KError!Value {
+    fn evalFusedFallbackNode(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []Value, ni: u8) KError!Value {
         const node = plan.nodes[ni];
         switch (node.op) {
-            .input => return self.heap.retain(inputs[node.a]),
+            .input => return self.readReg(inputs, node.a, plan.last_input_node[node.a] == ni),
             .const_f64 => {
                 const ci: u4 = @intCast(node.a);
                 const c = plan.consts[node.a];
@@ -1439,7 +1420,9 @@ pub const Vm = struct {
                     .cmp_eq => .eq,
                     else => unreachable,
                 };
-                return self.evalDyad(verb, lhs, rhs);
+                // Both child results are consumed here. Aliased inputs stay shared,
+                // so only unique temporaries can be reused by arithmetic kernels.
+                return verbs_mod.evalDyadReuse(self, verb, lhs, rhs, true, true);
             },
             .neg => {
                 const rhs = try self.evalFusedFallbackNode(plan, inputs, node.a);
@@ -1470,7 +1453,7 @@ pub const Vm = struct {
         }
     }
 
-    fn evalFusedFallback(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []const Value) KError!Value {
+    fn evalFusedFallback(self: *Vm, plan: *const fusion_mod.FusedPlan, inputs: []Value) KError!Value {
         const root_val = try self.evalFusedFallbackNode(plan, inputs, plan.node_count - 1);
         if (plan.reduce == .none) {
             if (plan.out_dtype == .f16 or plan.out_dtype == .bf16) {

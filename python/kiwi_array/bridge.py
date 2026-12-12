@@ -341,6 +341,10 @@ class EvalResult:
     text: Optional[str]
     display_mime: Optional[str] = None
     display_data: Optional[str] = None
+    # One-based coordinates in the defining input, including leading space.
+    line: Optional[int] = None
+    byte_column: Optional[int] = None
+    source_id: Optional[int] = None
 
     def _repr_html_(self) -> Optional[str]:
         if self.display_mime == "text/html" and self.display_data:
@@ -519,6 +523,15 @@ def _load_cdll(lib_path: Path) -> ctypes.CDLL:
         ctypes.POINTER(_CKiwiResult),
     ]
     lib.kiwi_eval.restype = ctypes.c_int
+    if hasattr(lib, "kiwi_eval_tagged"):
+        lib.kiwi_eval_tagged.argtypes = [*lib.kiwi_eval.argtypes, ctypes.c_uint32]
+        lib.kiwi_eval_tagged.restype = ctypes.c_int
+        lib.kiwi_error_source_id.argtypes = [ctypes.c_void_p]
+        lib.kiwi_error_source_id.restype = ctypes.c_uint32
+    if hasattr(lib, "kiwi_error_location"):
+        coord = ctypes.POINTER(ctypes.c_uint32)
+        lib.kiwi_error_location.argtypes = [ctypes.c_void_p, coord, coord]
+        lib.kiwi_error_location.restype = ctypes.c_int
     lib.kiwi_set_array.argtypes = [
         ctypes.c_void_p,
         ctypes.c_char_p,
@@ -820,10 +833,22 @@ class Session:
         ptr = self._lib.kiwi_runtime_info(self._require_handle(), ctypes.byref(length))
         return ptr.decode("utf-8", errors="replace") if ptr else ""
 
-    def eval(self, source: str) -> EvalResult:
+    @property
+    def supports_source_ids(self) -> bool:
+        return hasattr(self._lib, "kiwi_eval_tagged")
+
+    def eval(self, source: str, *, source_id: int = 0) -> EvalResult:
+        """Optionally tag this input with a nonzero uint32 for later errors."""
+        if not isinstance(source_id, int) or not 0 <= source_id <= 0xFFFFFFFF:
+            raise ValueError("source_id must be an unsigned 32-bit integer")
         raw = source.encode("utf-8")
         out = _CKiwiResult()
-        rc = self._lib.kiwi_eval(self._require_handle(), raw, len(raw), ctypes.byref(out))
+        if source_id:
+            if not self.supports_source_ids:
+                raise BridgeError("This Kiwi bridge lacks source ID support")
+            rc = self._lib.kiwi_eval_tagged(self._require_handle(), raw, len(raw), ctypes.byref(out), source_id)
+        else:
+            rc = self._lib.kiwi_eval(self._require_handle(), raw, len(raw), ctypes.byref(out))
         status = STATUS_NAMES.get(rc, "error")
         text: Optional[str] = None
         if out.echoed and out.text:
@@ -833,7 +858,15 @@ class Session:
         if out.display_mime and out.display_data:
             mime = ctypes.string_at(out.display_mime, out.display_mime_len).decode("utf-8", errors="replace")
             data = ctypes.string_at(out.display_data, out.display_data_len).decode("utf-8", errors="replace")
-        return EvalResult(status=status, echoed=bool(out.echoed), text=text, display_mime=mime, display_data=data)
+        line = column = origin = None
+        if rc and hasattr(self._lib, "kiwi_error_location"):
+            row, col = ctypes.c_uint32(), ctypes.c_uint32()
+            if self._lib.kiwi_error_location(self._require_handle(), ctypes.byref(row), ctypes.byref(col)):
+                line, column = row.value, col.value
+                if hasattr(self._lib, "kiwi_error_source_id"):
+                    origin = self._lib.kiwi_error_source_id(self._require_handle()) or None
+        return EvalResult(status=status, echoed=bool(out.echoed), text=text, display_mime=mime,
+                          display_data=data, line=line, byte_column=column, source_id=origin)
 
     def _set_scalar(self, name: str, value: Any) -> None:
         raw_name = name.encode("utf-8")

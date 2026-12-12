@@ -13,13 +13,13 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const heap_mod = @import("heap.zig");
-const gpu_metal = @import("gpu_metal.zig");
+const gpu = @import("gpu.zig");
 const fusion_mod = @import("fusion.zig");
 
-pub const UnaryOp = gpu_metal.UnaryOp;
-pub const ReduceOp = gpu_metal.ReduceOp;
-pub const GpuMode = gpu_metal.GpuMode;
-pub const NoCopySpan = gpu_metal.NoCopySpan;
+pub const UnaryOp = gpu.UnaryOp;
+pub const ReduceOp = gpu.ReduceOp;
+pub const GpuMode = gpu.GpuMode;
+pub const NoCopySpan = gpu.NoCopySpan;
 
 /// Cloud TPUs (v4 / v5e / v5p / v6e) are Linux x86_64 hosts only.
 pub const is_tpu_host: bool = builtin.os.tag == .linux and builtin.cpu.arch == .x86_64;

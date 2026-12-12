@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const kiwi_locations = @import("kiwi_options").locations;
 const kiwi = @import("kiwi");
 
 const c_alloc = std.heap.c_allocator;
@@ -91,6 +92,15 @@ fn errorToStatus(err: kiwi.KError) c_int {
         error.Internal => 10,
         error.OutOfMemory => 11,
     };
+}
+
+/// Returns zero when the previous evaluation has no source location.
+pub export fn kiwi_error_location(raw: ?*anyopaque, line: *u32, column: *u32) c_int {
+    const h: *BridgeHandle = @ptrCast(@alignCast(raw orelse return 0));
+    const loc = h.session.vm.errorLocation() orelse return 0;
+    line.* = loc.line;
+    column.* = loc.column;
+    return 1;
 }
 
 pub export fn kiwi_status_name(status: c_int) [*:0]const u8 {
@@ -227,11 +237,22 @@ fn renderTableHtml(h: *BridgeHandle, tbl: *const kiwi.heap.TableObj) !void {
 
 /// Evaluates UTF-8 K source. Writes borrowed views (valid until next `kiwi_eval` / `kiwi_destroy`)
 /// into `out` if non-NULL, reusing session-owned buffers with zero per-call FFI heap frees.
-pub export fn kiwi_eval(
+pub export fn kiwi_eval(raw: ?*anyopaque, src: ?[*]const u8, len: usize, out: ?*CKiwiResult) c_int {
+    return kiwi_eval_tagged(raw, src, len, out, 0);
+}
+
+pub export fn kiwi_error_source_id(raw: ?*anyopaque) u32 {
+    const h: *BridgeHandle = @ptrCast(@alignCast(raw orelse return 0));
+    const loc = h.session.vm.errorLocation() orelse return 0;
+    return loc.source_id;
+}
+
+pub export fn kiwi_eval_tagged(
     raw: ?*anyopaque,
     src_ptr: ?[*]const u8,
     src_len: usize,
     out: ?*CKiwiResult,
+    source_id: u32,
 ) c_int {
     if (out) |o| o.* = .{};
     const ptr = raw orelse {
@@ -243,13 +264,14 @@ pub export fn kiwi_eval(
     h.text_buf.clearRetainingCapacity();
     h.display_buf.clearRetainingCapacity();
 
+    if (kiwi.ast.locations) h.session.vm.location = null;
     const raw_src: []const u8 = if (src_ptr) |p| p[0..src_len] else &.{};
     const trimmed = std.mem.trim(u8, raw_src, " \t\r\n");
     if (trimmed.len == 0 or (trimmed[0] == '/' and std.mem.indexOfScalar(u8, trimmed, '\n') == null)) {
         return 0;
     }
 
-    const val = h.session.eval(trimmed) catch |err| {
+    const val = h.session.vm.evalTagged(raw_src, source_id) catch |err| {
         const st = errorToStatus(err);
         if (out) |o| o.status = st;
         return st;
@@ -667,11 +689,7 @@ pub export fn kiwi_export_dlpack(
         }
     }
     if (device.device_type == 1) {
-        if (comptime kiwi.heap.is_gpu_host) {
-            if (dense.header.flags.gpu_dirty) {
-                if (kiwi.heap.gpu_sync_fn) |sync_f| sync_f(dense);
-            }
-        }
+        dense.syncToHost();
         data_ptr = if (dense.len == 0) null else @ptrCast(@constCast(dense.rawBytesConst() + kiwi.heap.dense_payload_offset));
     }
 

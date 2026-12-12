@@ -9,34 +9,11 @@ pub const is_apple_metal_host: bool = switch (builtin.os.tag) {
     else => false,
 };
 
-pub const UnaryOp = enum(u8) {
-    exp = 0,
-    log = 1,
-    sin = 2,
-    cos = 3,
-    tanh = 4,
-    sqrt = 5,
-};
-
-pub const ReduceOp = enum(u8) {
-    sum = 0,
-    min = 1,
-    max = 2,
-};
-
-pub const GpuMode = enum(u8) {
-    off,
-    auto,
-    metal,
-};
-
-/// Describes a 16 KB page-aligned `DenseHeader` backing allocation that Metal can
-/// wrap directly via `newBufferWithBytesNoCopy` without copying unified memory.
-pub const NoCopySpan = struct {
-    base: [*]u8,
-    total_bytes: usize,
-    offset: usize,
-};
+const gpu = @import("gpu.zig");
+pub const UnaryOp = gpu.UnaryOp;
+pub const ReduceOp = gpu.ReduceOp;
+pub const GpuMode = gpu.GpuMode;
+pub const NoCopySpan = gpu.NoCopySpan;
 
 // Calibrated Apple Silicon dispatch thresholds (Metal only fires where it beats M4 AMX/vForce/NEON):
 // - GEMM: M4 CPU Accelerate AMX wins up to ~1024^3 (0.07–2.8 ms); zero-copy Metal MPS wins >= 1536^3 (1.6x faster at 2048^3).

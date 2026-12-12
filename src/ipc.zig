@@ -1496,7 +1496,7 @@ noinline fn buildIpcVarBody(
 
         const dense: *const DenseHeader = @fieldParentPtr("header", col_hdr);
         const dt = dense.header.dtype;
-        if (dense.header.flags.gpu_dirty) _ = dense.payloadConst(.u8);
+        dense.syncToHost();
 
         if (dt == .sym or dt == .val) {
             try buf_descs.append(alloc, .{ .offset = body.items.len, .length = 0 });
@@ -1697,7 +1697,7 @@ pub noinline fn encodeIpcStream(session: *Session, val: Value) KError!Value {
         for (0..ncols) |c| {
             const dense: *DenseHeader = @fieldParentPtr("header", cols[c]);
             const dt = dense.header.dtype;
-            if (dense.header.flags.gpu_dirty) _ = dense.payloadConst(.u8);
+            dense.syncToHost();
             const nc = countIpcColNulls(dense, nrows);
             body_off = std.mem.alignForward(usize, body_off, 8);
             if (nc > 0) {

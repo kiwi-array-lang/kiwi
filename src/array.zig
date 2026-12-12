@@ -132,6 +132,24 @@ pub fn stridedPhysicalIndex(view: *const StridedView, flat_idx: usize) usize {
     return @intCast(offset);
 }
 
+/// Borrow host-readable storage. Packed views need a bit offset, so
+/// callers that handle those use contiguousSlice(.bit, ...) instead.
+pub fn contiguousBytes(hdr: *const ObjHeader) ?[*]const u8 {
+    var offset: usize = 0;
+    const dense: *const DenseHeader = switch (hdr.kind) {
+        .dense_array => @fieldParentPtr("header", hdr),
+        .strided_view => blk: {
+            const view: *const StridedView = @fieldParentPtr("header", hdr);
+            if (hdr.dtype == .bit or !view.isContiguous()) return null;
+            offset = view.elem_offset * hdr.dtype.elemBytes();
+            break :blk view.base;
+        },
+        else => return null,
+    };
+    dense.syncToHost();
+    return dense.rawBytesConst() + heap_mod.dense_payload_offset + offset;
+}
+
 /// Zero-copy contiguous typed slice when `hdr` is a dense array or contiguous strided view
 /// (for `.bit`, requires byte/word-aligned `elem_offset == 0`).
 pub fn contiguousSlice(comptime dt: DType, hdr: *const ObjHeader) ?[]const dt.ElemType() {
@@ -160,6 +178,25 @@ pub fn contiguousSlice(comptime dt: DType, hdr: *const ObjHeader) ?[]const dt.El
 pub fn initDense(heap: *Heap, dt: DType, elem_len: usize) KError!Value {
     const dense = try heap.allocDense(dt, elem_len, null);
     return Value.obj(&dense.header);
+}
+
+/// Takes ownership of item even if allocation fails. The reserved slot never
+/// counts as an item and must not be overwritten by in-place append.
+pub fn emptyWithPrototype(heap: *Heap, item: Value) KError!Value {
+    errdefer heap.release(item);
+    // The default fill for () is the empty string.
+    if (asArrayHeader(item)) |h| {
+        if (h.dtype == .u8 and h.rank == 1 and arrayLen(h) == 0) {
+            const list = try initDense(heap, .val, 0);
+            heap.release(item);
+            return list;
+        }
+    }
+    const d = try heap.allocDense(.val, 1, null);
+    d.payloadMut(.val)[0] = item;
+    d.len = 0;
+    d.header.flags.has_prototype = true;
+    return Value.obj(&d.header);
 }
 
 pub fn initDenseWithShape(heap: *Heap, dt: DType, dims: []const usize) KError!Value {
@@ -562,108 +599,8 @@ pub fn materializeFreshWithShape(heap: *Heap, hdr: *ObjHeader, dims: []const usi
     const out = try heap.allocDense(hdr.dtype, len, dims);
     errdefer heap.releaseHeader(&out.header);
 
-    switch (hdr.kind) {
-        .range_array => {
-            const r: *const RangeArray = @fieldParentPtr("header", hdr);
-            switch (out.header.dtype) {
-                .i32 => {
-                    const dst = out.payloadMut(.i32);
-                    for (dst, 0..) |*slot, i| {
-                        const v = @as(i128, r.start) + @as(i128, @intCast(i)) * @as(i128, r.step);
-                        slot.* = @intCast(v);
-                    }
-                },
-                .i64 => {
-                    const dst = out.payloadMut(.i64);
-                    for (dst, 0..) |*slot, i| {
-                        const v = @as(i128, r.start) + @as(i128, @intCast(i)) * @as(i128, r.step);
-                        slot.* = std.math.cast(i64, v) orelse return error.Domain;
-                    }
-                },
-                else => unreachable,
-            }
-        },
-        .dense_array => {
-            const src: *const DenseHeader = @fieldParentPtr("header", hdr);
-            copyDenseElements(heap, out, src, 0, len);
-        },
-        .strided_view => {
-            const view: *const StridedView = @fieldParentPtr("header", hdr);
-            if (view.isContiguous()) {
-                copyDenseSlice(heap, out, view.base, view.elem_offset, len);
-            } else {
-                copyStridedElements(heap, out, view);
-            }
-        },
-        .string_array => {
-            const sa: *const StringArray = @fieldParentPtr("header", hdr);
-            const dst = out.payloadMut(.val);
-            @memset(dst, Value.nil());
-            for (0..len) |i| dst[i] = try fromSlice(heap, .u8, sa.sliceAt(i));
-        },
-        else => unreachable,
-    }
+    try appendArrayIntoDense(heap, out, 0, hdr);
     return out;
-}
-
-fn copyDenseElements(heap: *Heap, dst: *DenseHeader, src: *const DenseHeader, src_offset: usize, count: usize) void {
-    copyDenseSlice(heap, dst, src, src_offset, count);
-}
-
-fn copyDenseSlice(heap: *Heap, dst: *DenseHeader, src: *const DenseHeader, src_offset: usize, count: usize) void {
-    switch (dst.header.dtype) {
-        .bit => {
-            const dst_words = dst.payloadMut(.bit);
-            const src_words = src.payloadConst(.bit);
-            if ((src_offset & 63) == 0) {
-                const word_start = src_offset >> 6;
-                const word_count = DType.bitWordCount(count);
-                @memcpy(dst_words[0..word_count], src_words[word_start .. word_start + word_count]);
-                clearUnusedBitTail(dst_words, count);
-            } else {
-                for (0..count) |i| {
-                    if (bitGet(src_words, src_offset + i)) bitSet(dst_words, i, true);
-                }
-            }
-        },
-        .val => {
-            const dst_items = dst.payloadMut(.val);
-            const src_items = src.payloadConst(.val)[src_offset .. src_offset + count];
-            for (dst_items, src_items) |*d, s| d.* = heap.retain(s);
-        },
-        inline else => |dt| {
-            const dst_items = dst.payloadMut(dt);
-            const src_items = src.payloadConst(dt)[src_offset .. src_offset + count];
-            @memcpy(dst_items, src_items);
-        },
-    }
-}
-
-fn copyStridedElements(heap: *Heap, dst: *DenseHeader, view: *const StridedView) void {
-    const count = view.len;
-    switch (dst.header.dtype) {
-        .bit => {
-            const dst_words = dst.payloadMut(.bit);
-            const src_words = view.base.payloadConst(.bit);
-            for (0..count) |i| {
-                if (bitGet(src_words, stridedPhysicalIndex(view, i))) bitSet(dst_words, i, true);
-            }
-        },
-        .val => {
-            const dst_items = dst.payloadMut(.val);
-            const src_items = view.base.payloadConst(.val);
-            for (0..count) |i| {
-                dst_items[i] = heap.retain(src_items[stridedPhysicalIndex(view, i)]);
-            }
-        },
-        inline else => |dt| {
-            const dst_items = dst.payloadMut(dt);
-            const src_items = view.base.payloadConst(dt);
-            for (0..count) |i| {
-                dst_items[i] = src_items[stridedPhysicalIndex(view, i)];
-            }
-        },
-    }
 }
 
 /// COW in-place append of a scalar element onto a rank-1 array `target.*`.
@@ -677,7 +614,7 @@ pub fn appendScalar(heap: *Heap, target: *Value, elem: Value) KError!void {
     const needed_bytes = try dt.payloadBytes(new_len);
 
     // Fast path: unique dense vector with spare capacity -> true O(1) in-place write.
-    if (hdr.kind == .dense_array and hdr.isUnique()) {
+    if (hdr.kind == .dense_array and hdr.isUnique() and !hdr.flags.has_prototype) {
         const dense: *DenseHeader = @fieldParentPtr("header", hdr);
         if (needed_bytes <= dense.cap_bytes) {
             if (dt == .bit and DType.bitWordCount(new_len) > DType.bitWordCount(old_len)) {
@@ -740,7 +677,7 @@ pub fn concatSameDType(heap: *Heap, left: *Value, right: Value) KError!void {
 
     // Self-concat (`x,x`) must not alias during memcpy.
     const same_obj = lhdr == rhdr;
-    if (!same_obj and lhdr.kind == .dense_array and lhdr.isUnique()) {
+    if (!same_obj and lhdr.kind == .dense_array and lhdr.isUnique() and !lhdr.flags.has_prototype) {
         const dense: *DenseHeader = @fieldParentPtr("header", lhdr);
         if (needed_bytes <= dense.cap_bytes) {
             if (dt == .bit) {
@@ -829,8 +766,15 @@ fn copyIntoDenseAt(heap: *Heap, dst: *DenseHeader, dst_offset: usize, src: *cons
         .bit => {
             const dst_words = dst.payloadCapacityMut(.bit);
             const src_words = src.payloadConst(.bit);
-            for (0..count) |i| {
-                bitSet(dst_words, dst_offset + i, bitGet(src_words, src_offset + i));
+            // Copy complete words when both ends are aligned. Mask the
+            // final partial word only when writing a fresh destination.
+            if (dst_offset == 0 and src_offset & 63 == 0) {
+                const start = src_offset >> 6;
+                const words = DType.bitWordCount(count);
+                @memcpy(dst_words[0..words], src_words[start..][0..words]);
+                clearUnusedBitTail(dst_words[0..words], count);
+            } else {
+                for (0..count) |i| bitSet(dst_words, dst_offset + i, bitGet(src_words, src_offset + i));
             }
         },
         .val => {
@@ -864,7 +808,11 @@ fn copyStridedIntoDenseAt(heap: *Heap, dst: *DenseHeader, dst_offset: usize, vie
         inline else => |dt| {
             const dst_items = dst.payloadCapacityMut(dt)[dst_offset .. dst_offset + count];
             const src_items = view.base.payloadConst(dt);
-            for (0..count) |i| dst_items[i] = src_items[stridedPhysicalIndex(view, i)];
+            if (view.header.rank == 1 and view.strides[0] == -1) {
+                for (dst_items, 0..) |*item, i| item.* = src_items[view.elem_offset - i];
+            } else {
+                for (dst_items, 0..) |*item, i| item.* = src_items[stridedPhysicalIndex(view, i)];
+            }
         },
     }
 }

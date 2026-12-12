@@ -44,6 +44,18 @@ const TableView = struct {
     cols: []*ObjHeader,
     nrows: usize,
 
+    // A view owns one reference per slot. Only consumers that need random
+    // access pay for a flat column. Identity outputs can retain the original.
+    fn column(self: *const TableView, heap: *Heap, i: usize) KError!*ObjHeader {
+        const col = self.cols[i];
+        if (col.kind == .strided_view or col.kind == .range_array) {
+            const dense = try array_mod.ensureDense(heap, col);
+            heap.releaseHeader(col);
+            self.cols[i] = &dense.header;
+        }
+        return self.cols[i];
+    }
+
     fn findCol(self: *const TableView, sym_id: u32) ?usize {
         for (self.syms, 0..) |s, i| {
             if (s == sym_id) return i;
@@ -56,7 +68,7 @@ noinline fn releaseTableCols(heap: *Heap, cols: []*ObjHeader) void {
     for (cols) |c| heap.releaseHeader(c);
 }
 
-noinline fn materializeTable(arena: std.mem.Allocator, heap: *Heap, val: Value) KError!TableView {
+noinline fn openTable(arena: std.mem.Allocator, heap: *Heap, val: Value) KError!TableView {
     if (!table_mod.isTable(val)) return error.Type;
     const tbl: *const TableObj = @fieldParentPtr("header", val.asObj());
     const syms = array_mod.contiguousSlice(.sym, tbl.columns.asObj()) orelse return error.Internal;
@@ -71,13 +83,8 @@ noinline fn materializeTable(arena: std.mem.Allocator, heap: *Heap, val: Value) 
     for (0..ncols) |c| {
         if (!table_mod.isArray(vslots[c])) return error.Type;
         const ch = @constCast(vslots[c].asObj());
-        if (ch.kind == .string_array) {
-            heap.retainHeader(ch);
-            cols[c] = ch;
-        } else {
-            const d = try array_mod.ensureDense(heap, ch);
-            cols[c] = &d.header;
-        }
+        heap.retainHeader(ch);
+        cols[c] = ch;
         filled += 1;
     }
     return .{ .syms = syms, .cols = cols, .nrows = nrows };
@@ -292,6 +299,15 @@ inline fn canPack32Key(col: *const DenseHeader) bool {
     };
 }
 
+// Read through the actual dtype before sharing the packed key bit pattern.
+inline fn keyBits32(col: *const DenseHeader) []const u32 {
+    return switch (col.header.dtype) {
+        .i32 => @ptrCast(col.payloadConst(.i32)),
+        .sym => col.payloadConst(.sym),
+        else => unreachable,
+    };
+}
+
 inline fn pack32KeyAt(col: *const DenseHeader, row: usize) u32 {
     return switch (col.header.dtype) {
         .i32 => @bitCast(col.payloadConst(.i32)[row]),
@@ -352,8 +368,8 @@ noinline fn probe2KeyPackedHashRange(
     match: []i32,
 ) void {
     const both_32 = (c0.header.dtype == .i32 or c0.header.dtype == .sym) and (c1.header.dtype == .i32 or c1.header.dtype == .sym);
-    const s0: []const u32 = if (both_32) c0.payloadConst(.sym) else &[_]u32{};
-    const s1: []const u32 = if (both_32) c1.payloadConst(.sym) else &[_]u32{};
+    const s0: []const u32 = if (both_32) keyBits32(c0) else &[_]u32{};
+    const s1: []const u32 = if (both_32) keyBits32(c1) else &[_]u32{};
     var i = start;
     while (i < end) : (i += 1) {
         const pk: u64 = if (both_32) ((@as(u64, s0[i]) << 32) | @as(u64, s1[i])) else pack2KeysAt(c0, c1, i);
@@ -450,7 +466,7 @@ noinline fn gatherColumn(heap: *Heap, pool: ?*MorselPool, src_hdr: *const ObjHea
 
     const src = asDense(src_hdr);
     const dt = src.header.dtype;
-    if (src.header.flags.gpu_dirty) _ = src.payloadConst(.u8);
+    src.syncToHost();
 
     // For narrow signed ints (`i8`/`i16`/`i32`), only widen to `i64` if an unmatched `-1` sentinel exists!
     if ((dt == .i8 or dt == .i16 or dt == .i32) and hasAnySentinel(indices)) {
@@ -583,17 +599,8 @@ noinline fn gatherOverlayColumn(heap: *Heap, left_hdr: *const ObjHeader, right_h
     if (left_hdr.kind == .dense_array and right_hdr.kind == .dense_array and left_hdr.dtype == right_hdr.dtype) {
         const left = asDense(left_hdr);
         const right = asDense(right_hdr);
-        if (left.header.dtype == .i32 or left.header.dtype == .sym) {
-            const out = try heap.allocDense(left.header.dtype, n, null);
-            errdefer heap.releaseHeader(&out.header);
-            const dst = out.payloadMut(.sym); // u32 bit-identical to i32
-            const ls = left.payloadConst(.sym);
-            const rs = right.payloadConst(.sym);
-            for (match, 0..) |ri, i| dst[i] = if (ri >= 0) rs[@intCast(ri)] else ls[i];
-            return Value.obj(&out.header);
-        }
         switch (left.header.dtype) {
-            inline .i64, .f32, .f64 => |cdt| {
+            inline .i32, .sym, .i64, .f32, .f64 => |cdt| {
                 const out = try heap.allocDense(cdt, n, null);
                 errdefer heap.releaseHeader(&out.header);
                 const dst = out.payloadMut(cdt);
@@ -715,14 +722,14 @@ noinline fn buildLeftPreservingOutput(
         if (schema.left_src[c]) |li| {
             if (schema.right_src[c]) |ri| {
                 // Colliding non-key column: overlay right onto left
-                vslots[c] = try gatherOverlayColumn(heap, left.cols[li], right.cols[ri], match);
+                vslots[c] = try gatherOverlayColumn(heap, try left.column(heap, li), try right.column(heap, ri), match);
             } else {
                 // Untouched left column: zero-copy retain!
                 vslots[c] = heap.retain(Value.obj(left.cols[li]));
             }
         } else {
             const ri = schema.right_src[c].?;
-            vslots[c] = try gatherColumn(heap, pool, right.cols[ri], match);
+            vslots[c] = try gatherColumn(heap, pool, try right.column(heap, ri), match);
         }
     }
 
@@ -806,8 +813,8 @@ noinline fn probeHashRange(
     if (l_keys.len == 1 and l_keys[0].dtype == r_keys[0].dtype) {
         const dt = l_keys[0].dtype;
         if (dt == .i32 or dt == .sym) {
-            const ls = asDense(l_keys[0]).payloadConst(.sym); // u32 bit-identical to i32 for equality & hashing
-            const rs = asDense(r_keys[0]).payloadConst(.sym);
+            const ls = keyBits32(asDense(l_keys[0]));
+            const rs = keyBits32(asDense(r_keys[0]));
             var i = start;
             while (i < end) : (i += 1) {
                 const lv = ls[i];
@@ -933,7 +940,7 @@ noinline fn probeLutRange(
 ) void {
     const is_i32 = (comptime morsel_mod.supported) and (l_col.header.dtype == .i32);
     const is_sym = (comptime morsel_mod.supported) and (l_col.header.dtype == .sym);
-    const raw32 = if (is_i32 or is_sym) l_col.payloadConst(.sym) else &[_]u32{};
+    const raw32 = if (is_i32 or is_sym) keyBits32(l_col) else &[_]u32{};
     var i = start;
     while (i < end) : (i += 1) {
         const kv: i64 = if (is_i32) @as(i32, @bitCast(raw32[i])) else if (is_sym) raw32[i] else readKeyInt(l_col, i);
@@ -960,9 +967,9 @@ pub noinline fn evalEquiJoin(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const left = try materializeTable(arena, heap, left_val);
+    const left = try openTable(arena, heap, left_val);
     defer releaseTableCols(heap, left.cols);
-    const right = try materializeTable(arena, heap, right_val);
+    const right = try openTable(arena, heap, right_val);
     defer releaseTableCols(heap, right.cols);
     return evalEquiJoinInner(session, arena, kind, key_names, &left, &right);
 }
@@ -993,8 +1000,8 @@ noinline fn evalEquiJoinInner(
         const rc = try classifyKeyDType(right.cols[ri].dtype);
         if (lc != rc) return error.Type;
         key_syms[ki] = sid;
-        l_keys[ki] = left.cols[li];
-        r_keys[ki] = right.cols[ri];
+        l_keys[ki] = try left.column(heap, li);
+        r_keys[ki] = try right.column(heap, ri);
         classes[ki] = lc;
     }
 
@@ -1106,6 +1113,18 @@ noinline fn evalEquiJoinInner(
             }
         }
 
+        // An inner join has to keep duplicate chains. A left join only
+        // needs the first row, just like vector find. Preserve mixed-width
+        // comparison and multi-key semantics in the general hash path.
+        if (klen == 1 and l_keys[0].dtype == r_keys[0].dtype) {
+            switch (l_keys[0].dtype) {
+                .i16, .i32, .i64, .sym, .f16, .bf16, .f32, .f64 => {
+                    try kernels.findFirstRows(heap.backing, asDense(r_keys[0]), asDense(l_keys[0]), match, -1);
+                    return buildLeftPreservingOutput(heap, pool, &schema, left, right, match);
+                },
+                else => {},
+            }
+        }
         const ht = try buildRightHash(arena, r_keys, classes, right.nrows, false);
         if (canParallel(pool, left.nrows)) {
             const Ctx = struct { lk: []const *ObjHeader, rk: []const *ObjHeader, cl: []const KeyClass, tbl: []const HashEntry, mask: usize, m: []i32 };
@@ -1285,13 +1304,13 @@ noinline fn evalEquiJoinInner(
 
     for (0..ncols) |c| {
         if (schema.right_src[c]) |ri| {
-            vslots[c] = try gatherColumn(heap, pool, right.cols[ri], r_idx);
+            vslots[c] = try gatherColumn(heap, pool, try right.column(heap, ri), r_idx);
         } else {
             const li = schema.left_src[c].?;
             if (all_left_identity) {
                 vslots[c] = heap.retain(Value.obj(left.cols[li]));
             } else {
-                vslots[c] = try gatherColumn(heap, pool, left.cols[li], l_idx);
+                vslots[c] = try gatherColumn(heap, pool, try left.column(heap, li), l_idx);
             }
         }
     }
@@ -1997,9 +2016,9 @@ pub noinline fn evalAsofJoin(
     defer arena_state.deinit();
     const arena = arena_state.allocator();
 
-    const left = try materializeTable(arena, heap, left_val);
+    const left = try openTable(arena, heap, left_val);
     defer releaseTableCols(heap, left.cols);
-    const right = try materializeTable(arena, heap, right_val);
+    const right = try openTable(arena, heap, right_val);
     defer releaseTableCols(heap, right.cols);
     return evalAsofJoinInner(session, arena, key_names, &left, &right);
 }
@@ -2030,8 +2049,8 @@ noinline fn evalAsofJoinInner(
         const rc = try classifyKeyDType(right.cols[ri].dtype);
         if (lc != rc) return error.Type;
         key_syms[ki] = sid;
-        l_pkeys[ki] = left.cols[li];
-        r_pkeys[ki] = right.cols[ri];
+        l_pkeys[ki] = try left.column(heap, li);
+        r_pkeys[ki] = try right.column(heap, ri);
         p_classes[ki] = lc;
     }
 
@@ -2041,8 +2060,8 @@ noinline fn evalAsofJoinInner(
     key_syms[plen] = t_sid;
 
     if (!left.cols[lt_col_idx].dtype.isNumeric() or !right.cols[rt_col_idx].dtype.isNumeric()) return error.Type;
-    const lt_col = asDense(left.cols[lt_col_idx]);
-    const rt_col = asDense(right.cols[rt_col_idx]);
+    const lt_col = asDense(try left.column(heap, lt_col_idx));
+    const rt_col = asDense(try right.column(heap, rt_col_idx));
     const use_float = lt_col.header.dtype.isFloat() or rt_col.header.dtype.isFloat();
 
     const schema = try buildJoinSchema(arena, left, right, key_syms);
@@ -2728,6 +2747,7 @@ noinline fn slicePermutedColumn(heap: *Heap, src_hdr: *const ObjHeader, lo: usiz
     errdefer heap.releaseHeader(&out.header);
     const elem_sz = try dt.payloadBytes(1);
     if (n > 0) {
+        src.syncToHost();
         const src_p = src.rawBytesConst() + heap_mod.dense_payload_offset + lo * elem_sz;
         const dst_p = out.rawBytes() + heap_mod.dense_payload_offset;
         @memcpy(dst_p[0 .. n * elem_sz], src_p[0 .. n * elem_sz]);
@@ -2757,9 +2777,9 @@ pub noinline fn evalWindowJoin(
     const spec_items = spec_d.payloadConst(.val);
     if (spec_items.len == 0) return error.Domain;
 
-    const left = try materializeTable(arena, heap, left_val);
+    const left = try openTable(arena, heap, left_val);
     defer releaseTableCols(heap, left.cols);
-    const right = try materializeTable(arena, heap, spec_items[0]);
+    const right = try openTable(arena, heap, spec_items[0]);
     defer releaseTableCols(heap, right.cols);
 
     return evalWindowJoinInner(session, arena, include_prevailing, w_val, key_names, &left, &right, spec_items[1..]);
@@ -3035,7 +3055,7 @@ const BlockPrefixF64 = struct {
         }
         var num = (self.blk_num[b_lo] - self.local_num[lo]) + (if ((hi & 1023) != 0) self.local_num[hi] else 0.0);
         var den = (self.blk_den[b_lo] - self.local_den[lo]) + (if ((hi & 1023) != 0) self.local_den[hi] else 0.0);
-        for (b_lo + 1 .. b_hi) |b| {
+        for (b_lo + 1..b_hi) |b| {
             num += self.blk_num[b];
             den += self.blk_den[b];
         }
@@ -3147,7 +3167,7 @@ fn BlockRmq(comptime T: type) type {
             const s_first = (b_first + 15) >> 4;
             const s_last = b_last >> 4;
             if (s_first <= s_last) {
-                for (b_first .. s_first << 4) |b| {
+                for (b_first..s_first << 4) |b| {
                     if (self.any32[b] != 0 and (!any or (if (is_max) self.blk32[b] > best else self.blk32[b] < best))) {
                         best = self.blk32[b];
                         any = true;
@@ -3159,7 +3179,7 @@ fn BlockRmq(comptime T: type) type {
                         any = true;
                     }
                 }
-                for (s_last << 4 .. b_last) |b| {
+                for (s_last << 4..b_last) |b| {
                     if (self.any32[b] != 0 and (!any or (if (is_max) self.blk32[b] > best else self.blk32[b] < best))) {
                         best = self.blk32[b];
                         any = true;
@@ -3223,12 +3243,12 @@ noinline fn evalSingleWindowAgg(
                     match[i] = if (w_lo[i] < w_hi[i]) @intCast(if (pick_first) w_lo[i] else w_hi[i] - 1) else -1;
                 }
             }
-            return gatherColumn(heap, pool, right.cols[agg.col_indices[0]], match);
+            return gatherColumn(heap, pool, try right.column(heap, agg.col_indices[0]), match);
         },
         .sum, .min, .max, .avg, .wavg => {
             const v_ci = if (agg.kind == .wavg) agg.col_indices[1] else agg.col_indices[0];
             if (!right.cols[v_ci].dtype.isNumeric()) return error.Type;
-            const v_col = asDense(right.cols[v_ci]);
+            const v_col = asDense(try right.column(heap, v_ci));
             if ((agg.kind == .sum or agg.kind == .min or agg.kind == .max) and !v_col.header.dtype.isFloat()) {
                 const use_dir = prefer_direct and v_col.header.dtype == .i64;
                 const p_vals = if (use_dir) v_col.payloadConst(.i64) else cache_i64[v_ci] orelse cached: {
@@ -3281,7 +3301,7 @@ noinline fn evalSingleWindowAgg(
             }
 
             const w_col_opt: ?*const DenseHeader = if (agg.kind == .wavg) blk: {
-                const wh = right.cols[agg.col_indices[0]];
+                const wh = try right.column(heap, agg.col_indices[0]);
                 if (!wh.dtype.isNumeric()) return error.Type;
                 break :blk asDense(wh);
             } else null;
@@ -3377,7 +3397,7 @@ noinline fn evalSingleWindowAgg(
                 if (perm_owned[ci]) heap.releaseHeader(perm_cols[ci]);
             };
             for (0..agg.n_cols) |ci| {
-                const rc = right.cols[agg.col_indices[ci]];
+                const rc = try right.column(heap, agg.col_indices[ci]);
                 if (p_rows_opt) |pr| {
                     const gv = try gatherColumn(heap, pool, rc, pr);
                     perm_cols[ci] = gv.asObj();
@@ -3440,8 +3460,8 @@ noinline fn evalWindowJoinInner(
         const rc = try classifyKeyDType(right.cols[ri].dtype);
         if (lc != rc) return error.Type;
         key_syms[ki] = sid;
-        l_pkeys[ki] = left.cols[li];
-        r_pkeys[ki] = right.cols[ri];
+        l_pkeys[ki] = try left.column(heap, li);
+        r_pkeys[ki] = try right.column(heap, ri);
         p_classes[ki] = lc;
     }
 
@@ -3451,8 +3471,8 @@ noinline fn evalWindowJoinInner(
     key_syms[plen] = t_sid;
 
     if (!left.cols[lt_col_idx].dtype.isNumeric() or !right.cols[rt_col_idx].dtype.isNumeric()) return error.Type;
-    const lt_col = asDense(left.cols[lt_col_idx]);
-    const rt_col = asDense(right.cols[rt_col_idx]);
+    const lt_col = asDense(try left.column(heap, lt_col_idx));
+    const rt_col = asDense(try right.column(heap, rt_col_idx));
 
     const aggs = try arena.alloc(WindowAggSpec, raw_aggs.len);
     for (raw_aggs, 0..) |rv, ai| {
@@ -3691,7 +3711,7 @@ noinline fn assignLutParallelOrSerial(
                 const mf = c.wf[wi * c.ts .. (wi + 1) * c.ts];
                 if (c.mw == null and !c.is_2k and (c.c0.header.dtype == .i32 or c.c0.header.dtype == .sym)) {
                     const is_i32 = (c.c0.header.dtype == .i32);
-                    const raw = c.c0.payloadConst(.sym);
+                    const raw = keyBits32(c.c0);
                     for (r.start..r.end) |i| {
                         const kv: i64 = if (is_i32) @as(i32, @bitCast(raw[i])) else raw[i];
                         const off: usize = @intCast(kv - c.m0);
@@ -3903,8 +3923,8 @@ noinline fn assignGroupIds(
             for (ptbl) |*e| e.* = .{ .key = 0, .val = -1 };
             const both_32 = (kd0.header.dtype == .i32 or kd0.header.dtype == .sym) and
                 (kd1.header.dtype == .i32 or kd1.header.dtype == .sym);
-            const s0: []const u32 = if (both_32) kd0.payloadConst(.sym) else &[_]u32{};
-            const s1: []const u32 = if (both_32) kd1.payloadConst(.sym) else &[_]u32{};
+            const s0: []const u32 = if (both_32) keyBits32(kd0) else &[_]u32{};
+            const s1: []const u32 = if (both_32) keyBits32(kd1) else &[_]u32{};
             var it = if (mask_words) |mw| BitRowIter.init(mw, 0, nrows) else undefined;
             var plain_i: usize = 0;
             while (if (mask_words != null) it.next() else if (plain_i < nrows) blk: {
@@ -4898,6 +4918,12 @@ test "lj, ij, aj, wj, and wj1 cover single/multi-key, collisions, nulls, duplica
         const checks = [_][]const u8{
             // 1. lj: left-preserving, unmatched nulls, first-match-wins on right dups, colliding non-key overlay
             "L:+`k`v`c!(`a`b`c`a; 10 20 30 40; 1.0 2.0 3.0 4.0); R:+`k`c`w!(`a`b`a; 9.0 0n 8.0; 100 200 300); J:lj[`k; L; R]; (4=#J) & (J[`w]~100 200 0N 100) & (J[`c]~9.0 2.0 3.0 9.0) & (J[`v]~10 20 30 40)",
+            // Floating equality, duplicate keys, lazy payloads and a gather with misses.
+            "L:+`k`a`b!(0n -0.0 2.5 9.0;!4;|10 20 30 40);R:+`k`v!(0.0 0n 0n 2.5;|!4);J:lj[`k;L;R];(J[`v]~2 3 0 0N)&(J[`a]~!4)&(J[`b]~40 30 20 10)",
+            // Sparse signed i32 keys exercise both hash probes and i32 overlays.
+            "L:+`k`s`v!(-1000000 1000000 500000;`a`b`c;100000 200000 300000); R:+`k`s`v!(1000000 -1000000;`b`a;800000 900000); (lj[`k;L;R][`v]~900000 800000 300000) & (lj[`k`s;L;R][`v]~900000 800000 300000)",
+            "T:+`k`s`v!(-1000000 1000000 -1000000;`a`b`a;10 20 30); G:gb[`k`s;T;(`sums;+/;`v)]; (G[`k]~-1000000 1000000) & (G[`sums]~40 20)",
+            "L:+`t`v!(100000 100002 100004;100000 200000 300000); R:+`t`v!(100001 100003;800000 900000); aj[`t;L;R][`v]~100000 800000 900000",
             // 2. ij: inner join with 1:N duplicates on right, colliding col overwritten by right, plus 1:1 LUT fast path
             "L:+`k`v`c!(1 2 3; 10 20 30; 1.0 2.0 3.0); R:+`k`c`w!(2 1 2; 22.0 11.0 23.0; 200 100 201); J:ij[`k; L; R]; (3=#J) & (J[`k]~1 2 2) & (J[`v]~10 20 20) & (J[`w]~100 200 201) & (J[`c]~11.0 22.0 23.0)",
             "L:+`k`v!(1 2 3; 10 20 30); R:+`k`w!(3 1; 300 100); J:ij[`k;L;R]; (2=#J) & (J[`k]~1 3) & (J[`w]~100 300)",

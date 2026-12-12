@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const kiwi_locations = @import("kiwi_options").locations;
 const kiwi = @import("kiwi");
 
 const wasm_alloc = std.heap.wasm_allocator;
@@ -82,9 +83,13 @@ pub export fn kiwi_alloc_bytes(size: usize, align_bytes: usize) usize {
 }
 
 pub export fn kiwi_eval(src_ptr: [*]const u8, src_len: usize) i32 {
+    return kiwi_eval_tagged(src_ptr, src_len, 0);
+}
+
+pub export fn kiwi_eval_tagged(src_ptr: [*]const u8, src_len: usize, source_id: u32) i32 {
     const s = g_session orelse {
         if (kiwi_init(0) != 0) return -1;
-        return kiwi_eval(src_ptr, src_len);
+        return kiwi_eval_tagged(src_ptr, src_len, source_id);
     };
     clearLastOutputs();
 
@@ -95,7 +100,7 @@ pub export fn kiwi_eval(src_ptr: [*]const u8, src_len: usize) i32 {
         return 0;
     }
 
-    const val = s.eval(trimmed) catch |err| {
+    const val = s.vm.evalTagged(raw, source_id) catch |err| {
         g_last_err = @errorName(err);
         return -1;
     };
@@ -159,6 +164,24 @@ pub export fn kiwi_last_rendered_ptr() usize {
 
 pub export fn kiwi_last_rendered_len() usize {
     return g_last_rendered.len;
+}
+
+fn lastLocation() kiwi.ast.Location {
+    if (g_last_err.len == 0) return .{ .line = 0, .column = 0 };
+    if (g_session) |s| if (s.vm.errorLocation()) |loc| return loc;
+    return .{ .line = 0, .column = 0 };
+}
+
+pub export fn kiwi_error_line() u32 {
+    return lastLocation().line;
+}
+
+pub export fn kiwi_error_byte_column() u32 {
+    return lastLocation().column;
+}
+
+pub export fn kiwi_error_source_id() u32 {
+    return lastLocation().source_id;
 }
 
 pub export fn kiwi_last_error_ptr() usize {

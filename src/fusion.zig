@@ -68,6 +68,8 @@ pub const FusedPlan = struct {
     nodes: [max_nodes]FusedNode = undefined,
     node_count: u8 = 0,
     num_inputs: u8 = 0,
+    /// Last leaf reading each VM input in fallback evaluation order.
+    last_input_node: [max_inputs]u8 = @splat(0xff),
     num_consts: u8 = 0,
     reduce: FusedReduce = .none,
     /// Epilogue output dtype for non-reducing plans (`.f32` default, or `.f16`/`.bf16` for `` `f16$(...) `` / `` `bf16$(...) ``).
@@ -384,9 +386,9 @@ fn execCpuTyped(
         if (info.headers[ii]) |hdr| {
             if (hdr.dtype == dt) {
                 contig[ii] = array_mod.contiguousSlice(dt, hdr);
-            } else if (hdr.kind == .dense_array and hdr.flags.gpu_dirty) {
+            } else if (hdr.kind == .dense_array) {
                 const dh: *const DenseHeader = @fieldParentPtr("header", hdr);
-                if (heap_mod.gpu_sync_fn) |f| f(dh);
+                dh.syncToHost();
             }
         }
     }
@@ -999,22 +1001,7 @@ pub fn execCpuPredFused(
                 .f64, .f32, .i64, .i32, .i16, .i8, .bit => {},
                 else => return null,
             }
-            const eb: usize = if (dt == .bit) 8 else dt.elemBytes();
-            const ptr: [*]const u8 = if (hdr.kind == .dense_array) blk: {
-                const d: *const DenseHeader = @fieldParentPtr("header", hdr);
-                if (comptime heap_mod.is_gpu_host) {
-                    if (d.header.flags.gpu_dirty) if (heap_mod.gpu_sync_fn) |f| f(d);
-                }
-                break :blk d.rawBytesConst() + heap_mod.dense_payload_offset;
-            } else if (hdr.kind == .strided_view and dt != .bit) blk: {
-                const sv: *const heap_mod.StridedView = @fieldParentPtr("header", hdr);
-                if (!sv.isContiguous()) return null;
-                if (comptime heap_mod.is_gpu_host) {
-                    if (sv.base.header.flags.gpu_dirty) if (heap_mod.gpu_sync_fn) |f| f(sv.base);
-                }
-                break :blk sv.base.rawBytesConst() + heap_mod.dense_payload_offset + sv.elem_offset * eb;
-            } else return null;
-
+            const ptr = array_mod.contiguousBytes(hdr) orelse return null;
             const alen = array_mod.arrayLen(hdr);
             if (!has_arr) {
                 pin.len = alen;

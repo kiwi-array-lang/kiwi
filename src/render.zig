@@ -185,8 +185,10 @@ fn writeArray(
     if (dims.len >= 2) {
         const rows = dims[0];
         if (rows == 0) {
-            try out.appendSlice(allocator, "()");
-            return;
+            const row = try @import("verbs.zig").itemFill(heap, hdr);
+            defer heap.release(row);
+            try out.appendSlice(allocator, "0#,");
+            return writeValue(allocator, out, heap, symbols, row, true);
         }
         if (rows == 1) {
             try out.append(allocator, ',');
@@ -258,7 +260,7 @@ fn writeArray(
         },
         .f16, .bf16, .f32, .f64 => {
             if (len == 0) {
-                try out.appendSlice(allocator, "0#0.0");
+                try out.appendSlice(allocator, "0#0n");
                 return;
             }
             if (len == 1) try out.append(allocator, ',');
@@ -281,6 +283,10 @@ fn writeArray(
         },
         .val => {
             if (len == 0) {
+                if (hdr.prototype()) |p| {
+                    try out.appendSlice(allocator, "0#,");
+                    return writeValue(allocator, out, heap, symbols, p, true);
+                }
                 try out.appendSlice(allocator, "()");
                 return;
             }
@@ -353,7 +359,7 @@ fn writeClosure(
 ) KError!void {
     switch (clos.payload) {
         .bytecode => |bc| {
-            const code: *const compile_mod.Code = @ptrCast(@alignCast(bc.code));
+            const code: *const compile_mod.Code = bc.code;
             if (code.source.len > 0) {
                 try out.appendSlice(allocator, code.source);
             } else {
@@ -431,7 +437,8 @@ fn writeDict(
     symbols: *const SymbolTable,
     d: *const DictObj,
 ) KError!void {
-    const needs_key_parens = d.keys.isObj() and array_mod.arrayLen(d.keys.asObj()) <= 1;
+    const needs_key_parens = d.keys.isObj() and array_mod.arrayLen(d.keys.asObj()) <= 1 and
+        !(array_mod.arrayLen(d.keys.asObj()) == 0 and (d.keys.asObj().dtype == .u8 or (d.keys.asObj().dtype == .val and !d.keys.asObj().flags.has_prototype)));
     if (needs_key_parens) try out.append(allocator, '(');
     try writeValue(allocator, out, heap, symbols, d.keys, true);
     if (needs_key_parens) try out.append(allocator, ')');

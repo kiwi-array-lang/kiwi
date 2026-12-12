@@ -75,6 +75,7 @@ def _run_code(
     inputs: Optional[list[str]] = None,
     outputs: Optional[list[str]] = None,
     user_ns: Optional[dict[str, object]] = None,
+    execution: int = 0,
 ) -> None:
     from IPython.display import display
 
@@ -90,9 +91,21 @@ def _run_code(
         trimmed = line.strip(" \t")
         if not trimmed or trimmed.startswith("/"):
             continue
-        res = sess.eval(line)
+        # Each line is a separate input. Encode its notebook position without
+        # retaining source text or an ever-growing table of prior definitions.
+        tag = 0
+        if 0 <= execution <= 0xFFFF and line_no <= 0xFFFF and sess.supports_source_ids:
+            tag = (execution << 16) | line_no
+        res = sess.eval(line, source_id=tag)
         if res.status != "ok":
-            raise RuntimeError(f"kiwi line {line_no}: !{res.status}")
+            if not res.source_id or not res.byte_column:
+                raise RuntimeError(f"kiwi line {line_no}: !{res.status}")
+            cell, row = divmod(res.source_id, 65536)
+            where = f"In [{cell}], " if cell else ""
+            message = f"kiwi {where}line {row}, byte column {res.byte_column}: !{res.status}"
+            if res.source_id == tag:
+                message += f"\n{line}"
+            raise RuntimeError(message)
         if res.echoed and res.text is not None:
             if res.display_mime == "text/html" and res.display_data:
                 display({"text/plain": res.text, "text/html": res.display_data}, raw=True)
@@ -121,19 +134,16 @@ def load_ipython_extension(ipython) -> None:
     class KiwiMagics(Magics):
         @line_cell_magic("k")
         def k(self, line: str, cell: Optional[str] = None) -> None:
-            if cell is None:
-                _run_code(line, device="auto")
-            else:
-                device, inputs, outputs = _parse_magic_args(line)
-                _run_code(cell, device=device, inputs=inputs, outputs=outputs, user_ns=self.shell.user_ns)
+            self.kiwi(line, cell)
 
         @line_cell_magic("kiwi")
         def kiwi(self, line: str, cell: Optional[str] = None) -> None:
             if cell is None:
-                _run_code(line, device="auto")
+                _run_code(line, device="auto", execution=self.shell.execution_count)
             else:
                 device, inputs, outputs = _parse_magic_args(line)
-                _run_code(cell, device=device, inputs=inputs, outputs=outputs, user_ns=self.shell.user_ns)
+                _run_code(cell, device=device, inputs=inputs, outputs=outputs,
+                          user_ns=self.shell.user_ns, execution=self.shell.execution_count)
 
         @line_magic("kinfo")
         def kinfo(self, line: str = "") -> None:

@@ -45,7 +45,7 @@ pub fn evalLine(allocator: std.mem.Allocator, session: *Session, raw_line: []con
     if (trimmed[0] == '/' and std.mem.indexOfScalar(u8, trimmed, '\n') == null) return .empty;
 
     const suppress_output = trimmed[trimmed.len - 1] == ';';
-    const val = session.eval(trimmed) catch |err| {
+    const val = session.eval(raw_line) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .err = @errorName(err) };
     };

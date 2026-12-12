@@ -22,7 +22,7 @@ pip install kiwi-array
 pip install "kiwi-array[jupyter]"
 ```
 
-Each `kiwi-array` wheel bundles the native `kiwi` CLI and `libkiwi_bridge` shared library (~1.0 MB).
+Each `kiwi-array` wheel bundles the native `kiwi` CLI and `libkiwi_bridge` shared library. Prebuilt Linux x86_64 wheels and archives require an x86-64-v3 CPU. The wheel tag does not check the CPU feature level.
 
 Apple apps for iOS, iPadOS, macOS, and watchOS are available on the
 [App Store](https://apps.apple.com/app/kiwi-programming/id6761279677).
@@ -59,6 +59,7 @@ No CMake, MLX, or third-party C/C++ libraries are required.
 ```sh
 zig build -Doptimize=ReleaseFast       # installs bin/kiwi, lib/libkiwi_v2.a, lib/libkiwi_bridge.*, include/kiwi.h
 zig build cli -Doptimize=ReleaseFast   # CLI / REPL binary only
+zig build cli bridge -Doptimize=ReleaseSmall -p zig-small  # smaller binaries, slower on some workloads
 zig build bridge -Doptimize=ReleaseFast
 zig build wasm                         # wasm32-freestanding modules (simd128 + baseline)
 zig build test                         # unit, OOM, differential, and fuzz tests

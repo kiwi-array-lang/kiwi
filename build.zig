@@ -4,6 +4,8 @@ pub fn build(b: *std.Build) void {
     const target = b.standardTargetOptions(.{});
     const optimize = b.standardOptimizeOption(.{});
 
+    const options = b.addOptions();
+    options.addOption(bool, "locations", b.option(bool, "locations", "Include source locations in evaluation errors") orelse true);
     const is_release = optimize != .debug;
     const release_unwind: ?std.builtin.UnwindTables = if (is_release) .none else null;
 
@@ -19,8 +21,15 @@ pub fn build(b: *std.Build) void {
     }
 
     // 1. Unit, OOM, differential oracle, and fuzz tests (`zig build test`)
+    const test_module = b.createModule(.{
+        .root_source_file = b.path("src/test_root.zig"),
+        .target = target,
+        .optimize = optimize,
+        .link_libc = core_module.link_libc,
+    });
+    test_module.addOptions("kiwi_options", options);
     const unit_tests = b.addTest(.{
-        .root_module = core_module,
+        .root_module = test_module,
     });
     const run_unit_tests = b.addRunArtifact(unit_tests);
     const test_step = b.step("test", "Run kiwi-zig-v2 unit, OOM, differential, and fuzz tests");
@@ -37,6 +46,7 @@ pub fn build(b: *std.Build) void {
     if (target.result.os.tag != .freestanding and target.result.cpu.arch != .wasm32) {
         cli_mod.link_libc = true;
     }
+    cli_mod.addOptions("kiwi_options", options);
     cli_mod.addImport("kiwi", core_module);
     const cli_exe = b.addExecutable(.{
         .name = "kiwi",
@@ -56,6 +66,7 @@ pub fn build(b: *std.Build) void {
         .unwind_tables = release_unwind,
     });
     bridge_mod.link_libc = true;
+    bridge_mod.addOptions("kiwi_options", options);
     bridge_mod.addImport("kiwi", core_module);
     const bridge_lib = b.addLibrary(.{
         .name = "kiwi_v2",
@@ -73,6 +84,7 @@ pub fn build(b: *std.Build) void {
         .unwind_tables = release_unwind,
     });
     bridge_shared_mod.link_libc = true;
+    bridge_shared_mod.addOptions("kiwi_options", options);
     bridge_shared_mod.addImport("kiwi", core_module);
     const bridge_shared = b.addLibrary(.{
         .name = "kiwi_bridge",
@@ -98,6 +110,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .small,
         .strip = true,
     });
+    wasm_module.addOptions("kiwi_options", options);
     wasm_module.addImport("kiwi", b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = wasm_target,
@@ -122,6 +135,7 @@ pub fn build(b: *std.Build) void {
         .optimize = .small,
         .strip = true,
     });
+    wasm_base_module.addOptions("kiwi_options", options);
     wasm_base_module.addImport("kiwi", b.createModule(.{
         .root_source_file = b.path("src/root.zig"),
         .target = wasm_base_target,
@@ -146,20 +160,29 @@ pub fn build(b: *std.Build) void {
         break :blk true;
     };
     if (has_harness) {
-        const core_fast = b.createModule(.{
+        const power_tests = b.addTest(.{ .root_module = b.createModule(.{
+            .root_source_file = b.path("tools/power.zig"),
+            .target = target,
+            .optimize = optimize,
+        }) });
+        test_step.dependOn(&b.addRunArtifact(power_tests).step);
+
+        const debug_harness = b.option(bool, "debug-harness", "Enable runtime safety checks in the internal harness") orelse false;
+        const harness_core = b.createModule(.{
             .root_source_file = b.path("src/root.zig"),
             .target = target,
-            .optimize = .fast,
+            .optimize = if (debug_harness) .debug else .fast,
         });
         if (target.result.os.tag != .freestanding and target.result.cpu.arch != .wasm32) {
-            core_fast.link_libc = true;
+            harness_core.link_libc = true;
         }
         const harness_mod = b.createModule(.{
             .root_source_file = b.path("tools/harness.zig"),
             .target = target,
-            .optimize = .fast,
+            .optimize = if (debug_harness) .debug else .fast,
         });
-        harness_mod.addImport("kiwi", core_fast);
+        harness_mod.addOptions("kiwi_options", options);
+        harness_mod.addImport("kiwi", harness_core);
         const harness_exe = b.addExecutable(.{
             .name = "kiwi_v2_harness",
             .root_module = harness_mod,
@@ -217,7 +240,7 @@ pub fn build(b: *std.Build) void {
 
         const run_diff = b.addRunArtifact(harness_exe);
         run_diff.addArg("diff");
-        const diff_step = b.step("diff", "Run 250 seeded differential K expressions against vendored growler-k");
+        const diff_step = b.step("diff", "Run 1280 seeded differential K expressions against vendored growler-k");
         diff_step.dependOn(&run_diff.step);
 
         const run_gpu_check = b.addRunArtifact(harness_exe);

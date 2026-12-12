@@ -73,8 +73,7 @@ fn scalarAs(comptime T: type, v: Value) T {
             @floatCast(v.asFloat())
         else if (v.isBool())
             (if (v.asBool()) @as(T, 1.0) else @as(T, 0.0))
-        else
-            @floatFromInt(v.asInt()),
+        else if (v.asInt() == value_mod.int_null) std.math.nan(T) else @floatFromInt(v.asInt()),
         else => @compileError("unsupported scalar target type"),
     };
 }
@@ -170,7 +169,7 @@ inline fn convertElem(comptime WorkT: type, x: anytype) WorkT {
             else => @compileError("unsupported InT"),
         },
         .float => switch (@typeInfo(InT)) {
-            .int => @floatFromInt(x),
+            .int => if (InT == i64 and x == value_mod.int_null) std.math.nan(WorkT) else @floatFromInt(x),
             .float => @floatCast(x),
             else => @compileError("unsupported InT"),
         },
@@ -213,7 +212,7 @@ noinline fn loadChunkCore(comptime WorkT: type, hdr: *const ObjHeader, start: us
     switch (hdr.kind) {
         .range_array => {
             const r: *const RangeArray = @fieldParentPtr("header", hdr);
-            var cur = r.start + @as(i64, @intCast(start)) * r.step;
+            var cur = r.start +% @as(i64, @intCast(start)) *% r.step;
             for (out) |*dst| {
                 dst.* = convertElem(WorkT, cur);
                 cur +%= r.step;
@@ -344,6 +343,46 @@ fn loadStridedND(comptime WorkT: type, view: *const StridedView, start: usize, o
 // ---------------------------------------------------------------------------
 // Homogeneous SIMD Chunk Compute Kernels (with inline SIMD overflow checks)
 // ---------------------------------------------------------------------------
+
+// The i64 minimum is reserved for 0N. Never feed a null lane into an
+// overflow check: 0N * 2, for example, is missing rather than overflow.
+pub fn checkedInt(op: BinaryOp, a: i64, b: i64) KError!i64 {
+    if (a == value_mod.int_null or b == value_mod.int_null) return value_mod.int_null;
+    const r = switch (op) {
+        .add => @addWithOverflow(a, b),
+        .sub => @subWithOverflow(a, b),
+        .mul => @mulWithOverflow(a, b),
+        .min => return @min(a, b),
+        .max => return @max(a, b),
+        .div => unreachable,
+    };
+    if (r[1] != 0) return error.Domain;
+    return r[0];
+}
+
+noinline fn hasNull(data: []const i64) bool {
+    return std.mem.indexOfScalar(i64, data, value_mod.int_null) != null;
+}
+
+fn hasIntNull(h: *const ObjHeader) bool {
+    if (h.dtype != .i64) return false;
+    if (h.kind == .range_array) return @as(*const RangeArray, @fieldParentPtr("header", h)).hasIntNull();
+    if (integerSpan(.i64, h)) |s| return hasNull(s);
+    var buf: [chunk_len]i64 = undefined;
+    const len = array_mod.arrayLen(h);
+    var i: usize = 0;
+    while (i < len) : (i += chunk_len) {
+        const part = buf[0..@min(len - i, chunk_len)];
+        loadChunk(i64, h, i, part);
+        if (hasNull(part)) return true;
+    }
+    return false;
+}
+
+noinline fn nullableChunk(op: BinaryOp, a: []const i64, b: []const i64, dst: []i64) bool {
+    for (dst, 0..) |*x, i| x.* = checkedInt(op, a[if (a.len == 1) 0 else i], b[if (b.len == 1) 0 else i]) catch return false;
+    return true;
+}
 
 /// Runs `dst = a op b` for signed integer `T`. Returns `false` if any element overflows.
 fn simdIntBinaryChecked(comptime T: type, comptime op: BinaryOp, a: []const T, b: []const T, dst: []T) bool {
@@ -677,7 +716,9 @@ noinline fn binaryIntWithPromotion(
                     break :b b_buf[0..count];
                 };
                 const target_slice = if (stage_chunk) tmp_out[0..count] else dst[i .. i + count];
-                const ok_chunk = switch (op) {
+                const ok_chunk = if (T == i64 and (hasNull(a_slice) or hasNull(b_slice)))
+                    nullableChunk(op, a_slice, b_slice, target_slice)
+                else switch (op) {
                     .div => unreachable,
                     inline .add, .sub, .mul, .min, .max => |cop| simdIntBinaryChecked(T, cop, a_slice, b_slice, target_slice),
                 };
@@ -941,7 +982,8 @@ pub fn simdFloatBinaryScalar(
 pub fn simdCompareScalarWord(comptime T: type, comptime op: CompareOp, a: []const T, sc: T) u64 {
     std.debug.assert(a.len <= 64);
     const n = a.len;
-    const lanes = simdLanes(T);
+    // Pack a full 16 comparison bits per iteration on ARM64.
+    const lanes = if (builtin.cpu.arch == .aarch64) @max(16, simdLanes(T)) else simdLanes(T);
     const Vec = @Vector(lanes, T);
     const vsc: Vec = @splat(sc);
     const MaskInt = @Int(.unsigned, lanes);
@@ -1114,7 +1156,9 @@ noinline fn binaryIntScalarWithPromotion(
                     break :b a_buf[0..count];
                 };
                 const target_slice = if (stage_chunk) tmp_out[0..count] else dst[i .. i + count];
-                const ok_chunk = switch (op) {
+                const ok_chunk = if (T == i64 and (sc == value_mod.int_null or hasNull(a_slice))) blk_null: {
+                    break :blk_null if (scalar_on_left) nullableChunk(op, &.{sc}, a_slice, target_slice) else nullableChunk(op, a_slice, &.{sc}, target_slice);
+                } else switch (op) {
                     .div => unreachable,
                     inline .add, .sub, .mul, .min, .max => |cop| simdIntBinaryScalarChecked(T, cop, a_slice, sc, scalar_on_left, target_slice),
                 };
@@ -1246,7 +1290,9 @@ pub noinline fn compareArrayScalar(
             if (array_mod.contiguousSlice(dt, arr_hdr)) |s| {
                 if (comptime (morsel_mod.supported and (dt == .i32 or dt == .i64 or dt == .f32 or dt == .f64))) {
                     if (pool) |p| {
-                        if (len >= parallel_min_len) {
+                        // Scalar comparisons do little work per byte. Amortize
+                        // dispatch over at least 1.5 MiB of contiguous input.
+                        if (len >= (1536 * 1024) / @sizeOf(T)) {
                             const Ctx = struct { op: CompareOp, src: []const T, sc: T, dst: []u64, total_len: usize };
                             const worker = struct {
                                 fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
@@ -1300,6 +1346,22 @@ pub noinline fn scanFlatWithPool(heap: *Heap, pool: ?*MorselPool, comptime op: S
     const dims = array_mod.arrayDims(hdr, &scratch);
     const out_dims: ?[]const usize = if (dims.len >= 2) dims else null;
     const len = array_mod.arrayLen(hdr);
+
+    // Scan opcodes and derived scans must agree. Once a null enters an
+    // integer prefix, subsequent prefixes remain null, including across chunks.
+    if (hasIntNull(hdr)) {
+        const d = try heap.allocDense(.i64, len, out_dims);
+        errdefer heap.releaseHeader(&d.header);
+        const dst = d.payloadMut(.i64);
+        loadChunk(i64, hdr, 0, dst);
+        const bin: BinaryOp = switch (op) {
+            .add => .add,
+            .min => .min,
+            .max => .max,
+        };
+        for (1..len) |i| dst[i] = try checkedInt(bin, dst[i - 1], dst[i]);
+        return Value.obj(&d.header);
+    }
 
     // Packed `.bit` word-level prefix-AND (`.min`) and prefix-OR (`.max`)
     if (hdr.dtype == .bit and (op == .min or op == .max)) {
@@ -1382,7 +1444,7 @@ pub noinline fn scanFlatWithPool(heap: *Heap, pool: ?*MorselPool, comptime op: S
                                     const hi = @min(c.s.len, lo + c.csz);
                                     var a = c.s[lo];
                                     c.d[lo] = a;
-                                    for (lo + 1 .. hi) |k| {
+                                    for (lo + 1..hi) |k| {
                                         a = if (op == .min) @min(a, c.s[k]) else @max(a, c.s[k]);
                                         c.d[k] = a;
                                     }
@@ -1432,28 +1494,31 @@ pub noinline fn scanFlatWithPool(heap: *Heap, pool: ?*MorselPool, comptime op: S
                         break :blk Value.obj(&out.header);
                     }
                 }
+                // Seed once, preserving signed zero and strict left-to-right
+                // order. Only non-contiguous inputs need chunking.
                 var buf: [chunk_len]T = undefined;
-                var acc: T = 0;
+                var acc: T = undefined;
                 var i: usize = 0;
-                while (i < len) : (i += chunk_len) {
-                    const count = @min(chunk_len, len - i);
-                    const slice = if (fast) |s| s[i .. i + count] else b: {
+                while (i < len) {
+                    const slice = fast orelse blk_slice: {
+                        const count = @min(chunk_len, len - i);
                         loadChunk(T, hdr, i, buf[0..count]);
-                        break :b buf[0..count];
+                        break :blk_slice buf[0..count];
                     };
-                    for (slice, 0..) |x, j| {
-                        const idx = i + j;
-                        if (idx == 0) {
-                            acc = x;
-                        } else {
-                            acc = switch (op) {
-                                .add => acc + x,
-                                .min => @min(acc, x),
-                                .max => @max(acc, x),
-                            };
-                        }
-                        dst[idx] = acc;
+                    const skip: usize = @intFromBool(i == 0);
+                    if (i == 0) {
+                        acc = slice[0];
+                        dst[0] = acc;
                     }
+                    for (slice[skip..], dst[i + skip .. i + slice.len]) |x, *slot| {
+                        acc = switch (op) {
+                            .add => acc + x,
+                            .min => @min(acc, x),
+                            .max => @max(acc, x),
+                        };
+                        slot.* = acc;
+                    }
+                    i += slice.len;
                 }
                 break :blk Value.obj(&out.header);
             },
@@ -1461,7 +1526,13 @@ pub noinline fn scanFlatWithPool(heap: *Heap, pool: ?*MorselPool, comptime op: S
         };
     }
 
-    const start_dt: DType = if (hdr.dtype == .bit) .i8 else hdr.dtype;
+    var start_dt: DType = if (hdr.dtype == .bit) .i8 else hdr.dtype;
+    // The final prefix alone can prove that a narrow allocation would be
+    // discarded. Keep overflow checks for interior extrema and i64 overflow.
+    if (op == .add and hdr.kind == .range_array and start_dt == .i32 and len > 1) {
+        const r: *const RangeArray = @fieldParentPtr("header", hdr);
+        if (std.math.cast(i32, rangeSum(r)) == null) start_dt = .i64;
+    }
     if (comptime (morsel_mod.supported and op == .add)) {
         if (start_dt == .i64 and pool != null and len >= parallel_min_len) {
             if (array_mod.contiguousSlice(.i64, hdr)) |src64| {
@@ -1570,7 +1641,11 @@ fn scanIntWithPromotion(
 
             const fast = array_mod.contiguousSlice(comptime_dt, hdr);
             var buf: [chunk_len]T = undefined;
-            var acc: T = if (resume_at > 0) dst[resume_at - 1] else 0;
+            var acc: T = if (resume_at > 0) dst[resume_at - 1] else switch (op) {
+                .add => 0,
+                .min => std.math.maxInt(T),
+                .max => std.math.minInt(T),
+            };
 
             var i: usize = resume_at;
             while (i < len) : (i += chunk_len) {
@@ -1579,13 +1654,9 @@ fn scanIntWithPromotion(
                     loadChunk(T, hdr, i, buf[0..count]);
                     break :b buf[0..count];
                 };
-                for (slice, 0..) |x, j| {
-                    const idx = i + j;
-                    if (idx == 0) {
-                        acc = x;
-                        dst[0] = acc;
-                    } else switch (op) {
-                        .add => {
+                for (slice, i..) |x, idx| {
+                    acc = switch (op) {
+                        .add => sum: {
                             const r = @addWithOverflow(acc, x);
                             if (r[1] != 0) {
                                 const wider = nextWiderIntDType(comptime_dt) orelse return error.Domain;
@@ -1593,18 +1664,12 @@ fn scanIntWithPromotion(
                                 heap.releaseHeader(&out.header);
                                 break :blk promoted;
                             }
-                            acc = r[0];
-                            dst[idx] = acc;
+                            break :sum r[0];
                         },
-                        .min => {
-                            acc = @min(acc, x);
-                            dst[idx] = acc;
-                        },
-                        .max => {
-                            acc = @max(acc, x);
-                            dst[idx] = acc;
-                        },
-                    }
+                        .min => @min(acc, x),
+                        .max => @max(acc, x),
+                    };
+                    dst[idx] = acc;
                 }
             }
             break :blk Value.obj(&out.header);
@@ -1617,10 +1682,17 @@ fn scanIntWithPromotion(
 // Reductions (`+/`, `&/`, `|/`) — O(1) range, @popCount bit, SIMD + MorselPool
 // ---------------------------------------------------------------------------
 
+fn rangeSum(r: *const RangeArray) i128 {
+    const n: i128 = r.len;
+    const ends = 2 * @as(i128, r.start) + (n - 1) * r.step;
+    return if (r.len & 1 == 0) @divExact(n, 2) * ends else n * @divExact(ends, 2);
+}
+
 pub fn reduceFlat(heap: *Heap, pool: ?*MorselPool, op: ReduceOp, hdr: *const ObjHeader) KError!Value {
     const len = array_mod.arrayLen(hdr);
     if (!hdr.dtype.isNumeric()) return error.Type;
 
+    if (hasIntNull(hdr)) return heap.intValue(value_mod.int_null);
     // Empty identities (K convention)
     if (len == 0) {
         return switch (op) {
@@ -1636,7 +1708,7 @@ pub fn reduceFlat(heap: *Heap, pool: ?*MorselPool, op: ReduceOp, hdr: *const Obj
         const last_i128 = @as(i128, r.start) + @as(i128, @intCast(len - 1)) * @as(i128, r.step);
         return switch (op) {
             .sum => blk: {
-                const sum_i128 = @divExact(@as(i128, @intCast(len)) * (@as(i128, r.start) + last_i128), 2);
+                const sum_i128 = rangeSum(r);
                 const sum_i64 = std.math.cast(i64, sum_i128) orelse return error.Domain;
                 break :blk try heap.intValue(sum_i64);
             },
@@ -1711,25 +1783,43 @@ pub fn reduceFlat(heap: *Heap, pool: ?*MorselPool, op: ReduceOp, hdr: *const Obj
     return try heap.intValue(res);
 }
 
+// Keep the same four accumulators and tail order as summing a materialized
+// product. A reversed operand needs only one lane shuffle per vector.
+fn sumSlice(comptime T: type, slice: []const T, reverse: anytype) T {
+    const product = @TypeOf(reverse) != @TypeOf(null);
+    const lanes = simdLanes(T);
+    const Vec = @Vector(lanes, T);
+    var acc: [4]Vec = @splat(@splat(0));
+    var i: usize = 0;
+    while (i + lanes * 4 <= slice.len) : (i += lanes * 4) {
+        inline for (0..4) |j| {
+            const k = i + j * lanes;
+            const x: Vec = slice[k..][0..lanes].*;
+            if (product) {
+                const y: Vec = reverse[slice.len - k - lanes ..][0..lanes].*;
+                acc[j] += x * std.simd.reverseOrder(y);
+            } else acc[j] += x;
+        }
+    }
+    var sum: T = @reduce(.Add, (acc[0] + acc[1]) + (acc[2] + acc[3]));
+    while (i < slice.len) : (i += 1) sum += if (product) slice[i] * reverse[slice.len - 1 - i] else slice[i];
+    return sum;
+}
+
+pub fn reversedDot(comptime dt: DType, lhs: *const ObjHeader, rhs: *const ObjHeader) ?Value {
+    const left = array_mod.contiguousSlice(dt, lhs);
+    const a = left orelse array_mod.contiguousSlice(dt, rhs) orelse return null;
+    const b = reversedSpan(dt, if (left != null) rhs else lhs) orelse return null;
+    std.debug.assert(a.len == b.len);
+    const sum = sumSlice(dt.ElemType(), a, b);
+    return if (dt == .f32) Value.float32(sum) else Value.float(sum);
+}
+
 fn reduceFloatSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) T {
+    if (comptime op == .sum) return sumSlice(T, slice, null);
     const lanes = simdLanes(T);
     const Vec = @Vector(lanes, T);
     var i: usize = 0;
-    if (comptime op == .sum) {
-        var acc0: Vec = @splat(0);
-        var acc1: Vec = @splat(0);
-        var acc2: Vec = @splat(0);
-        var acc3: Vec = @splat(0);
-        while (i + lanes * 4 <= slice.len) : (i += lanes * 4) {
-            acc0 += slice[i..][0..lanes].*;
-            acc1 += slice[i + lanes ..][0..lanes].*;
-            acc2 += slice[i + lanes * 2 ..][0..lanes].*;
-            acc3 += slice[i + lanes * 3 ..][0..lanes].*;
-        }
-        var sum: T = @reduce(.Add, (acc0 + acc1) + (acc2 + acc3));
-        while (i < slice.len) : (i += 1) sum += slice[i];
-        return sum;
-    }
     var acc0: Vec = @splat(slice[0]);
     var acc1: Vec = @splat(slice[0]);
     while (i + lanes * 2 <= slice.len) : (i += lanes * 2) {
@@ -1888,8 +1978,26 @@ noinline fn reduceIntSliceDispatch(comptime T: type, op: ReduceOp, slice: []cons
     };
 }
 
+fn reversedSpan(comptime dt: DType, hdr: *const ObjHeader) ?[]const dt.ElemType() {
+    if (hdr.kind == .strided_view and hdr.rank == 1 and hdr.dtype == dt) {
+        const v: *const StridedView = @fieldParentPtr("header", hdr);
+        if (v.strides[0] == -1 and v.len != 0) {
+            const end = v.elem_offset + 1;
+            return v.base.payloadConst(dt)[end - v.len .. end];
+        }
+    }
+    return null;
+}
+
+// Integer addition (modulo 2^64), min and max are order-independent.
+// A reversed contiguous vector can use the same SIMD loop as its base.
+fn integerSpan(comptime dt: DType, hdr: *const ObjHeader) ?[]const dt.ElemType() {
+    if (reversedSpan(dt, hdr)) |span| return span;
+    return array_mod.contiguousSlice(dt, hdr);
+}
+
 fn reduceIntImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op: ReduceOp, hdr: *const ObjHeader, len: usize) KError!i64 {
-    if (array_mod.contiguousSlice(dt, hdr)) |slice| {
+    if (integerSpan(dt, hdr)) |slice| {
         if (if (comptime morsel_mod.supported) pool else null) |p| {
             if (len >= parallel_min_len) {
                 var partials: [morsel_mod.max_workers]i64 = @splat(switch (op) {
@@ -2158,13 +2266,20 @@ pub fn gradeVectorWithPool(heap: *Heap, pool: ?*MorselPool, hdr: *const ObjHeade
     const len = array_mod.arrayLen(hdr);
     if (len > std.math.maxInt(i32)) return error.Unsupported;
 
-    const dense = try array_mod.ensureDense(heap, @constCast(hdr));
-    defer heap.releaseHeader(&dense.header);
-
     const out = try heap.allocDense(.i32, len, null);
     errdefer heap.releaseHeader(&out.header);
     const dst = out.payloadMut(.i32);
     if (len == 0) return Value.obj(&out.header);
+
+    if (hdr.kind == .range_array) {
+        const r: *const RangeArray = @fieldParentPtr("header", hdr);
+        const reverse = if (ascending) r.step < 0 else r.step > 0;
+        for (dst, 0..) |*d, i| d.* = @intCast(if (reverse) len - 1 - i else i);
+        return Value.obj(&out.header);
+    }
+
+    const dense = try array_mod.ensureDense(heap, @constCast(hdr));
+    defer heap.releaseHeader(&dense.header);
 
     switch (dense.header.dtype) {
         .bit => {
@@ -2216,8 +2331,8 @@ pub fn gradeVectorWithPool(heap: *Heap, pool: ?*MorselPool, hdr: *const ObjHeade
             },
             else => unreachable,
         },
-        .i16 => try gradeSignedIntFast(i16, u32, heap, pool, dense.payloadConst(.i16), dst, ascending),
-        .i32 => try gradeSignedIntFast(i32, u32, heap, pool, dense.payloadConst(.i32), dst, ascending),
+        .i16 => try gradeCompactOrRadix(i16, u32, heap, pool, dense.payloadConst(.i16), dst, ascending),
+        .i32 => try gradeCompactOrRadix(i32, u32, heap, pool, dense.payloadConst(.i32), dst, ascending),
         .f16, .bf16 => {
             const tmp = try heap.backing.alloc(f32, len);
             defer heap.backing.free(tmp);
@@ -2225,8 +2340,8 @@ pub fn gradeVectorWithPool(heap: *Heap, pool: ?*MorselPool, hdr: *const ObjHeade
             try radixGradeU32Direct(heap.backing, pool, @ptrCast(tmp.ptr), .f32_t, len, dst, ascending);
         },
         .f32 => try radixGradeU32Direct(heap.backing, pool, @ptrCast(dense.payloadConst(.f32).ptr), .f32_t, len, dst, ascending),
-        .i64 => try gradeSignedIntFast(i64, u64, heap, pool, dense.payloadConst(.i64), dst, ascending),
-        .f64 => try radixGradeNumeric(u64, heap, dense.payloadConst(.f64), dst, ascending),
+        .i64 => try gradeCompactOrRadix(i64, u64, heap, pool, dense.payloadConst(.i64), dst, ascending),
+        .f64 => try gradeCompactOrRadix(f64, u64, heap, pool, dense.payloadConst(.f64), dst, ascending),
         else => return error.Type,
     }
     return Value.obj(&out.header);
@@ -2665,20 +2780,7 @@ pub noinline fn filter1DBitMask(
     const dt = x_hdr.dtype;
     if (dt == .val or dt == .bit) return null;
     const eb: u8 = @intCast(dt.elemBytes());
-    const src_bytes: [*]const u8 = if (x_hdr.kind == .dense_array) blk: {
-        const xd: *const DenseHeader = @fieldParentPtr("header", x_hdr);
-        if (comptime heap_mod.is_gpu_host) {
-            if (xd.header.flags.gpu_dirty) if (heap_mod.gpu_sync_fn) |f| f(xd);
-        }
-        break :blk xd.rawBytesConst() + heap_mod.dense_payload_offset;
-    } else if (x_hdr.kind == .strided_view) blk: {
-        const sv: *const StridedView = @fieldParentPtr("header", x_hdr);
-        if (!sv.isContiguous()) return null;
-        if (comptime heap_mod.is_gpu_host) {
-            if (sv.base.header.flags.gpu_dirty) if (heap_mod.gpu_sync_fn) |f| f(sv.base);
-        }
-        break :blk sv.base.rawBytesConst() + heap_mod.dense_payload_offset + sv.elem_offset * eb;
-    } else return null;
+    const src_bytes = array_mod.contiguousBytes(x_hdr) orelse return null;
 
     if (active_len == 0) {
         const empty = try heap.allocDense(dt, 0, null);
@@ -2888,16 +2990,7 @@ noinline fn radixGradeU32Direct(
             keys_buf[i] = readRadixKey32(raw_ptr, kind, i, ascending);
             dst[i] = @intCast(i);
         }
-        var i: usize = 1;
-        while (i < len) : (i += 1) {
-            const idx = dst[i];
-            const key = keys_buf[@intCast(idx)];
-            var j = i;
-            while (j > 0 and keys_buf[@intCast(dst[j - 1])] > key) : (j -= 1) {
-                dst[j] = dst[j - 1];
-            }
-            dst[j] = idx;
-        }
+        stableGradeSmall(&keys_buf, dst);
         return;
     }
 
@@ -3146,54 +3239,76 @@ noinline fn radixGradeU32Direct(
     }
 }
 
-fn gradeSignedIntFast(comptime T: type, comptime K: type, heap: *Heap, pool: ?*MorselPool, items: []const T, dst: []i32, ascending: bool) KError!void {
+// A compact ordered key interval can serve both stable grade and first
+// occurrence. Only remove bits proven identical across the entire input.
+pub const CompactKeys = struct {
+    low: u64,
+    shift: u6,
+    count: usize,
+
+    inline fn key(x: anytype) u64 {
+        return switch (@typeInfo(@TypeOf(x))) {
+            .float => toRadixKey(u64, x, true),
+            .int => @as(u64, @bitCast(@as(i64, x))) ^ (@as(u64, 1) << 63),
+            else => unreachable,
+        };
+    }
+
+    pub inline fn index(self: CompactKeys, x: anytype) usize {
+        return @intCast((key(x) - self.low) >> self.shift);
+    }
+
+    pub fn from(items: anytype, max_span: usize) ?CompactKeys {
+        // More keys can only widen the interval or reduce the common shift.
+        // Reject wide float data early, but never accept from a sample.
+        if (@TypeOf(items[0]) == f64 and items.len > 32)
+            _ = measure(items[0..32], max_span) orelse return null;
+        return measure(items, max_span);
+    }
+
+    fn measure(items: anytype, max_span: usize) ?CompactKeys {
+        const first = key(items[0]);
+        var low = first;
+        var high = first;
+        var varying: u64 = 0;
+        for (items[1..]) |x| {
+            const k = key(x);
+            low = @min(low, k);
+            high = @max(high, k);
+            if (comptime @TypeOf(x) == f64) varying |= k ^ first;
+        }
+        const shift: u6 = if (varying == 0) 0 else @intCast(@ctz(varying));
+        const span = (high - low) >> shift;
+        if (span > max_span) return null;
+        return .{ .low = low, .shift = shift, .count = @intCast(span + 1) };
+    }
+};
+
+fn gradeCompactOrRadix(comptime T: type, comptime K: type, heap: *Heap, pool: ?*MorselPool, items: []const T, dst: []i32, ascending: bool) KError!void {
     const len = items.len;
     if (len >= 64) {
-        var lo: i64 = items[0];
-        var hi: i64 = items[0];
-        for (items[1..]) |x| {
-            const v: i64 = x;
-            if (v < lo) lo = v;
-            if (v > hi) hi = v;
-        }
-        if (lo == hi) {
-            for (dst, 0..) |*slot, i| slot.* = @intCast(i);
-            return;
-        }
-        const diff_opt = std.math.sub(i64, hi, lo) catch null;
-        if (diff_opt) |diff_i64| {
-            const span_u64: u64 = @intCast(diff_i64);
-            if (span_u64 <= 131072 and span_u64 <= len * 2) {
-                const nbuckets: usize = @intCast(span_u64 + 1);
-                const counts = heap.backing.alloc(u32, nbuckets) catch return error.OutOfMemory;
-                defer heap.backing.free(counts);
-                @memset(counts, 0);
-                for (items) |x| {
-                    counts[@intCast(@as(i64, x) - lo)] += 1;
-                }
-                var acc: u32 = 0;
-                if (ascending) {
-                    for (counts) |*c| {
-                        const n = c.*;
-                        c.* = acc;
-                        acc += n;
-                    }
-                } else {
-                    var b = nbuckets;
-                    while (b > 0) {
-                        b -= 1;
-                        const n = counts[b];
-                        counts[b] = acc;
-                        acc += n;
-                    }
-                }
-                for (items, 0..) |x, i| {
-                    const slot = &counts[@intCast(@as(i64, x) - lo)];
-                    dst[slot.*] = @intCast(i);
-                    slot.* += 1;
-                }
+        if (CompactKeys.from(items, @min(131072, len * 2))) |bins| {
+            if (bins.count == 1) {
+                for (dst, 0..) |*slot, i| slot.* = @intCast(i);
                 return;
             }
+            const counts = try heap.backing.alloc(u32, bins.count);
+            defer heap.backing.free(counts);
+            @memset(counts, 0);
+            for (items) |x| counts[bins.index(x)] += 1;
+            var acc: u32 = 0;
+            for (0..counts.len) |i| {
+                const slot = &counts[if (ascending) i else counts.len - 1 - i];
+                const n = slot.*;
+                slot.* = acc;
+                acc += n;
+            }
+            for (items, 0..) |x, i| {
+                const slot = &counts[bins.index(x)];
+                dst[slot.*] = @intCast(i);
+                slot.* += 1;
+            }
+            return;
         }
     }
     if (comptime K == u32) {
@@ -3223,6 +3338,20 @@ inline fn toRadixKey(comptime K: type, x: anytype, ascending: bool) K {
     return if (ascending) ord else ~ord;
 }
 
+// Equal keys stay in input order. Both radix paths use this for <= 32 rows.
+fn stableGradeSmall(keys: anytype, dst: []i32) void {
+    var i: usize = 1;
+    while (i < dst.len) : (i += 1) {
+        const idx = dst[i];
+        const key = keys[@intCast(idx)];
+        var j = i;
+        while (j > 0 and keys[@intCast(dst[j - 1])] > key) : (j -= 1) {
+            dst[j] = dst[j - 1];
+        }
+        dst[j] = idx;
+    }
+}
+
 fn radixGradeNumeric(comptime K: type, heap: *Heap, items: anytype, dst: []i32, ascending: bool) KError!void {
     const len = items.len;
     if (len <= 32) {
@@ -3231,17 +3360,7 @@ fn radixGradeNumeric(comptime K: type, heap: *Heap, items: anytype, dst: []i32, 
             keys_buf[i] = toRadixKey(K, items[i], ascending);
             dst[i] = @intCast(i);
         }
-        // Stable insertion sort on small vectors (zero heap scratch)
-        var i: usize = 1;
-        while (i < len) : (i += 1) {
-            const idx = dst[i];
-            const key = keys_buf[@intCast(idx)];
-            var j = i;
-            while (j > 0 and keys_buf[@intCast(dst[j - 1])] > key) : (j -= 1) {
-                dst[j] = dst[j - 1];
-            }
-            dst[j] = idx;
-        }
+        stableGradeSmall(&keys_buf, dst);
         return;
     }
 
@@ -3367,19 +3486,90 @@ pub fn findScalarSimd(comptime T: type, hay: []const T, needle: T) ?usize {
     return null;
 }
 
-fn findVectorHash(comptime K: type, alloc: std.mem.Allocator, hay_keys: []const K, qry_keys: []const K, dst: []i32, not_found: i32) KError!void {
-    var map: std.AutoHashMapUnmanaged(K, i32) = .empty;
-    defer map.deinit(alloc);
-    try map.ensureTotalCapacity(alloc, @intCast(hay_keys.len));
-    for (hay_keys, 0..) |x, i| {
-        const gop = map.getOrPutAssumeCapacity(x);
-        if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+/// Open addressing over the source itself. Each slot holds only a row
+/// (find, unique) or a group id (resolved via the first row of each group).
+pub const KeyIndex = struct {
+    const empty = std.math.maxInt(u32);
+    slots: []u32,
+    shift: u6,
+    data: [*]const u8,
+    dtype: DType,
+
+    pub fn init(alloc: std.mem.Allocator, dense: *const DenseHeader, mode: enum { rows, groups }) KError!KeyIndex {
+        if (dense.len > std.math.maxInt(u32)) return error.Unsupported;
+        const expected = if (mode == .groups) @min(dense.len, 1024) else dense.len;
+        const needed = std.math.add(usize, expected, expected / 4 + 1) catch return error.OutOfMemory;
+        const cap = std.math.ceilPowerOfTwo(usize, @max(2, needed)) catch return error.OutOfMemory;
+        dense.syncToHost();
+        return allocate(alloc, cap, dense.rawBytesConst() + heap_mod.dense_payload_offset, dense.header.dtype);
     }
-    for (qry_keys, dst) |q, *d| d.* = map.get(q) orelse not_found;
+
+    fn allocate(alloc: std.mem.Allocator, cap: usize, data: [*]const u8, dtype: DType) KError!KeyIndex {
+        const slots = try alloc.alloc(u32, cap);
+        @memset(slots, empty);
+        return .{ .slots = slots, .shift = @intCast(@clz(@as(u64, cap - 1))), .data = data, .dtype = dtype };
+    }
+
+    pub fn deinit(self: KeyIndex, alloc: std.mem.Allocator) void {
+        alloc.free(self.slots);
+    }
+
+    // Hash the high product bits so integral floats with identical low
+    // words distribute across the table too.
+    inline fn probe(self: KeyIndex, key: u64, first: ?[]const u32) *u32 {
+        const mask = self.slots.len - 1;
+        var slot: usize = @intCast((key *% 0x9E3779B97F4A7C15) >> self.shift);
+        while (true) : (slot = (slot + 1) & mask) {
+            const id = self.slots[slot];
+            if (id == empty or readKey(self.data, self.dtype, if (first) |rows| rows[id] else id) == key)
+                return &self.slots[slot];
+        }
+    }
+
+    pub inline fn firstRow(self: KeyIndex, i: usize) u32 {
+        const slot = self.probe(readKey(self.data, self.dtype, i), null);
+        if (slot.* == empty) slot.* = @intCast(i);
+        return slot.*;
+    }
+
+    // Aggregates may consume millions of rows for just a handful of groups.
+    // Rehash only first occurrences, keeping scratch proportional to group count.
+    fn grow(self: *KeyIndex, alloc: std.mem.Allocator, first: []const u32) KError!void {
+        const next = try allocate(alloc, self.slots.len * 2, self.data, self.dtype);
+        for (first, 0..) |row, id|
+            next.probe(readKey(self.data, self.dtype, row), first).* = @intCast(id);
+        self.deinit(alloc);
+        self.* = next;
+    }
+
+    pub inline fn groupId(self: *KeyIndex, alloc: std.mem.Allocator, i: usize, first: []const u32) KError!u32 {
+        const key = readKey(self.data, self.dtype, i);
+        var slot = self.probe(key, first);
+        if (slot.* != empty) return slot.*;
+        if (first.len >= self.slots.len - self.slots.len / 4) {
+            try self.grow(alloc, first);
+            slot = self.probe(key, first);
+        }
+        slot.* = @intCast(first.len);
+        return slot.*;
+    }
+};
+
+fn readKey(data: [*]const u8, dtype: DType, i: usize) u64 {
+    return switch (dtype) {
+        .i16 => @as([*]const u16, @ptrCast(@alignCast(data)))[i],
+        .i32, .sym => @as([*]const u32, @ptrCast(@alignCast(data)))[i],
+        .i64 => @as([*]const u64, @ptrCast(@alignCast(data)))[i],
+        .f16 => canonicalFloatKey(f32, u32, @floatCast(@as([*]const f16, @ptrCast(@alignCast(data)))[i])),
+        .bf16 => canonicalFloatKey(f32, u32, heap_mod.bf16ToF32(@as([*]const u16, @ptrCast(@alignCast(data)))[i])),
+        .f32 => canonicalFloatKey(f32, u32, @as([*]const f32, @ptrCast(@alignCast(data)))[i]),
+        .f64 => canonicalFloatKey(f64, u64, @as([*]const f64, @ptrCast(@alignCast(data)))[i]),
+        else => unreachable,
+    };
 }
 
 /// `haystack ? queries` on rank-1 numeric/byte vectors -> `i32` indices (`len` on miss).
-/// Uses O(N+M) 256-entry L1 LUT for `u8`/`i8`, and O(N+M) `u32`/`u64` hash lookup for wider types.
+/// Byte types use a 256-entry table. Wider types index the first matching row.
 pub fn findVector(heap: *Heap, haystack_hdr: *const ObjHeader, queries_hdr: *const ObjHeader) KError!Value {
     if (haystack_hdr.rank != 1 or queries_hdr.rank != 1) return error.Rank;
     if (haystack_hdr.dtype != queries_hdr.dtype) return error.Type;
@@ -3387,18 +3577,42 @@ pub fn findVector(heap: *Heap, haystack_hdr: *const ObjHeader, queries_hdr: *con
     const qlen = array_mod.arrayLen(queries_hdr);
     if (hlen > std.math.maxInt(i32)) return error.Unsupported;
 
-    const hay_dense = try array_mod.ensureDense(heap, @constCast(haystack_hdr));
-    defer heap.releaseHeader(&hay_dense.header);
-    const qry_dense = try array_mod.ensureDense(heap, @constCast(queries_hdr));
-    defer heap.releaseHeader(&qry_dense.header);
-
     const out = try heap.allocDense(.i32, qlen, null);
     errdefer heap.releaseHeader(&out.header);
     const dst = out.payloadMut(.i32);
     const not_found: i32 = @intCast(hlen);
 
+    if (haystack_hdr.kind == .range_array) {
+        const r: *const RangeArray = @fieldParentPtr("header", haystack_hdr);
+        var buf: [chunk_len]i64 = undefined;
+        var base: usize = 0;
+        while (base < qlen) : (base += chunk_len) {
+            const chunk = buf[0..@min(chunk_len, qlen - base)];
+            loadChunk(i64, queries_hdr, base, chunk);
+            for (chunk, dst[base..][0..chunk.len]) |q, *d| {
+                // Unsigned distance in the direction of the progression.
+                const delta: u64 = @bitCast(if (r.step < 0) r.start -% q else q -% r.start);
+                const step = @abs(r.step);
+                d.* = if (hlen == 0) not_found else if (step == 0)
+                    (if (delta == 0) @as(i32, 0) else not_found)
+                else if (delta / step < hlen and delta % step == 0)
+                    @intCast(delta / step)
+                else
+                    not_found;
+            }
+        }
+        return Value.obj(&out.header);
+    }
+
+    const hay_dense = try array_mod.ensureDense(heap, @constCast(haystack_hdr));
+    defer heap.releaseHeader(&hay_dense.header);
+    const qry_dense = try array_mod.ensureDense(heap, @constCast(queries_hdr));
+    defer heap.releaseHeader(&qry_dense.header);
+
     switch (hay_dense.header.dtype) {
         .u8, .i8 => {
+            hay_dense.syncToHost();
+            qry_dense.syncToHost();
             const hay = (hay_dense.rawBytesConst() + heap_mod.dense_payload_offset)[0..hlen];
             const qry = (qry_dense.rawBytesConst() + heap_mod.dense_payload_offset)[0..qlen];
             var lut: [256]i32 = undefined;
@@ -3408,54 +3622,28 @@ pub fn findVector(heap: *Heap, haystack_hdr: *const ObjHeader, queries_hdr: *con
             }
             for (qry, dst) |q, *d| d.* = lut[q];
         },
-        .i32, .sym => {
-            const hay: [*]const u32 = @ptrCast(@alignCast(hay_dense.rawBytesConst() + heap_mod.dense_payload_offset));
-            const qry: [*]const u32 = @ptrCast(@alignCast(qry_dense.rawBytesConst() + heap_mod.dense_payload_offset));
-            try findVectorHash(u32, heap.backing, hay[0..hlen], qry[0..qlen], dst, not_found);
-        },
-        .i64 => {
-            const hay: [*]const u64 = @ptrCast(@alignCast(hay_dense.rawBytesConst() + heap_mod.dense_payload_offset));
-            const qry: [*]const u64 = @ptrCast(@alignCast(qry_dense.rawBytesConst() + heap_mod.dense_payload_offset));
-            try findVectorHash(u64, heap.backing, hay[0..hlen], qry[0..qlen], dst, not_found);
-        },
-        .i16 => {
-            const hay_keys = try heap.backing.alloc(u32, hlen + qlen);
-            defer heap.backing.free(hay_keys);
-            const qry_keys = hay_keys[hlen..];
-            for (hay_dense.payloadConst(.i16), hay_keys[0..hlen]) |x, *k| k.* = @as(u16, @bitCast(x));
-            for (qry_dense.payloadConst(.i16), qry_keys) |x, *k| k.* = @as(u16, @bitCast(x));
-            try findVectorHash(u32, heap.backing, hay_keys[0..hlen], qry_keys, dst, not_found);
-        },
-        .f16, .bf16, .f32 => {
-            const hay_keys = try heap.backing.alloc(u32, hlen + qlen);
-            defer heap.backing.free(hay_keys);
-            const qry_keys = hay_keys[hlen..];
-            var fbuf: [chunk_len]f32 = undefined;
-            var i: usize = 0;
-            while (i < hlen) : (i += chunk_len) {
-                const cnt = @min(chunk_len, hlen - i);
-                loadChunk(f32, &hay_dense.header, i, fbuf[0..cnt]);
-                for (fbuf[0..cnt], hay_keys[i .. i + cnt]) |x, *k| k.* = canonicalFloatKey(f32, u32, x);
-            }
-            i = 0;
-            while (i < qlen) : (i += chunk_len) {
-                const cnt = @min(chunk_len, qlen - i);
-                loadChunk(f32, &qry_dense.header, i, fbuf[0..cnt]);
-                for (fbuf[0..cnt], qry_keys[i .. i + cnt]) |x, *k| k.* = canonicalFloatKey(f32, u32, x);
-            }
-            try findVectorHash(u32, heap.backing, hay_keys[0..hlen], qry_keys, dst, not_found);
-        },
-        .f64 => {
-            const hay_keys = try heap.backing.alloc(u64, hlen + qlen);
-            defer heap.backing.free(hay_keys);
-            const qry_keys = hay_keys[hlen..];
-            for (hay_dense.payloadConst(.f64), hay_keys[0..hlen]) |x, *k| k.* = canonicalFloatKey(f64, u64, x);
-            for (qry_dense.payloadConst(.f64), qry_keys) |x, *k| k.* = canonicalFloatKey(f64, u64, x);
-            try findVectorHash(u64, heap.backing, hay_keys[0..hlen], qry_keys, dst, not_found);
+        .i16, .i32, .sym, .i64, .f16, .bf16, .f32, .f64 => {
+            try findFirstRows(heap.backing, hay_dense, qry_dense, dst, not_found);
         },
         else => return error.Type,
     }
     return Value.obj(&out.header);
+}
+
+/// Homogeneous vector find and single-key left joins share first-match
+/// semantics. The caller chooses its own sentinel for unmatched rows.
+pub noinline fn findFirstRows(alloc: std.mem.Allocator, hay_dense: *const DenseHeader, qry_dense: *const DenseHeader, dst: []i32, not_found: i32) KError!void {
+    std.debug.assert(hay_dense.header.dtype == qry_dense.header.dtype);
+    std.debug.assert(dst.len == qry_dense.len and hay_dense.len <= std.math.maxInt(i32));
+    const map = try KeyIndex.init(alloc, hay_dense, .rows);
+    defer map.deinit(alloc);
+    for (0..hay_dense.len) |i| _ = map.firstRow(i);
+    qry_dense.syncToHost();
+    const qry = qry_dense.rawBytesConst() + heap_mod.dense_payload_offset;
+    for (dst, 0..) |*d, i| {
+        const row = map.probe(readKey(qry, map.dtype, i), null).*;
+        d.* = if (row == KeyIndex.empty) not_found else @intCast(row);
+    }
 }
 
 inline fn canonicalFloatKey(comptime T: type, comptime Bits: type, x: T) Bits {
@@ -3868,6 +4056,7 @@ fn packRowListToDense2D(heap: *Heap, dt: DType, hdr: *const ObjHeader, rows: usi
         const rh = sv.asObj();
         const row_dense = try array_mod.ensureDense(heap, @constCast(rh));
         defer heap.releaseHeader(&row_dense.header);
+        row_dense.syncToHost();
         const src_bytes = (row_dense.rawBytesConst() + heap_mod.dense_payload_offset)[0..row_bytes];
         @memcpy(dst_base[r * row_bytes .. (r + 1) * row_bytes], src_bytes);
     }
@@ -4349,14 +4538,7 @@ pub noinline fn broadcast2DReuse(
             for (0..cnt) |k| {
                 const a = if (swap) (if (by_row) v_chunk[k] else sc) else m_chunk[k];
                 const b = if (swap) m_chunk[k] else (if (by_row) v_chunk[k] else sc);
-                dst64[row_off + c + k] = switch (op) {
-                    .add => a +% b,
-                    .sub => a -% b,
-                    .mul => a *% b,
-                    .min => @min(a, b),
-                    .max => @max(a, b),
-                    .div => unreachable,
-                };
+                dst64[row_off + c + k] = try checkedInt(op, a, b);
             }
         }
     }
@@ -4753,4 +4935,135 @@ test "radix grade handles i32/f64 edge cases (NaN, -0.0, ties, >32 len) and wher
         try std.testing.expectError(error.Domain, whereIntCounts(&heap, neg_arr.asObj()));
     }
     try acct.expectZeroLeaks();
+}
+
+test "numeric promotion matrix for arithmetic, masks and division" {
+    const types = [_]DType{ .bit, .i8, .i16, .i32, .i64, .f16, .bf16, .f32, .f64 };
+    // Each character denotes the result width in the same column order.
+    // 1/2/4/8 are signed integer byte widths, s/d are single/double.
+    const expected = [_][]const u8{
+        "11248sssd", "11248sssd", "22248sssd", "44448sssd", "88888dddd",
+        "ssssdsssd", "ssssdsssd", "ssssdsssd", "ddddddddd",
+    };
+    for (types, expected) |a, row| {
+        for (types, row) |b, ch| {
+            const dt: DType = switch (ch) {
+                '1' => .i8,
+                '2' => .i16,
+                '4' => .i32,
+                '8' => .i64,
+                's' => .f32,
+                'd' => .f64,
+                else => unreachable,
+            };
+            for ([_]BinaryOp{ .add, .sub, .mul, .min, .max }) |op| {
+                const bitwise = a == .bit and b == .bit and (op == .min or op == .max);
+                try std.testing.expectEqual(if (bitwise) DType.bit else dt, try commonNumericDType(a, b, op));
+            }
+            const both_single = a.isFloat() and b.isFloat() and a != .f64 and b != .f64;
+            try std.testing.expectEqual(if (both_single) DType.f32 else DType.f64, try commonNumericDType(a, b, .div));
+        }
+    }
+}
+
+test "integer null lanes agree with scalar arithmetic across chunk boundaries and views" {
+    var heap = Heap.init(std.testing.allocator, 0);
+    defer heap.deinit();
+    const n = 2 * chunk_len + 1;
+    var data: [n]i64 = @splat(3);
+    for ([_]usize{ 0, chunk_len - 1, chunk_len, n - 1 }) |i| data[i] = value_mod.int_null;
+    const a = try array_mod.fromSlice(&heap, .i64, &data);
+    defer heap.release(a);
+    const b = try array_mod.reverseAxis0(&heap, a.asObj());
+    defer heap.release(b);
+    for ([_]BinaryOp{ .add, .sub, .mul, .min, .max }) |op| {
+        const pair = try binaryArrays(&heap, op, a.asObj(), b.asObj());
+        defer heap.release(pair);
+        const scalar = try binaryArrayScalar(&heap, op, b.asObj(), Value.inlineInt(7), true);
+        defer heap.release(scalar);
+        const p = array_mod.contiguousSlice(.i64, pair.asObj()).?;
+        const s = array_mod.contiguousSlice(.i64, scalar.asObj()).?;
+        for (data, 0..) |v, i| {
+            const w = data[n - 1 - i];
+            try std.testing.expectEqual(try checkedInt(op, v, w), p[i]);
+            try std.testing.expectEqual(try checkedInt(op, 7, w), s[i]);
+        }
+    }
+}
+
+test "vector find canonicalizes zeros and NaN payloads, retaining first rows" {
+    var heap = Heap.init(std.testing.allocator, 0);
+    defer heap.deinit();
+    inline for (.{ DType.f16, DType.bf16, DType.f32, DType.f64 }) |dt| {
+        const T = dt.ElemType();
+        const nan: T = if (dt == .bf16) 0x7fc0 else std.math.nan(T);
+        const other: T = if (dt == .bf16) 0xffc1 else -nan;
+        const neg_zero: T = if (dt == .bf16) 0x8000 else -0.0;
+        const one: T = if (dt == .bf16) 0x3f80 else 1.0;
+        const h = try array_mod.fromSlice(&heap, dt, &.{ neg_zero, nan, 0, other });
+        defer heap.release(h);
+        const q = try array_mod.fromSlice(&heap, dt, &.{ other, 0, one, neg_zero });
+        defer heap.release(q);
+        const hits = try findVector(&heap, h.asObj(), q.asObj());
+        defer heap.release(hits);
+        try std.testing.expectEqualSlices(i32, &.{ 1, 0, 4, 0 }, array_mod.contiguousSlice(.i32, hits.asObj()).?);
+    }
+}
+
+fn checkGroupGrowth(alloc: std.mem.Allocator) !void {
+    var heap = Heap.init(alloc, 0);
+    defer heap.deinit();
+    const dense = try heap.allocDense(.i64, 4096, null);
+    defer heap.releaseHeader(&dense.header);
+    for (dense.payloadMut(.i64), 0..) |*x, i| x.* = @as(i64, @intCast(i % 2048)) << 32;
+    var index = try KeyIndex.init(alloc, dense, .groups);
+    defer index.deinit(alloc);
+    var first: [2048]u32 = undefined;
+    for (0..4096) |i| {
+        const id = try index.groupId(alloc, i, first[0..@min(i, first.len)]);
+        try std.testing.expectEqual(i % first.len, id);
+        if (i < first.len) first[i] = @intCast(i);
+    }
+}
+
+test "group index retains first rows across growth and frees scratch on failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, checkGroupGrowth, .{});
+}
+
+test "range lookup respects direction, divisibility, empty and constant ranges" {
+    var heap = Heap.init(std.testing.allocator, 0);
+    defer heap.deinit();
+    const q = try array_mod.fromSlice(&heap, .i32, &.{ -4, -3, 0, 3, 4, 6, 9 });
+    defer heap.release(q);
+    for ([_]i64{ -3, 0, 3 }) |step| {
+        for ([_]usize{ 0, 1, 4 }) |n| {
+            const h = try array_mod.initRange(&heap, if (step < 0) 6 else -3, step, n);
+            defer heap.release(h);
+            const d = try array_mod.ensureDense(&heap, h.asObj());
+            defer heap.releaseHeader(&d.header);
+            const a = try findVector(&heap, h.asObj(), q.asObj());
+            defer heap.release(a);
+            const b = try findVector(&heap, &d.header, q.asObj());
+            defer heap.release(b);
+            try std.testing.expectEqualSlices(i32, array_mod.contiguousSlice(.i32, b.asObj()).?, array_mod.contiguousSlice(.i32, a.asObj()).?);
+        }
+    }
+}
+
+test "range scan widens once when the last prefix exceeds i32" {
+    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
+    var heap = Heap.init(acct.allocator(), 0);
+    defer heap.deinit();
+    for ([_]usize{ 65536, 65537 }) |n| {
+        const r = try array_mod.initIota(&heap, n);
+        defer heap.release(r);
+        const before = acct.stats.alloc_count;
+        const scan = try scanFlat(&heap, .add, r.asObj());
+        defer heap.release(scan);
+        try std.testing.expectEqual(before + 1, acct.stats.alloc_count);
+        try std.testing.expectEqual(if (n == 65536) DType.i32 else DType.i64, scan.asObj().dtype);
+        const last = try array_mod.getElement(&heap, scan.asObj(), n - 1);
+        defer heap.release(last);
+        try std.testing.expectEqual(if (n == 65536) @as(i64, 2147450880) else @as(i64, 2147516416), last.asInt());
+    }
 }

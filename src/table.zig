@@ -305,9 +305,7 @@ pub noinline fn tableFilterBitMask(
                     const ch = src_cols[c].asObj();
                     if (ch.rank == 1 and ch.kind == .dense_array and ch.dtype != .val and ch.dtype != .bit) {
                         const cd: *const DenseHeader = @fieldParentPtr("header", ch);
-                        if (comptime heap_mod.is_gpu_host) {
-                            if (cd.header.flags.gpu_dirty) if (heap_mod.gpu_sync_fn) |f| f(cd);
-                        }
+                        cd.syncToHost();
                         const out_c = try heap.allocDense(ch.dtype, out_rows, null);
                         col_slots[c] = Value.obj(&out_c.header);
                         jobs_buf[njobs] = .{
@@ -778,18 +776,13 @@ pub fn setArrayIndex(heap: *Heap, arr_val: Value, idx: usize, new_elem: Value) K
             } else blk: {
                 const dims = [_]usize{ len, cols };
                 const c = try heap.allocDense(hdr.dtype, src_d.len, &dims);
+                src_d.syncToHost();
                 @memcpy((c.rawBytes() + heap_mod.dense_payload_offset)[0 .. src_d.len * eb], (src_d.rawBytesConst() + heap_mod.dense_payload_offset)[0 .. src_d.len * eb]);
                 break :blk c;
             };
-            if (comptime heap_mod.is_gpu_host) {
-                if (out_d.header.flags.gpu_cached) {
-                    if (out_d.header.flags.gpu_dirty) {
-                        if (heap_mod.gpu_sync_fn) |f| f(out_d);
-                    }
-                    if (heap_mod.gpu_drop_fn) |f| f(out_d);
-                }
-            }
+            out_d.prepareHostWrite();
             const dst_ptr = out_d.rawBytes() + heap_mod.dense_payload_offset + idx * row_bytes;
+            nd.syncToHost();
             const src_ptr = nd.rawBytesConst() + heap_mod.dense_payload_offset;
             @memcpy(dst_ptr[0..row_bytes], src_ptr[0..row_bytes]);
             return Value.obj(&out_d.header);

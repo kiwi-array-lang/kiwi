@@ -168,22 +168,46 @@ pub const UpvalueSpec = struct {
     index: u8,
 };
 
+pub const Location = ast_mod.Location;
+
+// One allocation, with the hot instruction stream kept contiguous.
+const locations = ast_mod.locations;
+const Instructions = std.MultiArrayList(if (locations) struct { inst: Inst, offset: u32 } else struct { inst: Inst });
+
 pub const Code = struct {
-    code: []Inst,
+    // The parent owns each child once. Each live closure owns its own
+    // reference, including when a nested lambda escapes its parent.
+    allocator: std.mem.Allocator,
+    refs: usize = 1,
+    instructions: Instructions.Slice,
     move_flags: []u8,
     consts: []Value,
     upvalues: []UpvalueSpec,
     children: []*Code,
     fused_plans: []FusedPlan = &.{},
     source: []u8 = &.{},
+    origin: if (locations) Location else void = if (locations) .{} else {},
+    source_start: if (locations) u32 else void = if (locations) 0 else {},
     arity: u8,
     num_regs: u8,
 
+    pub fn retain(self: *Code) *Code {
+        self.refs += 1;
+        return self;
+    }
+
+    pub fn release(self: *Code, heap: *Heap) void {
+        self.refs -= 1;
+        if (self.refs != 0) return;
+        const allocator = self.allocator;
+        self.deinit(allocator, heap);
+        allocator.destroy(self);
+    }
+
+    /// For callers managing the outer allocation themselves. Prefer release
+    /// for the owned pointer returned by compileSource or compileAst.
     pub fn deinit(self: *Code, allocator: std.mem.Allocator, heap: *Heap) void {
-        for (self.children) |child| {
-            child.deinit(allocator, heap);
-            allocator.destroy(child);
-        }
+        for (self.children) |child| child.release(heap);
         allocator.free(self.children);
         allocator.free(self.fused_plans);
         for (self.consts) |v| {
@@ -192,7 +216,7 @@ pub const Code = struct {
         allocator.free(self.consts);
         allocator.free(self.upvalues);
         allocator.free(self.move_flags);
-        allocator.free(self.code);
+        self.instructions.deinit(allocator);
         if (self.source.len != 0) allocator.free(self.source);
     }
 };
@@ -214,9 +238,18 @@ pub fn compileSource(
     symbols: *SymbolTable,
     src: []const u8,
 ) KError!*Code {
-    var ast = try ast_mod.parse(allocator, src);
+    return compileLocated(allocator, heap, symbols, src, null, 0);
+}
+
+pub fn compileLocated(allocator: std.mem.Allocator, heap: *Heap, symbols: *SymbolTable, src: []const u8, failure: ?*u32, source_id: u32) KError!*Code {
+    var ast = try ast_mod.parseLocated(allocator, src, failure, source_id);
     defer ast.deinit(allocator);
-    return compileAst(allocator, heap, symbols, &ast);
+    var comp = try Compiler.init(allocator, heap, symbols, &ast, null, true, 0);
+    defer comp.deinitTemporary();
+    if (locations) comp.failure = failure;
+    const code = try comp.compileNodeToCode(ast.root);
+    if (locations) code.origin.source_id = source_id;
+    return code;
 }
 
 const LocalSlot = struct {
@@ -234,7 +267,9 @@ const Compiler = struct {
     is_top_level: bool,
     arity: u8,
 
-    insts: std.ArrayListUnmanaged(Inst) = .empty,
+    offset: if (locations) u32 else void = if (locations) std.math.maxInt(u32) else {},
+    failure: if (locations) ?*u32 else void = if (locations) null else {},
+    insts: Instructions = .empty,
     consts: std.ArrayListUnmanaged(Value) = .empty,
     upvalues: std.ArrayListUnmanaged(UpvalueSpec) = .empty,
     children: std.ArrayListUnmanaged(*Code) = .empty,
@@ -259,6 +294,7 @@ const Compiler = struct {
             .symbols = symbols,
             .ast = ast,
             .parent = parent,
+            .failure = if (!locations) {} else if (parent) |p| p.failure else null,
             .is_top_level = is_top_level,
             .arity = arity,
         };
@@ -267,10 +303,7 @@ const Compiler = struct {
     fn deinitTemporary(self: *Compiler) void {
         self.locals.deinit(self.allocator);
         // Any remaining partial state on error path:
-        for (self.children.items) |child| {
-            child.deinit(self.allocator, self.heap);
-            self.allocator.destroy(child);
-        }
+        for (self.children.items) |child| child.release(self.heap);
         self.children.deinit(self.allocator);
         self.fused_plans.deinit(self.allocator);
         for (self.consts.items) |v| {
@@ -316,14 +349,12 @@ const Compiler = struct {
         return null;
     }
 
-
     fn findLocalSlotMut(self: *Compiler, name: []const u8) ?*LocalSlot {
         for (self.locals.items) |*slot| {
             if (std.mem.eql(u8, slot.name, name)) return slot;
         }
         return null;
     }
-
 
     fn resolveUpvalue(self: *Compiler, name: []const u8) KError!?u8 {
         const par = self.parent orelse return null;
@@ -337,7 +368,6 @@ const Compiler = struct {
         return null;
     }
 
-
     fn addUpvalue(self: *Compiler, spec: UpvalueSpec) KError!u8 {
         for (self.upvalues.items, 0..) |existing, i| {
             if (existing.is_local == spec.is_local and existing.index == spec.index) {
@@ -350,7 +380,8 @@ const Compiler = struct {
         return idx;
     }
 
-    fn addConst(self: *Compiler, v: Value) KError!u16 {
+    /// Consumes v on both success and failure. Compiler cleanup owns registered constants.
+    noinline fn addConst(self: *Compiler, v: Value) KError!u16 {
         errdefer self.heap.release(v);
         if (self.consts.items.len >= std.math.maxInt(u16)) return error.Domain;
         const idx: u16 = @intCast(self.consts.items.len);
@@ -358,17 +389,17 @@ const Compiler = struct {
         return idx;
     }
 
-    fn emit(self: *Compiler, inst: Inst) KError!u32 {
-        const pc: u32 = @intCast(self.insts.items.len);
-        try self.insts.append(self.allocator, inst);
+    noinline fn emit(self: *Compiler, inst: Inst) KError!u32 {
+        const pc: u32 = @intCast(self.insts.len);
+        try self.insts.append(self.allocator, if (locations) .{ .inst = inst, .offset = self.offset } else .{ .inst = inst });
         return pc;
     }
 
     fn patchJump(self: *Compiler, jump_pc: u32, target_pc: u32) KError!void {
         const diff: i64 = @as(i64, target_pc) - @as(i64, jump_pc) - 1;
         const off = std.math.cast(i16, diff) orelse return error.Domain;
-        const orig = self.insts.items[jump_pc];
-        self.insts.items[jump_pc] = Inst.withI16(orig.op, orig.dst, off);
+        const orig = self.insts.items(.inst)[jump_pc];
+        self.insts.items(.inst)[jump_pc] = Inst.withI16(orig.op, orig.dst, off);
     }
 
     fn buildDottedSymArray(self: *Compiler, name: []const u8) KError!Value {
@@ -434,14 +465,15 @@ const Compiler = struct {
         try self.compileExpr(root, dst);
         _ = try self.emit(.{ .op = .ret, .dst = dst, .a = 0, .b = 0 });
 
-        const move_flags = try computeMoveFlags(self.allocator, self.insts.items, self.fused_plans.items, self.children.items, @intCast(self.locals.items.len));
+        const move_flags = try computeMoveFlags(self.allocator, self.insts.items(.inst), self.fused_plans.items, self.children.items, @intCast(self.locals.items.len));
 
         const out = self.allocator.create(Code) catch |err| {
             self.allocator.free(move_flags);
             return err;
         };
         out.* = .{
-            .code = &.{},
+            .allocator = self.allocator,
+            .instructions = .empty,
             .move_flags = move_flags,
             .consts = &.{},
             .upvalues = &.{},
@@ -450,12 +482,9 @@ const Compiler = struct {
             .arity = self.arity,
             .num_regs = self.max_reg,
         };
-        errdefer {
-            out.deinit(self.allocator, self.heap);
-            self.allocator.destroy(out);
-        }
+        errdefer out.release(self.heap);
 
-        out.code = try self.insts.toOwnedSlice(self.allocator);
+        out.instructions = self.insts.toOwnedSlice();
         out.consts = try self.consts.toOwnedSlice(self.allocator);
         out.upvalues = try self.upvalues.toOwnedSlice(self.allocator);
         out.children = try self.children.toOwnedSlice(self.allocator);
@@ -464,6 +493,17 @@ const Compiler = struct {
     }
 
     fn compileExpr(self: *Compiler, idx: NodeIdx, dst: u8) KError!void {
+        if (!locations) return self.lowerExpr(idx, dst);
+        const saved = self.offset;
+        defer self.offset = saved;
+        self.offset = self.ast.offset(idx) orelse saved;
+        errdefer if (self.failure) |f| {
+            if (f.* == std.math.maxInt(u32)) f.* = self.offset;
+        };
+        return self.lowerExpr(idx, dst);
+    }
+
+    noinline fn lowerExpr(self: *Compiler, idx: NodeIdx, dst: u8) KError!void {
         const node = self.ast.nodes.items[idx];
         switch (node) {
             .nil_lit => {
@@ -505,21 +545,19 @@ const Compiler = struct {
                 if (s[bit_len] == 'B') {
                     // Uppercase `101B` -> integer vector `[1, 0, 1]` per K/Growler
                     const arr = try array_mod.initDense(self.heap, .i8, bit_len);
-                    errdefer self.heap.release(arr);
+                    const ci = try self.addConst(arr);
                     const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
                     const dst_i8 = dense.payloadMut(.i8);
                     for (0..bit_len) |i| dst_i8[i] = if (s[i] == '1') 1 else 0;
-                    const ci = try self.addConst(arr);
                     _ = try self.emit(Inst.withU16(.load_const, dst, ci));
                 } else {
                     const arr = try array_mod.initDense(self.heap, .bit, bit_len);
-                    errdefer self.heap.release(arr);
+                    const ci = try self.addConst(arr);
                     const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
                     const words = dense.payloadMut(.bit);
                     for (0..bit_len) |i| {
                         if (s[i] == '1') array_mod.bitSet(words, i, true);
                     }
-                    const ci = try self.addConst(arr);
                     _ = try self.emit(Inst.withU16(.load_const, dst, ci));
                 }
             },
@@ -533,13 +571,12 @@ const Compiler = struct {
                     _ = try self.emit(Inst.withU16(.load_const, dst, ci));
                 } else {
                     const arr = try array_mod.initDense(self.heap, .u8, byte_len);
-                    errdefer self.heap.release(arr);
+                    const ci = try self.addConst(arr);
                     const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
                     const dst_bytes = dense.payloadMut(.u8);
                     for (0..byte_len) |i| {
                         dst_bytes[i] = std.fmt.parseInt(u8, hex[i * 2 .. i * 2 + 2], 16) catch return error.Parse;
                     }
-                    const ci = try self.addConst(arr);
                     _ = try self.emit(Inst.withU16(.load_const, dst, ci));
                 }
             },
@@ -564,7 +601,7 @@ const Compiler = struct {
             },
             .sym_vec_lit => |sv| {
                 const arr = try array_mod.initDense(self.heap, .sym, sv.tok_count);
-                errdefer self.heap.release(arr);
+                const ci = try self.addConst(arr);
                 const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", arr.asObj());
                 const dst_syms = dense.payloadMut(.sym);
                 for (0..sv.tok_count) |i| {
@@ -573,7 +610,6 @@ const Compiler = struct {
                     defer self.allocator.free(name);
                     dst_syms[i] = try self.symbols.intern(name);
                 }
-                const ci = try self.addConst(arr);
                 _ = try self.emit(Inst.withU16(.load_const, dst, ci));
             },
             .ident => |tok| {
@@ -906,14 +942,14 @@ const Compiler = struct {
                     try self.compileExpr(branches[i + 1], dst);
                     const jend_pc = try self.emit(Inst.withI16(.jmp, 0, 0));
                     try end_jumps.append(self.allocator, jend_pc);
-                    try self.patchJump(jfalse_pc, @intCast(self.insts.items.len));
+                    try self.patchJump(jfalse_pc, @intCast(self.insts.len));
                 }
                 if (i < branches.len) {
                     try self.compileExpr(branches[i], dst);
                 } else {
                     _ = try self.emit(.{ .op = .load_nil, .dst = dst, .a = 0, .b = 0 });
                 }
-                const end_pc: u32 = @intCast(self.insts.items.len);
+                const end_pc: u32 = @intCast(self.insts.len);
                 for (end_jumps.items) |jpc| try self.patchJump(jpc, end_pc);
             },
             .assign => |a| {
@@ -1068,11 +1104,12 @@ const Compiler = struct {
 
                 const child_code = try child_comp.compileNodeToCode(lam.body);
                 const child_idx: u16 = blk: {
-                    errdefer {
-                        child_code.deinit(self.allocator, self.heap);
-                        self.allocator.destroy(child_code);
-                    }
+                    errdefer child_code.release(self.heap);
                     if (lam.src_end > lam.src_start and lam.src_end <= self.ast.src.len) {
+                        if (locations) {
+                            child_code.source_start = lam.src_start;
+                            child_code.origin = lam.origin;
+                        }
                         child_code.source = try self.allocator.dupe(u8, self.ast.src[lam.src_start..lam.src_end]);
                     }
                     if (self.children.items.len >= std.math.maxInt(u16)) return error.Domain;
@@ -1338,6 +1375,8 @@ const Compiler = struct {
             if (self.plan.node_count >= fusion_mod.max_nodes) return null;
             const ni = self.plan.node_count;
             self.plan.nodes[ni] = node;
+            // Nodes are emitted in the same right-to-left order as fallback evaluation.
+            if (node.op == .input) self.plan.last_input_node[node.a] = ni;
             self.plan.node_count += 1;
             return ni;
         }
@@ -1768,12 +1807,9 @@ test "compiler emits fixed-width 32-bit register bytecode, fast_adverb_1, and li
 
     // `+/1 2 3*4 5 6` fuses at compile time into `load_const`, `load_const`, `fast_dot` (with move_a & move_b), `ret`
     const code = try compileSource(alloc, &heap, &syms, "+/1 2 3*4 5 6");
-    defer {
-        code.deinit(alloc, &heap);
-        alloc.destroy(code);
-    }
-    try std.testing.expectEqual(@as(usize, 4), code.code.len);
-    try std.testing.expectEqual(Opcode.fast_dot, code.code[2].op);
+    defer code.release(&heap);
+    try std.testing.expectEqual(@as(usize, 4), code.instructions.len);
+    try std.testing.expectEqual(Opcode.fast_dot, code.instructions.items(.inst)[2].op);
     try std.testing.expectEqual(MoveFlags.move_a | MoveFlags.move_b, code.move_flags[2]);
-    try std.testing.expectEqual(Opcode.ret, code.code[3].op);
+    try std.testing.expectEqual(Opcode.ret, code.instructions.items(.inst)[3].op);
 }

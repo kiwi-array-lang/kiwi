@@ -5,10 +5,34 @@ const gpu_metal = @import("gpu_metal.zig");
 const gpu_cuda = @import("gpu_cuda.zig");
 const gpu_tpu = @import("gpu_tpu.zig");
 
-pub const UnaryOp = gpu_metal.UnaryOp;
-pub const ReduceOp = gpu_metal.ReduceOp;
-pub const GpuMode = gpu_metal.GpuMode;
-pub const NoCopySpan = gpu_metal.NoCopySpan;
+pub const UnaryOp = enum(u8) {
+    exp = 0,
+    log = 1,
+    sin = 2,
+    cos = 3,
+    tanh = 4,
+    sqrt = 5,
+};
+
+pub const ReduceOp = enum(u8) {
+    sum = 0,
+    min = 1,
+    max = 2,
+};
+
+pub const GpuMode = enum(u8) {
+    off,
+    auto,
+    metal,
+};
+
+/// Describes a 16 KB page-aligned `DenseHeader` backing allocation that Metal can
+/// wrap directly via `newBufferWithBytesNoCopy` without copying unified memory.
+pub const NoCopySpan = struct {
+    base: [*]u8,
+    total_bytes: usize,
+    offset: usize,
+};
 
 pub const is_metal = gpu_metal.is_apple_metal_host;
 pub const is_cuda = gpu_cuda.is_cuda_host;
@@ -23,45 +47,41 @@ pub const LinuxAccelContext = struct {
     unary_min_len: usize = gpu_cuda.default_unary_min_len,
     dispatches_matmul: u64 = 0,
     dispatches_unary: u64 = 0,
-    backend: union(enum) {
+    backend: Backend,
+
+    const Backend = union(enum) {
         cuda: *gpu_cuda.CudaContext,
         tpu: *gpu_tpu.TpuContext,
-    },
+    };
 
     pub fn init(allocator: std.mem.Allocator) ?*LinuxAccelContext {
-        if (gpu_cuda.CudaContext.init(allocator)) |c| {
-            const self = allocator.create(LinuxAccelContext) catch {
-                c.deinit();
-                return null;
-            };
-            self.* = .{
-                .allocator = allocator,
-                .matmul_min_ops = c.matmul_min_ops,
-                .unary_min_len = c.unary_min_len,
-                .backend = .{ .cuda = c },
-            };
-            return self;
+        const backend: Backend = if (gpu_cuda.CudaContext.init(allocator)) |c|
+            .{ .cuda = c }
+        else if (gpu_tpu.TpuContext.init(allocator)) |t|
+            .{ .tpu = t }
+        else
+            return null;
+
+        switch (backend) {
+            inline else => |device| {
+                const self = allocator.create(LinuxAccelContext) catch {
+                    device.deinit();
+                    return null;
+                };
+                self.* = .{
+                    .allocator = allocator,
+                    .matmul_min_ops = device.matmul_min_ops,
+                    .unary_min_len = device.unary_min_len,
+                    .backend = backend,
+                };
+                return self;
+            },
         }
-        if (gpu_tpu.TpuContext.init(allocator)) |t| {
-            const self = allocator.create(LinuxAccelContext) catch {
-                t.deinit();
-                return null;
-            };
-            self.* = .{
-                .allocator = allocator,
-                .matmul_min_ops = t.matmul_min_ops,
-                .unary_min_len = t.unary_min_len,
-                .backend = .{ .tpu = t },
-            };
-            return self;
-        }
-        return null;
     }
 
     pub fn deinit(self: *LinuxAccelContext) void {
         switch (self.backend) {
-            .cuda => |c| c.deinit(),
-            .tpu => |t| t.deinit(),
+            inline else => |device| device.deinit(),
         }
         self.allocator.destroy(self);
     }
@@ -75,8 +95,7 @@ pub const LinuxAccelContext = struct {
 
     pub fn deviceName(self: *const LinuxAccelContext) []const u8 {
         return switch (self.backend) {
-            .cuda => |c| c.deviceName(),
-            .tpu => |t| t.deviceName(),
+            inline else => |device| device.deviceName(),
         };
     }
 
@@ -89,38 +108,31 @@ pub const LinuxAccelContext = struct {
 
     pub fn unaryF32Resident(self: *LinuxAccelContext, op: UnaryOp, a_dense: *const heap_mod.DenseHeader, out_dense: *heap_mod.DenseHeader, n: usize) bool {
         const ok = switch (self.backend) {
-            .cuda => |c| c.unaryF32Resident(op, a_dense, out_dense, n),
-            .tpu => |t| t.unaryF32Resident(op, a_dense, out_dense, n),
+            inline else => |device| device.unaryF32Resident(op, a_dense, out_dense, n),
         };
         if (ok) self.dispatches_unary += 1;
         return ok;
     }
-
 
     pub fn binaryF32Resident(self: *LinuxAccelContext, op: u8, a_dense: *const heap_mod.DenseHeader, b_dense: *const heap_mod.DenseHeader, out_dense: *heap_mod.DenseHeader, n: usize) bool {
         const ok = switch (self.backend) {
-            .cuda => |c| c.binaryF32Resident(op, a_dense, b_dense, out_dense, n),
-            .tpu => |t| t.binaryF32Resident(op, a_dense, b_dense, out_dense, n),
+            inline else => |device| device.binaryF32Resident(op, a_dense, b_dense, out_dense, n),
         };
         if (ok) self.dispatches_unary += 1;
         return ok;
     }
-
 
     pub fn binaryScalarF32Resident(self: *LinuxAccelContext, op: u8, a_dense: *const heap_mod.DenseHeader, scalar: f32, swap: bool, out_dense: *heap_mod.DenseHeader, n: usize) bool {
         const ok = switch (self.backend) {
-            .cuda => |c| c.binaryScalarF32Resident(op, a_dense, scalar, swap, out_dense, n),
-            .tpu => |t| t.binaryScalarF32Resident(op, a_dense, scalar, swap, out_dense, n),
+            inline else => |device| device.binaryScalarF32Resident(op, a_dense, scalar, swap, out_dense, n),
         };
         if (ok) self.dispatches_unary += 1;
         return ok;
     }
 
-
     pub fn reduceF32Resident(self: *LinuxAccelContext, rop: ReduceOp, a_dense: *const heap_mod.DenseHeader, n: usize) ?f32 {
         const res = switch (self.backend) {
-            .cuda => |c| c.reduceF32Resident(rop, a_dense, n),
-            .tpu => |t| t.reduceF32Resident(rop, a_dense, n),
+            inline else => |device| device.reduceF32Resident(rop, a_dense, n),
         };
         if (res != null) self.dispatches_unary += 1;
         return res;
@@ -139,8 +151,7 @@ pub const LinuxAccelContext = struct {
         trans_b: bool,
     ) bool {
         const ok = switch (self.backend) {
-            .cuda => |c| c.matmulResident(T, a_dense, b_dense, out_dense, m, n, k, trans_a, trans_b),
-            .tpu => |t| t.matmulResident(T, a_dense, b_dense, out_dense, m, n, k, trans_a, trans_b),
+            inline else => |device| device.matmulResident(T, a_dense, b_dense, out_dense, m, n, k, trans_a, trans_b),
         };
         if (ok) self.dispatches_matmul += 1;
         return ok;
@@ -160,8 +171,7 @@ pub const LinuxAccelContext = struct {
         trans_b: bool,
     ) bool {
         const ok = switch (self.backend) {
-            .cuda => |c| c.matmulBatchedResident(T, a_dense, b_dense, out_dense, batch, m, n, k, trans_a, trans_b),
-            .tpu => |t| t.matmulBatchedResident(T, a_dense, b_dense, out_dense, batch, m, n, k, trans_a, trans_b),
+            inline else => |device| device.matmulBatchedResident(T, a_dense, b_dense, out_dense, batch, m, n, k, trans_a, trans_b),
         };
         if (ok) self.dispatches_matmul += 1;
         return ok;
@@ -169,28 +179,23 @@ pub const LinuxAccelContext = struct {
 
     pub fn reduceRowsF32Resident(self: *LinuxAccelContext, rop: ReduceOp, a_dense: *const heap_mod.DenseHeader, out_dense: *heap_mod.DenseHeader, rows: usize, cols: usize) bool {
         const ok = switch (self.backend) {
-            .cuda => |c| c.reduceRowsF32Resident(rop, a_dense, out_dense, rows, cols),
-            .tpu => |t| t.reduceRowsF32Resident(rop, a_dense, out_dense, rows, cols),
+            inline else => |device| device.reduceRowsF32Resident(rop, a_dense, out_dense, rows, cols),
         };
         if (ok) self.dispatches_unary += 1;
         return ok;
     }
-
 
     pub fn argmaxRowsF32Resident(self: *LinuxAccelContext, descending: bool, a_dense: *const heap_mod.DenseHeader, out_dense: *heap_mod.DenseHeader, rows: usize, cols: usize) bool {
         const ok = switch (self.backend) {
-            .cuda => |c| c.argmaxRowsF32Resident(descending, a_dense, out_dense, rows, cols),
-            .tpu => |t| t.argmaxRowsF32Resident(descending, a_dense, out_dense, rows, cols),
+            inline else => |device| device.argmaxRowsF32Resident(descending, a_dense, out_dense, rows, cols),
         };
         if (ok) self.dispatches_unary += 1;
         return ok;
     }
 
-
     pub fn broadcast2DF32Resident(self: *LinuxAccelContext, op: u8, a_dense: *const heap_mod.DenseHeader, v_dense: *const heap_mod.DenseHeader, out_dense: *heap_mod.DenseHeader, rows: usize, cols: usize, by_row: bool, swap: bool) bool {
         const ok = switch (self.backend) {
-            .cuda => |c| c.broadcast2DF32Resident(op, a_dense, v_dense, out_dense, rows, cols, by_row, swap),
-            .tpu => |t| t.broadcast2DF32Resident(op, a_dense, v_dense, out_dense, rows, cols, by_row, swap),
+            inline else => |device| device.broadcast2DF32Resident(op, a_dense, v_dense, out_dense, rows, cols, by_row, swap),
         };
         if (ok) self.dispatches_unary += 1;
         return ok;
@@ -209,8 +214,7 @@ pub const LinuxAccelContext = struct {
         cols: usize,
     ) fusion_mod.FusedGpuResult {
         const res = switch (self.backend) {
-            .cuda => |c| c.evalFusedF32Resident(plan, denses, scalars, scalar_mask, bcast_axis0_mask, out_dense, n, rows, cols),
-            .tpu => |t| t.evalFusedF32Resident(plan, denses, scalars, scalar_mask, bcast_axis0_mask, out_dense, n, rows, cols),
+            inline else => |device| device.evalFusedF32Resident(plan, denses, scalars, scalar_mask, bcast_axis0_mask, out_dense, n, rows, cols),
         };
         if (res != .none) self.dispatches_unary += 1;
         return res;

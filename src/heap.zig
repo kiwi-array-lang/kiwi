@@ -2,6 +2,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const value_mod = @import("value.zig");
 const Value = value_mod.Value;
+const Code = @import("compile.zig").Code;
 const KError = value_mod.KError;
 
 const is_apple_page_align: bool = switch (builtin.os.tag) {
@@ -166,7 +167,8 @@ pub const ArrayFlags = packed struct(u8) {
     no_nulls: bool = false,
     gpu_cached: bool = false,
     gpu_dirty: bool = false,
-    _reserved: u3 = 0,
+    has_prototype: bool = false,
+    _reserved: u2 = 0,
 };
 
 /// 8-byte common header at offset 0 of every heap-allocated Kiwi object.
@@ -193,6 +195,15 @@ pub const ObjHeader = struct {
             .kind = kind,
             .dtype = dtype,
         };
+    }
+
+    /// Only typed empty lists own a prototype, outside the logical element slice.
+    pub fn prototype(self: *const ObjHeader) ?Value {
+        if (!self.flags.has_prototype) return null;
+        const dense: *const DenseHeader = @fieldParentPtr("header", self);
+        std.debug.assert(self.kind == .dense_array and self.dtype == .val and dense.len == 0);
+        const ptr: *const Value = @ptrCast(@alignCast(dense.rawBytesConst() + dense_payload_offset));
+        return ptr.*;
     }
 
     pub inline fn isImmortal(self: *const ObjHeader) bool {
@@ -235,27 +246,40 @@ pub const DenseHeader = struct {
 
     pub inline fn payloadMut(self: *DenseHeader, comptime dt: DType) []dt.ElemType() {
         std.debug.assert(self.header.dtype == dt);
-        if (comptime is_gpu_host) {
-            if (self.header.flags.gpu_cached) {
-                if (self.header.flags.gpu_dirty) {
-                    if (gpu_sync_fn) |f| f(self);
-                }
-                if (gpu_drop_fn) |f| f(self);
-            }
-        }
+        self.prepareHostWrite();
         const T = dt.ElemType();
         const count = if (dt == .bit) DType.bitWordCount(self.len) else self.len;
         const ptr: [*]T = @ptrCast(@alignCast(self.rawBytes() + dense_payload_offset));
         return ptr[0..count];
     }
 
+    /// Host writes invalidate the cached device copy. Keep the callbacks
+    /// off the common CPU-only path, including in typed payload accessors.
+    pub inline fn prepareHostWrite(self: *DenseHeader) void {
+        if (comptime is_gpu_host) {
+            if (self.header.flags.gpu_cached) self.invalidateDevice();
+        }
+    }
+
+    noinline fn invalidateDevice(self: *DenseHeader) void {
+        self.syncToHost();
+        if (gpu_drop_fn) |f| f(self);
+    }
+
+    /// Synchronize a raw buffer read without requesting a fictitious element type.
+    pub inline fn syncToHost(self: *const DenseHeader) void {
+        if (comptime is_gpu_host) {
+            if (self.header.flags.gpu_dirty) self.readDevice();
+        }
+    }
+
+    noinline fn readDevice(self: *const DenseHeader) void {
+        if (gpu_sync_fn) |f| f(self);
+    }
+
     pub inline fn payloadConst(self: *const DenseHeader, comptime dt: DType) []const dt.ElemType() {
         std.debug.assert(self.header.dtype == dt);
-        if (comptime is_gpu_host) {
-            if (self.header.flags.gpu_dirty) {
-                if (gpu_sync_fn) |f| f(self);
-            }
-        }
+        self.syncToHost();
         const T = dt.ElemType();
         const count = if (dt == .bit) DType.bitWordCount(self.len) else self.len;
         const ptr: [*]const T = @ptrCast(@alignCast(self.rawBytesConst() + dense_payload_offset));
@@ -264,14 +288,7 @@ pub const DenseHeader = struct {
 
     pub inline fn payloadCapacityMut(self: *DenseHeader, comptime dt: DType) []dt.ElemType() {
         std.debug.assert(self.header.dtype == dt);
-        if (comptime is_gpu_host) {
-            if (self.header.flags.gpu_cached) {
-                if (self.header.flags.gpu_dirty) {
-                    if (gpu_sync_fn) |f| f(self);
-                }
-                if (gpu_drop_fn) |f| f(self);
-            }
-        }
+        self.prepareHostWrite();
         const T = dt.ElemType();
         const count = self.cap_bytes / @sizeOf(T);
         const ptr: [*]T = @ptrCast(@alignCast(self.rawBytes() + dense_payload_offset));
@@ -328,6 +345,14 @@ pub const RangeArray = struct {
     start: i64,
     step: i64,
     len: usize,
+
+    // The integer null is the smallest i64. A valid progression can
+    // contain it only at an endpoint (or everywhere for a zero step).
+    pub fn hasIntNull(self: *const RangeArray) bool {
+        if (self.len == 0 or self.header.dtype != .i64) return false;
+        return self.start == value_mod.int_null or (self.step < 0 and
+            @as(i128, self.start) + @as(i128, self.len - 1) * self.step == value_mod.int_null);
+    }
 };
 
 pub var empty_string_offsets = [1]u32{0};
@@ -370,7 +395,7 @@ pub const TableObj = struct {
 
 pub const ClosurePayload = union(enum) {
     bytecode: struct {
-        code: *const anyopaque,
+        code: *Code,
         upvalues: []Value,
     },
     projection: struct {
@@ -726,14 +751,14 @@ pub const Heap = struct {
         return t;
     }
 
-    pub fn allocClosureBytecode(self: *Heap, code: *const anyopaque, upvalues: []const Value) KError!*ClosureObj {
+    pub fn allocClosureBytecode(self: *Heap, code: *Code, upvalues: []const Value) KError!*ClosureObj {
         const c = try self.closure_pool.alloc(self.backing);
         errdefer self.closure_pool.free(self.backing, c, self.poolEnabled());
         const dup: []Value = if (upvalues.len == 0) &.{} else try self.backing.alloc(Value, upvalues.len);
         for (upvalues, 0..) |v, i| dup[i] = self.retain(v);
         c.* = .{
             .header = ObjHeader.init(.closure, .val),
-            .payload = .{ .bytecode = .{ .code = code, .upvalues = dup } },
+            .payload = .{ .bytecode = .{ .code = code.retain(), .upvalues = dup } },
         };
         return c;
     }
@@ -823,6 +848,7 @@ pub const Heap = struct {
                     }
                 }
                 if (hdr.dtype == .val) {
+                    if (hdr.prototype()) |p| self.release(p);
                     for (dense.payloadConst(.val)) |elem| self.release(elem);
                 }
                 if (dense.shape) |meta| self.shape_pool.free(self.backing, meta, self.poolEnabled());
@@ -863,6 +889,7 @@ pub const Heap = struct {
                 const c: *ClosureObj = @fieldParentPtr("header", hdr);
                 switch (c.payload) {
                     .bytecode => |bc| {
+                        bc.code.release(self);
                         for (bc.upvalues) |v| self.release(v);
                         if (bc.upvalues.len != 0) self.backing.free(bc.upvalues);
                     },

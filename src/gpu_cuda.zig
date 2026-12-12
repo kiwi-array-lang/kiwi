@@ -1,14 +1,14 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const gpu_metal = @import("gpu_metal.zig");
+const gpu = @import("gpu.zig");
 const heap_mod = @import("heap.zig");
 const fusion_mod = @import("fusion.zig");
 const DenseHeader = heap_mod.DenseHeader;
 
-pub const UnaryOp = gpu_metal.UnaryOp;
-pub const ReduceOp = gpu_metal.ReduceOp;
-pub const GpuMode = gpu_metal.GpuMode;
-pub const NoCopySpan = gpu_metal.NoCopySpan;
+pub const UnaryOp = gpu.UnaryOp;
+pub const ReduceOp = gpu.ReduceOp;
+pub const GpuMode = gpu.GpuMode;
+pub const NoCopySpan = gpu.NoCopySpan;
 
 pub const is_cuda_host: bool = builtin.os.tag == .linux and builtin.cpu.arch != .wasm32;
 

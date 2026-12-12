@@ -1283,11 +1283,7 @@ noinline fn nativeEma(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value
 
     const xd = try array_mod.ensureDense(vm.heap, @constCast(xh));
     defer vm.heap.releaseHeader(&xd.header);
-    if (comptime heap_mod.is_gpu_host) {
-        if (xd.header.flags.gpu_dirty) {
-            if (heap_mod.gpu_sync_fn) |f| f(xd);
-        }
-    }
+    xd.syncToHost();
 
     try runEmaDense(vm.pool, alpha, xd, out, use_f32, if (xh.rank == 2) dims[0] else 1, if (xh.rank == 2) dims[1] else total);
     return Value.obj(&out.header);
@@ -1577,11 +1573,7 @@ noinline fn evalPartitionedEma(vm: *Vm, alpha: f64, g_val: Value, x_val: Value) 
     };
     const xd = try array_mod.ensureDense(vm.heap, @constCast(xh));
     defer vm.heap.releaseHeader(&xd.header);
-    if (comptime heap_mod.is_gpu_host) {
-        if (xd.header.flags.gpu_dirty) {
-            if (heap_mod.gpu_sync_fn) |f| f(xd);
-        }
-    }
+    xd.syncToHost();
 
     try runPartitionedEma(vm.allocator, alpha, gh_eff, xd, out, use_f32, n);
     return Value.obj(&out.header);
@@ -2329,6 +2321,8 @@ test "Stage 1 query kernels: O(N) top-k, wordwise bit NOT, masked sum/dot, paral
             "xf:1.5+!130; yf:2.0+!130; m0:(!130)<0; ms:(!130)<5; m50:(!130)<65; m1:(!130)<200; (0.0=+/xf[&m0]) & ((+/xf[&ms])=(+/xf@&ms)) & (1e-9>(((+/(xf[&m50])*yf[&m50])-(+/(xf@&m50)*yf@&m50))|(-((+/(xf[&m50])*yf[&m50])-(+/(xf@&m50)*yf@&m50))))) & (1e-9>(((+/(xf[&m1])*yf[&m1])-(+/xf*yf))|(-((+/(xf[&m1])*yf[&m1])-(+/xf*yf)))))",
             // High-cardinality / wide-span hash fallback for #'=k and +/'v@=k
             "kw:0 100000 50000 100000 0 0N 0N 50000; vw:1.0 2.5 3.0 4.5 5.0 6.0 7.0 8.0; dg:=kw; ((#'=kw)~(#'dg)) & ((+/'vw@=kw)~(+/'vw@dg)) & ((&/'vw@=kw)~(&/'vw@dg)) & ((|/'vw@=kw)~(|/'vw@dg))",
+            // Rehash twice, then revisit every group. Compare fused aggregates to actual buckets.
+            "k:0.5+4096!!8192; v:!8192; d:=k; ((?k)~(!d)) & ((#'=k)~(#'d)) & ((+/'v@=k)~(+/'v@d)) & ((k?k)~(4096!!8192))",
             // Skewed small-span (>4096 rows) 4-bank direct group-by preserving exact first-seen key order
             "ks:((5000#1),(5000#3),(5000#0),(5000#2)); vs:0.5+!20000; d:=ks; r1:+/'vs@=ks; r2:+/'vs@d; diff:(.r1)-(.r2); ((#'=ks)~(#'d)) & ((!r1)~(!r2)) & (1e-6>+/diff|-diff)",
         };
@@ -2395,4 +2389,255 @@ test "contiguous 2D matrix flip pack and parallel/partitioned ema match exact K 
         try std.testing.expectApproxEqRel(ser_v.asFloat(), par_v.asFloat(), 1e-12);
     }
     try acct.expectZeroLeaks();
+}
+
+test "integer fusion fallback reuses dead buffers and preserves repeated inputs" {
+    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
+    const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0, .gpu_mode = .off });
+    defer s.destroy();
+    s.heap.release(try s.eval("x:100000 100001 100002 100003"));
+
+    const cases = [_]struct { expr: []const u8, expected: []const u8, max_allocs: usize }{
+        .{ .expr = "((x+10)*2)-5+x", .expected = "100015 100016 100017 100018", .max_allocs = 2 },
+        .{ .expr = "((x@0 1 2 3)+10)*2", .expected = "200020 200022 200024 200026", .max_allocs = 1 },
+    };
+    for (cases) |c| {
+        const code = try compile_mod.compileSource(std.testing.allocator, &s.heap, &s.symbols, c.expr);
+        defer code.release(&s.heap);
+        try std.testing.expectEqual(1, code.fused_plans.len);
+        const before = acct.stats.alloc_count;
+        const result = try s.vm.runCode(code, &.{}, &.{});
+        defer s.heap.release(result);
+        try std.testing.expect(acct.stats.alloc_count - before <= c.max_allocs);
+        const text = try s.formatValue(std.testing.allocator, result);
+        defer std.testing.allocator.free(text);
+        try std.testing.expectEqualStrings(c.expected, text);
+    }
+    const original = try s.evalRender(std.testing.allocator, "x");
+    defer std.testing.allocator.free(original);
+    try std.testing.expectEqualStrings("100000 100001 100002 100003", original);
+}
+
+fn analyticsOom(allocator: std.mem.Allocator, expr: []const u8) !void {
+    const s = try Session.create(allocator, .{});
+    defer s.destroy();
+    const out = try s.eval(expr);
+    defer s.heap.release(out);
+    try std.testing.expect(table_mod.isTable(out));
+}
+
+test "allocation failure cleanup for join overlays, grouped aggregates and IPC round trips" {
+    const cases = [_][]const u8{
+        "l:+`k`v!(100000 100001 100002;200000 200001 200002);r:+`k`v`w!(100001 100002;300000 300001;2 3);lj[`k;l;r]",
+        "l:+`k`v!(1.0 2.0 3.0;|!3);r:+`k`w!(2.0 1.0 2.0;!3);lj[`k;l;r]",
+        "t:+`k`v!(100000 100001 100000;10 20 30);gb[`k;t;((`n;#;`v);(`s;+/;`v))]",
+        "t:+`k`v!(`a`b`a;1.0 0n 3.0);fromipc toipc t",
+    };
+    for (cases) |expr| try std.testing.checkAllAllocationFailures(std.testing.allocator, analyticsOom, .{expr});
+}
+
+test "optimized opcodes agree with materialized intermediates at mask and SIMD boundaries" {
+    const alloc = std.testing.allocator;
+    const cases = [_]struct { op: compile_mod.Opcode, fast: []const u8, reference: []const u8 }{
+        .{ .op = .fast_fused, .fast = "(x+2)*x", .reference = "z*x" },
+        .{ .op = .fast_topk_asc, .fast = "3#<k", .reference = "3#d" },
+        .{ .op = .fast_group_sum, .fast = "+/'x@=k", .reference = "+/'x@g" },
+        .{ .op = .fast_where_index, .fast = "y[&m]", .reference = "y[i]" },
+        .{ .op = .fast_masked_sum, .fast = "+/x[&m]", .reference = "+/x[i]" },
+        .{ .op = .fast_masked_dot, .fast = "+/x[&m]*y[&m]", .reference = "+/p" },
+        .{ .op = .fast_where_project, .fast = "t[&m][`v]", .reference = "u[`v]" },
+        .{ .op = .fast_where_project_sum, .fast = "+/t[&m][`v]", .reference = "+/u[`v]" },
+        .{ .op = .fast_masked_gb, .fast = "gb[`k;t[&m];a]", .reference = "gb[`k;u;a]" },
+    };
+    for ([_]usize{ 7, 31, 32, 63, 64, 65, 255, 256, 257 }) |n| {
+        const s = try Session.create(alloc, .{});
+        defer s.destroy();
+        var buf: [256]u8 = undefined;
+        s.heap.release(try s.eval(try std.fmt.bufPrint(&buf, "n:{d};x:1.0+!n;y:|x;k:5!!n;t:+`k`v!(k;x);g:=k;d:<k;z:x+2;a:((`n;#;`v);(`s;+/;`v))", .{n})));
+        for ([_][]const u8{ "k<0", "k<2", "k<5" }) |mask| {
+            s.heap.release(try s.eval(try std.fmt.bufPrint(&buf, "m:{s};i:&m;u:t[i];p:x[i]*y[i]", .{mask})));
+            for (cases) |c| {
+                const code = try compile_mod.compileSource(alloc, &s.heap, &s.symbols, c.fast);
+                defer code.release(&s.heap);
+                for (code.instructions.items(.inst)) |inst| {
+                    if (inst.op == c.op) break;
+                } else return error.MissingFastOpcode;
+                const actual = try s.vm.runCode(code, &.{}, &.{});
+                defer s.heap.release(actual);
+                const expected = try s.eval(c.reference);
+                defer s.heap.release(expected);
+                const same = try verbs_mod.evalDyad(&s.vm, .tilde, actual, expected);
+                if (!same.isBool() or !same.asBool()) {
+                    std.debug.print("Mismatch {s} vs {s}, n={d}, mask={s}\n", .{ c.fast, c.reference, n, mask });
+                    return error.FastPathMismatch;
+                }
+            }
+        }
+    }
+}
+
+fn prototypeOom(allocator: std.mem.Allocator, source: []const u8) !void {
+    const s = try Session.create(allocator, .{});
+    defer s.destroy();
+    const text = try s.evalRender(allocator, source);
+    defer allocator.free(text);
+}
+
+test "empty prototypes survive shape transforms and partial allocation failures" {
+    const alloc = std.testing.allocator;
+    for ([_][]const u8{
+        "0 3#(1;2 3)", "2 0#(1;2 3)", "2 3#(0 3#!0)", "*/0#,2 3", "=!0", "0 3#`a`b", "101b", "101B", "0x4142",
+    }) |source| try std.testing.checkAllAllocationFailures(alloc, prototypeOom, .{source});
+}
+
+test "zero extents preserve rank, dtype family and dimensions across views and scans" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{ "!0", "0.0" }) |source| {
+        for ([_]usize{ 0, 1, 3, 17 }) |n| {
+            var buf: [96]u8 = undefined;
+            s.heap.release(try s.eval(try std.fmt.bufPrint(&buf, "a:0 {d}#{s}", .{ n, source })));
+            for ([_][]const u8{ "a", "++a", "||a", "0#a", "a[!0]", "+\\a", "1+\\a", "a+1" }) |expr| {
+                const v = try s.eval(expr);
+                defer s.heap.release(v);
+                var scratch: [1]usize = undefined;
+                const h = v.asObj();
+                try std.testing.expectEqualSlices(usize, &.{ 0, n }, array_mod.arrayDims(h, &scratch));
+                try std.testing.expect(if (source[0] == '!') h.dtype.isSignedInt() else h.dtype.isFloat());
+            }
+        }
+    }
+}
+
+test "typed empty results remain usable after grouping, indexing, take and concatenation" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+    const cases = [_]struct { []const u8, []const u8 }{
+        .{ "(!0)!\\:2", "!0" },
+        .{ "*()", "\"\"" },
+        .{ "(1 2;3)@4", "0N 0N" },
+        .{ "*/0 3#`a`b", "```" },
+        .{ "(0 3#!0)@0", "0N 0N 0N" },
+        .{ "(0 2#`a`b)@1", "``" },
+        .{ "0 3#(1;2 3)", "0#,(0N;0N 0N;0N)" },
+        .{ "0 0 2#1", "0#,0#,0N 0N" },
+        .{ "0 0#\"ab\"", "()" },
+        .{ "(0#,1 2)~0#,1 2 3", "0b" },
+        .{ "(0#,1 2),,3 4", ",3 4" },
+        .{ "7+0#,2 3", "0#,0N 0N" },
+        .{ "*/0 3#0.", "1.0 1.0 1.0" },
+        .{ "t:+`a`b!(1 2;3. 4.);t[!0]", "+`a`b!(!0;0#0n)" },
+        .{ "0#t", "+`a`b!(!0;0#0n)" },
+        .{ "=0#`", "(0#`)!0#,!0" },
+        .{ "(0N 2)+1", "0N 3" },
+        .{ "(0N 2)+1.", "0n 3.0" },
+        .{ "(0N 2)*2", "0N 4" },
+        .{ "0N+1.", "0n" },
+        .{ "1%0N", "0n" },
+        .{ "(0N 2)+0N", "0N 0N" },
+        .{ "(0N 1)%2", "0n 0.5" },
+        .{ "(|0N 2 3)+3 4 5", "6 6 0N" },
+        .{ "(2 2#0N 1 2 3)+1 2", "(0N 2\n 4 5)" },
+        .{ "+/0N 1", "0N" },
+        .{ "+\\1 0N 3", "1 0N 0N" },
+    };
+    for (cases) |c| {
+        const text = try s.evalRender(alloc, c[0]);
+        defer alloc.free(text);
+        try std.testing.expectEqualStrings(c[1], text);
+    }
+}
+
+test "range endpoints containing integer null agree with dense arithmetic" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+    const setup = try s.eval("x:(-9223372036854775807)-!2;y:-0W 0N");
+    s.heap.release(setup);
+    for ([_][]const u8{
+        "(+/x)~+/y",
+        "(+\\x)~+\\y",
+        "(1+x)~1+y",
+        "(x+!2)~y+!2",
+        "(2+|x)~2+|y",
+        "((|x)?y)~(|y)?y",
+    }) |expr| {
+        const rendered = try s.evalRender(alloc, expr);
+        defer alloc.free(rendered);
+        try std.testing.expectEqualStrings("1b", rendered);
+    }
+}
+
+fn nestedClosureOom(allocator: std.mem.Allocator) !void {
+    const s = try Session.create(allocator, .{});
+    defer s.destroy();
+    const closure = try s.eval("make:{[a]{x+a}};make 10");
+    defer s.heap.release(closure);
+    const result = try s.vm.callValue(closure, &.{Value.inlineInt(5)});
+    defer s.heap.release(result);
+    try std.testing.expectEqual(15, result.asInt());
+}
+
+test "escaped closures keep their code until the last owner releases it" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, nestedClosureOom, .{});
+    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
+    const s = try Session.create(acct.allocator(), .{});
+    defer s.destroy();
+    s.heap.release(try s.eval("make:{[a]{x+a}};f:make 10;g:make 20;make:0"));
+    const redefine = "g:{x+1};g 41";
+    s.heap.release(try s.eval(redefine));
+    const live = acct.stats.live_bytes;
+    for (0..64) |_| s.heap.release(try s.eval(redefine));
+    try std.testing.expectEqual(live, acct.stats.live_bytes);
+    // A definition can escape even if a later instruction fails.
+    if (s.eval("h:{x+3};1 2+1 2 3")) |v| {
+        s.heap.release(v);
+        return error.ExpectedFailure;
+    } else |err| try std.testing.expectEqual(error.Length, err);
+    const result = try s.eval("f[h 2]");
+    defer s.heap.release(result);
+    try std.testing.expectEqual(15, result.asInt());
+}
+
+test "error coordinates survive nested closures and reset with the next input" {
+    if (!@import("ast.zig").locations) {
+        const bare = try Session.create(std.testing.allocator, .{});
+        defer bare.destroy();
+        try std.testing.expectError(error.Parse, bare.eval("  (1"));
+        try std.testing.expectError(error.Name, bare.eval("f:{x+missing};f 2"));
+        try std.testing.expectEqual(null, bare.vm.errorLocation());
+        return;
+    }
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    try std.testing.expectError(error.Parse, s.eval("  (1"));
+    try std.testing.expectEqual(5, s.vm.location.?.column);
+    try std.testing.expectError(error.Length, s.eval("x:42\n1 2+3 4 5"));
+    try std.testing.expectEqual(2, s.vm.location.?.line);
+    try std.testing.expectEqual(4, s.vm.location.?.column);
+    const src = try std.testing.allocator.dupe(u8, "a:{x}\nf:{[x]{[y]x+y+missing}};g:f 1;");
+    defer std.testing.allocator.free(src);
+    s.heap.release(try s.eval(src));
+    @memset(src, 0);
+    try std.testing.expectError(error.Name, s.eval("g 2"));
+    try std.testing.expectEqual(2, s.vm.location.?.line);
+    try std.testing.expectEqual(15, s.vm.location.?.column);
+    s.heap.release(try s.eval("42"));
+    try std.testing.expect(s.vm.location == null);
+}
+
+test "reverse dot agrees with materialized products at vector boundaries" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+    for ([_]usize{ 1, 7, 8, 15, 16, 17, 31, 32, 33, 255, 256, 257, 513 }) |n| {
+        for ([_][]const u8{ "", "e" }) |suffix| {
+            var buf: [128]u8 = undefined;
+            const expr = try std.fmt.bufPrint(&buf, "x:0.5{s}+!{d};y:1.5{s}+!{d};p:x*|y;(+/x*|y)~+/p", .{ suffix, n, suffix, n });
+            const rendered = try s.evalRender(alloc, expr);
+            defer alloc.free(rendered);
+            try std.testing.expectEqualStrings("1b", rendered);
+        }
+    }
 }

@@ -128,11 +128,7 @@ noinline fn evalOver(vm: *Vm, base: Value, args: []const Value) KError!Value {
                 new_dims[0] = dims[0] * dims[1];
                 for (2..dims.len) |ax| new_dims[ax - 1] = dims[ax];
                 const out_d = try heap.allocDense(d.header.dtype, d.len, if (dims.len > 2) new_dims[0 .. dims.len - 1] else null);
-                if (comptime heap_mod.is_gpu_host) {
-                    if (d.header.flags.gpu_dirty) {
-                        if (heap_mod.gpu_sync_fn) |f| f(d);
-                    }
-                }
+                d.syncToHost();
                 const nbytes = d.len * d.header.dtype.elemBytes();
                 @memcpy((out_d.rawBytes() + heap_mod.dense_payload_offset)[0..nbytes], (d.rawBytesConst() + heap_mod.dense_payload_offset)[0..nbytes]);
                 if (d.header.dtype == .val) {
@@ -207,6 +203,8 @@ noinline fn evalOver(vm: *Vm, base: Value, args: []const Value) KError!Value {
         if (!isArray(rhs)) return vm.callValue(base, &.{ lhs, rhs });
         const rh = rhs.asObj();
         const len = array_mod.axis0Len(rh);
+        if (len == 0 and base.tag() == .builtin and base.asBuiltin() == .concat and table_mod.isAtom(lhs))
+            return table_mod.enlistScalar(heap, lhs);
         var acc = heap.retain(lhs);
         errdefer heap.release(acc);
         for (0..len) |i| {
@@ -332,7 +330,7 @@ noinline fn evalScan(vm: *Vm, base: Value, args: []const Value) KError!Value {
         // General running scan over array (along axis 0)
         const hdr = x.asObj();
         const len = array_mod.axis0Len(hdr);
-        if (len == 0) return array_mod.initDense(heap, hdr.dtype, 0);
+        if (len == 0) return heap.retain(x);
         const out = try array_mod.initDense(heap, .val, len);
         errdefer heap.release(out);
         const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
@@ -398,6 +396,7 @@ noinline fn evalScan(vm: *Vm, base: Value, args: []const Value) KError!Value {
         if (!isArray(rhs)) return vm.callValue(base, &.{ lhs, rhs });
         const rh = rhs.asObj();
         const len = array_mod.axis0Len(rh);
+        if (len == 0) return heap.retain(rhs);
         const out = try array_mod.initDense(heap, .val, len);
         errdefer heap.release(out);
         const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
@@ -488,16 +487,16 @@ fn matchRowArgmax(base: Value) ?bool {
             };
         },
         .bytecode => |lam| {
-            const code: *const compile_mod.Code = @ptrCast(@alignCast(lam.code));
-            if (code.arity != 1 or code.code.len != 3) return null;
-            const inst0 = code.code[0];
-            const inst1 = code.code[1];
-            const inst2 = code.code[2];
+            const code: *const compile_mod.Code = lam.code;
+            if (code.arity != 1 or code.instructions.len != 3) return null;
+            const inst0 = code.instructions.items(.inst)[0];
+            const inst1 = code.instructions.items(.inst)[1];
+            const inst2 = code.instructions.items(.inst)[2];
             if (inst0.op != .monad_verb or inst0.a != 0) return null;
-            if (inst1.op != .monad_verb or inst1.a != inst0.dst or inst1.b != @intFromEnum(lexer_mod.VerbKind.star)) return null;
+            if (inst1.op != .monad_verb or inst1.a != inst0.dst or inst1.b != @backingInt(lexer_mod.VerbKind.star)) return null;
             if (inst2.op != .ret or inst2.a != inst1.dst) return null;
-            if (inst0.b == @intFromEnum(lexer_mod.VerbKind.gt)) return true;
-            if (inst0.b == @intFromEnum(lexer_mod.VerbKind.lt)) return false;
+            if (inst0.b == @backingInt(lexer_mod.VerbKind.gt)) return true;
+            if (inst0.b == @backingInt(lexer_mod.VerbKind.lt)) return false;
             return null;
         },
         else => return null,
@@ -568,7 +567,7 @@ fn tryGpuBroadcast2DRow(
     const g = vm.ensureGpu() orelse return null;
     const out = try vm.heap.allocDense(.f32, md.len, mdims);
     errdefer vm.heap.releaseHeader(&out.header);
-    if (g.broadcast2DF32Resident(@intFromEnum(op), md, vd, out, rows, cols, true, swap)) {
+    if (g.broadcast2DF32Resident(@backingInt(op), md, vd, out, rows, cols, true, swap)) {
         return Value.obj(&out.header);
     }
     vm.heap.releaseHeader(&out.header);
@@ -876,6 +875,10 @@ fn evalEachLeft(vm: *Vm, base: Value, args: []const Value) KError!Value {
     }
 
     const len = array_mod.axis0Len(lh);
+    // Each-left over zero integer divisors still produces an integer vector.
+    // Preserve the typed empty without building and re-packing a boxed list.
+    if (len == 0 and lh.rank == 1 and lh.dtype.isSignedInt() and rhs.isInt() and
+        base.tag() == .builtin and base.asBuiltin() == .iota) return heap.retain(lhs);
     const out = try table_mod.ValListBuilder.init(heap, len);
     errdefer out.deinit();
     for (0..len) |i| {
@@ -1222,6 +1225,7 @@ fn baseEncode(heap: *Heap, base_val: Value, n_val: Value) KError!Value {
         const ncols = array_mod.arrayLen(nh);
         if (base_val.isInt()) {
             const b = base_val.asInt();
+            if (ncols == 0) return array_mod.emptyWithPrototype(heap, try array_mod.initDense(heap, .i64, 0));
             var cols = try heap.backing.alloc([]i64, ncols);
             var built: usize = 0;
             defer {
@@ -1315,7 +1319,7 @@ fn closureArity(v: Value) ?usize {
     if (v.tag() != .closure) return null;
     const clos: *const heap_mod.ClosureObj = @fieldParentPtr("header", v.asHeapHeader());
     return switch (clos.payload) {
-        .bytecode => |bc| @as(*const @import("compile.zig").Code, @ptrCast(@alignCast(bc.code))).arity,
+        .bytecode => |bc| bc.code.arity,
         .native => |n| n.arity,
         else => null,
     };
@@ -1325,7 +1329,7 @@ fn isMonadicClosure(v: Value) bool {
     if (v.tag() != .closure) return false;
     const clos: *const heap_mod.ClosureObj = @fieldParentPtr("header", v.asHeapHeader());
     return switch (clos.payload) {
-        .bytecode => |bc| @as(*const @import("compile.zig").Code, @ptrCast(@alignCast(bc.code))).arity == 1,
+        .bytecode => |bc| bc.code.arity == 1,
         .forced_monad, .composition => true,
         .projection => |p| blk: {
             var holes: usize = 0;
@@ -1348,12 +1352,49 @@ fn isTruthyValue(v: Value) KError!bool {
 
 fn emptyReduceIdentity(heap: *Heap, base: Value, hdr: *const heap_mod.ObjHeader) KError!Value {
     if (base.tag() != .builtin) return error.Domain;
-    return switch (base.asBuiltin()) {
-        .add => Value.inlineInt(0),
-        .mul => Value.inlineInt(1),
-        .concat => array_mod.initDense(heap, if (hdr.dtype.isNumeric()) .i64 else hdr.dtype, 0),
-        else => error.Domain,
-    };
+    const op = base.asBuiltin();
+    const p = hdr.prototype();
+    if (op == .concat) {
+        const dt = if (p) |v| if (isArray(v)) v.asObj().dtype else hdr.dtype else hdr.dtype;
+        return array_mod.initDense(heap, dt, 0);
+    }
+    if (op != .add and op != .mul) return error.Domain;
+    const one: i64 = @intFromBool(op == .mul);
+    if (p) |v| return identityLike(heap, v, one);
+    if (hdr.rank > 1) {
+        var scratch: [1]usize = undefined;
+        return identityShape(heap, hdr.dtype, array_mod.arrayDims(hdr, &scratch)[1..], one);
+    }
+    return if (hdr.dtype.isFloat()) Value.float(@floatFromInt(one)) else Value.inlineInt(one);
+}
+
+fn identityLike(heap: *Heap, v: Value, one: i64) KError!Value {
+    if (!isArray(v)) return if (v.isFloat()) Value.float(@floatFromInt(one)) else Value.inlineInt(one);
+    const h = v.asObj();
+    if (h.dtype == .val) {
+        const b = try table_mod.ValListBuilder.init(heap, array_mod.axis0Len(h));
+        errdefer b.deinit();
+        for (b.slots, 0..) |*slot, i| {
+            const item = try array_mod.getAxis0Item(heap, h, i);
+            defer heap.release(item);
+            slot.* = try identityLike(heap, item, one);
+        }
+        return b.val;
+    }
+    var scratch: [1]usize = undefined;
+    return identityShape(heap, h.dtype, array_mod.arrayDims(h, &scratch), one);
+}
+
+fn identityShape(heap: *Heap, dt: heap_mod.DType, dims: []const usize, one: i64) KError!Value {
+    const out = try array_mod.initDenseWithShape(heap, if (dt.isFloat()) .f64 else if (dt == .sym or dt == .u8) dt else .i8, dims);
+    const d: *DenseHeader = @fieldParentPtr("header", out.asObj());
+    switch (d.header.dtype) {
+        .f64 => @memset(d.payloadMut(.f64), @floatFromInt(one)),
+        .sym => @memset(d.payloadMut(.sym), 0),
+        .u8 => @memset(d.payloadMut(.u8), @intCast(one)),
+        else => @memset(d.payloadMut(.i8), @intCast(one)),
+    }
+    return out;
 }
 
 fn listFromSliceTighten(heap: *Heap, items: []const Value) KError!Value {

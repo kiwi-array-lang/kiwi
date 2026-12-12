@@ -9,6 +9,22 @@ const VerbKind = lexer.VerbKind;
 const AdverbKind = heap_mod.AdverbKind;
 const KError = value_mod.KError;
 
+// Direct embedders get locations unless the executable opts out.
+pub const locations = if (@hasDecl(@import("root"), "kiwi_locations")) @import("root").kiwi_locations else true;
+const Position = if (locations) u32 else void;
+
+/// One-based source coordinates. Columns count UTF-8 bytes.
+pub const Location = struct {
+    source_id: u32 = 0,
+    line: u32 = 1,
+    column: u32 = 1,
+
+    pub fn advance(origin: Location, prefix: []const u8) Location {
+        const last = std.mem.lastIndexOfScalar(u8, prefix, '\n') orelse return .{ .source_id = origin.source_id, .line = origin.line, .column = origin.column + @as(u32, @intCast(prefix.len)) };
+        return .{ .source_id = origin.source_id, .line = origin.line + @as(u32, @intCast(std.mem.countScalar(u8, prefix, '\n'))), .column = @intCast(prefix.len - last) };
+    }
+};
+
 pub const NodeIdx = u32;
 pub const invalid_node: NodeIdx = std.math.maxInt(u32);
 pub const max_parse_depth: u32 = 128;
@@ -36,6 +52,7 @@ pub const Node = union(enum) {
     },
     ident: Token,
     verb: struct {
+        start: Position,
         kind: VerbKind,
         forced_monad: bool,
     },
@@ -44,10 +61,12 @@ pub const Node = union(enum) {
         adverb: AdverbKind,
     },
     monad: struct {
+        start: Position,
         verb: VerbKind,
         rhs: NodeIdx,
     },
     dyad: struct {
+        start: Position,
         verb: VerbKind,
         lhs: NodeIdx,
         rhs: NodeIdx,
@@ -98,6 +117,7 @@ pub const Node = union(enum) {
         explicit_params: bool,
         implicit_arity: u8,
         body: NodeIdx,
+        origin: if (locations) Location else void,
         src_start: u32,
         src_end: u32,
     },
@@ -117,13 +137,36 @@ pub const Ast = struct {
         allocator.free(self.tokens);
     }
 
+    pub fn offset(self: *const Ast, id: NodeIdx) ?u32 {
+        if (!locations) return null;
+        var idx = id;
+        while (true) switch (self.nodes.items[idx]) {
+            .ident => |n| return n.start,
+            .verb => |n| return n.start,
+            .dyad => |n| return n.start,
+            .monad => |n| return n.start,
+            .assign => |n| return n.name.start,
+            .index_assign => |n| return n.name.start,
+            .lambda => |n| return n.src_start,
+            .apply => |n| idx = n.callee,
+            .adverb_mod => |n| idx = n.base,
+            .left_proj => |n| idx = n.op,
+            .compose => |n| idx = n.f,
+            else => return null,
+        };
+    }
+
     pub fn extraSlice(self: *const Ast, start: u32, len: u32) []const u32 {
         return self.extra.items[start .. start + len];
     }
 };
 
 pub fn parse(allocator: std.mem.Allocator, src: []const u8) KError!Ast {
-    const tokens = try lexer.tokenize(allocator, src);
+    return parseLocated(allocator, src, null, 0);
+}
+
+pub fn parseLocated(allocator: std.mem.Allocator, src: []const u8, failure: ?*u32, source_id: u32) KError!Ast {
+    const tokens = try lexer.tokenizeLocated(allocator, src, failure);
     var ast = Ast{
         .src = src,
         .tokens = tokens,
@@ -133,10 +176,14 @@ pub fn parse(allocator: std.mem.Allocator, src: []const u8) KError!Ast {
     var p = Parser{
         .allocator = allocator,
         .ast = &ast,
+        .origin = if (locations) .{ .source_id = source_id } else {},
         .pos = 0,
         .depth = 0,
     };
 
+    errdefer if (failure) |offset| {
+        offset.* = p.cur().start;
+    };
     ast.root = try p.parseSeq(.eof);
     if (p.cur().kind != .eof) return error.Parse;
     return ast;
@@ -220,6 +267,8 @@ const Parser = struct {
     ast: *Ast,
     pos: u32,
     depth: u32,
+    previous_brace: Position = if (locations) 0 else {},
+    origin: if (locations) Location else void = if (locations) .{} else {},
 
     inline fn cur(self: *const Parser) Token {
         return self.ast.tokens[self.pos];
@@ -363,7 +412,7 @@ const Parser = struct {
                 const span = try self.appendExtra(args);
                 return self.addNode(.{ .cond = .{ .branches_start = span.start, .branches_len = span.len } });
             }
-            const verb_node = try self.addNode(.{ .verb = .{ .kind = .dollar, .forced_monad = false } });
+            const verb_node = try self.addNode(.{ .verb = .{ .start = if (locations) tok.start else {}, .kind = .dollar, .forced_monad = false } });
             const span = try self.appendExtra(args);
             const app = try self.addNode(.{ .apply = .{ .callee = verb_node, .args_start = span.start, .args_len = span.len } });
             return self.parseAfterNoun(app);
@@ -377,7 +426,7 @@ const Parser = struct {
         }
 
         var has_adverb = false;
-        var op_node = try self.addNode(.{ .verb = .{ .kind = verb_kind, .forced_monad = forced_monad } });
+        var op_node = try self.addNode(.{ .verb = .{ .start = if (locations) tok.start else {}, .kind = verb_kind, .forced_monad = forced_monad } });
         while (tokenToAdverb(self.cur().kind)) |adv| {
             _ = self.advance();
             has_adverb = true;
@@ -409,7 +458,7 @@ const Parser = struct {
                 return self.addNode(.{ .compose = .{ .f = op_node, .g = rhs } });
             }
             if (!has_adverb) {
-                return self.addNode(.{ .monad = .{ .verb = verb_kind, .rhs = rhs } });
+                return self.addNode(.{ .monad = .{ .start = if (locations) tok.start else {}, .verb = verb_kind, .rhs = rhs } });
             }
             const span = try self.appendExtra(&.{rhs});
             return self.addNode(.{ .apply = .{ .callee = op_node, .args_start = span.start, .args_len = span.len } });
@@ -489,12 +538,26 @@ const Parser = struct {
             }
         }
 
+        // A numeric base with / or \ is a derived function. In 5\!0 the
+        // verb starts the argument, rather than forming a dictionary.
+        const node = self.ast.nodes.items[lhs];
+        if (node == .adverb_mod and next.kind == .verb and canStartExpr(self.peek(1).kind)) {
+            const base = self.ast.nodes.items[node.adverb_mod.base];
+            if ((base == .int_lit or base == .num_vec_lit) and
+                (node.adverb_mod.adverb == .scan or node.adverb_mod.adverb == .over))
+            {
+                const rhs = try self.parseExpr();
+                const span = try self.appendExtra(&.{rhs});
+                return self.addNode(.{ .apply = .{ .callee = lhs, .args_start = span.start, .args_len = 1 } });
+            }
+        }
+
         // Infix verb (+ optional adverbs): `lhs verb rhs`, `lhs verb/ rhs`, or left-section `lhs verb`
         if (next.kind == .verb) {
             const vtok = self.advance();
             const vkind = vtok.verbKind(self.ast.src);
             var has_adverb = false;
-            var op_node = try self.addNode(.{ .verb = .{ .kind = vkind, .forced_monad = false } });
+            var op_node = try self.addNode(.{ .verb = .{ .start = if (locations) vtok.start else {}, .kind = vkind, .forced_monad = false } });
             while (tokenToAdverb(self.cur().kind)) |adv| {
                 _ = self.advance();
                 has_adverb = true;
@@ -503,7 +566,7 @@ const Parser = struct {
             if (canStartExpr(self.cur().kind)) {
                 const rhs = try self.parseExpr();
                 if (!has_adverb) {
-                    return self.addNode(.{ .dyad = .{ .verb = vkind, .lhs = lhs, .rhs = rhs } });
+                    return self.addNode(.{ .dyad = .{ .start = if (locations) vtok.start else {}, .verb = vkind, .lhs = lhs, .rhs = rhs } });
                 }
                 const span = try self.appendExtra(&.{ lhs, rhs });
                 return self.addNode(.{ .apply = .{ .callee = op_node, .args_start = span.start, .args_len = span.len } });
@@ -707,6 +770,12 @@ const Parser = struct {
 
     fn parseLambda(self: *Parser) KError!NodeIdx {
         const lbrace = self.advance(); // '{'
+        // Visit each source byte at most once, even with many definitions.
+        const origin = if (locations) blk: {
+            self.origin = self.origin.advance(self.ast.src[self.previous_brace..lbrace.start]);
+            self.previous_brace = lbrace.start;
+            break :blk self.origin;
+        } else {};
         var params: std.ArrayListUnmanaged(u32) = .empty;
         defer params.deinit(self.allocator);
         var explicit_params = false;
@@ -752,6 +821,7 @@ const Parser = struct {
             .explicit_params = explicit_params,
             .implicit_arity = implicit_arity,
             .body = body,
+            .origin = origin,
             .src_start = lbrace.start,
             .src_end = rbrace.start + rbrace.len,
         } });

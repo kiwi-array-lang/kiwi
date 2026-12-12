@@ -1,4 +1,5 @@
 const std = @import("std");
+pub const kiwi_locations = @import("kiwi_options").locations;
 const builtin = @import("builtin");
 const kiwi = @import("kiwi");
 const version = @import("version.zig");
@@ -131,8 +132,7 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
                     writeLineFd(std.c.STDOUT_FILENO, text);
                 },
                 .err => |name| {
-                    writeAllFd(std.c.STDERR_FILENO, "error: ");
-                    writeLineFd(std.c.STDERR_FILENO, name);
+                    writeFailure(session, name);
                     std.c._exit(1);
                 },
             }
@@ -151,8 +151,7 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
                 writeLineFd(std.c.STDOUT_FILENO, text);
             },
             .err => |name| {
-                writeAllFd(std.c.STDERR_FILENO, "error: ");
-                writeLineFd(std.c.STDERR_FILENO, name);
+                writeFailure(session, name);
                 std.c._exit(1);
             },
         }
@@ -197,9 +196,18 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
                 writeLineFd(std.c.STDOUT_FILENO, text);
             },
             .err => |name| {
-                writeAllFd(std.c.STDERR_FILENO, "error: ");
-                writeLineFd(std.c.STDERR_FILENO, name);
+                writeFailure(session, name);
             },
         }
+    }
+}
+
+fn writeFailure(session: *kiwi.Session, name: []const u8) void {
+    writeAllFd(std.c.STDERR_FILENO, "error: ");
+    writeLineFd(std.c.STDERR_FILENO, name);
+    if (session.vm.errorLocation()) |loc| {
+        var buf: [80]u8 = undefined;
+        const text = std.fmt.bufPrint(&buf, "  at line {d}, byte column {d}", .{ loc.line, loc.column }) catch return;
+        writeLineFd(std.c.STDERR_FILENO, text);
     }
 }

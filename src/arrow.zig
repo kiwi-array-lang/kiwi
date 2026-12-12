@@ -962,13 +962,13 @@ pub fn exportValue(
 
         if (ncols > 0) {
             s_priv.children_vals = alloc.alloc(ArrowSchema, ncols) catch return error.OutOfMemory;
+            @memset(s_priv.children_vals, .{});
             s_priv.children_ptrs = alloc.alloc(?*ArrowSchema, ncols) catch return error.OutOfMemory;
             a_priv.children_vals = alloc.alloc(ArrowArray, ncols) catch return error.OutOfMemory;
+            @memset(a_priv.children_vals, .{});
             a_priv.children_ptrs = alloc.alloc(?*ArrowArray, ncols) catch return error.OutOfMemory;
             for (0..ncols) |c| {
-                s_priv.children_vals[c] = .{};
                 s_priv.children_ptrs[c] = &s_priv.children_vals[c];
-                a_priv.children_vals[c] = .{};
                 a_priv.children_ptrs[c] = &a_priv.children_vals[c];
             }
             for (0..ncols) |c| {
@@ -1073,9 +1073,7 @@ pub fn exportValue(
 
     // Sync GPU-dirty buffer if needed and check for K sentinel nulls (`0N` for i64, `NaN` for f16/f32/f64)
     const len = dense.len;
-    if (dense.header.flags.gpu_dirty) {
-        _ = dense.payloadConst(.u8); // triggers GPU sync hook once
-    }
+    dense.syncToHost();
     const payload_ptr: *const anyopaque = @ptrCast(dense.rawBytesConst() + heap_mod.dense_payload_offset);
     var null_count: usize = 0;
     const dt = dense.header.dtype;
@@ -1196,4 +1194,35 @@ test "Arrow C Data Interface round-trips numeric vectors, tables, symbols, strin
         try std.testing.expectEqualStrings("1b", vu_check);
     }
     try acct.expectZeroLeaks();
+}
+
+fn exportOom(alloc: std.mem.Allocator, session: *Session, table: Value) !void {
+    var schema: ArrowSchema = .{};
+    var array: ArrowArray = .{};
+    const Owner = struct {
+        fn retain(ctx: *anyopaque) void {
+            const count: *usize = @ptrCast(@alignCast(ctx));
+            count.* += 1;
+        }
+        fn release(ctx: *anyopaque) void {
+            const count: *usize = @ptrCast(@alignCast(ctx));
+            count.* -= 1;
+        }
+    };
+    var refs: usize = 0;
+    defer std.testing.expectEqual(0, refs) catch @panic("unbalanced Arrow owner hooks");
+    const hooks = OwnerHooks{ .ctx = &refs, .retain = Owner.retain, .release = Owner.release };
+    try exportValue(alloc, session, hooks, table, null, &schema, &array);
+    defer releaseSchema(&schema);
+    defer releaseArray(&array);
+    try std.testing.expectEqual(3, schema.n_children);
+    try std.testing.expectEqual(3, array.length);
+}
+
+test "partial Arrow exports release numeric, UTF-8 and dictionary children on OOM" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    const table = try s.eval("+`n`s`k!(1.0 0n 3.0;(\"one\";\"two\";\"three\");`a`b`a)");
+    defer s.heap.release(table);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, exportOom, .{ s, table });
 }
