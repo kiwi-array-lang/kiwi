@@ -30,6 +30,7 @@ typedef enum {
   KIWI_DEVICE = 9,
   KIWI_ERROR  = 10,
   KIWI_OOM    = 11,
+  KIWI_CANCELLED = 12,
 } kiwi_status_t;
 
 typedef enum {
@@ -87,6 +88,16 @@ typedef struct {
 
 /* Lifecycle */
 kiwi_t*       kiwi_create(kiwi_device_t device);
+/* Serial CPU session. Cap live session allocator bytes, including scratch and
+ * output buffers. Excludes the handle, external allocations and process overhead.
+ * Returns NULL if initialization cannot fit. No buffer pool. */
+kiwi_t*       kiwi_create_limited(size_t max_bytes);
+/* Returns 1 for a limited session. All outputs are required. */
+int           kiwi_memory_usage(kiwi_t* s, size_t* live, size_t* peak, size_t* rejected);
+/* Set true from another thread while the session is alive. Cancellation is
+ * cooperative and sticky. Clear only after evaluation has unwound. The owner
+ * must synchronize destruction with all calls, including this one. */
+void          kiwi_set_cancelled(kiwi_t* s, bool flag);
 void          kiwi_destroy(kiwi_t* s);
 
 /* Evaluation (zero FFI alloc/free per call; output pointers are session-owned) */
@@ -150,6 +161,52 @@ kiwi_status_t kiwi_import_arrow_stream(kiwi_t* s, const char* name, size_t name_
 kiwi_status_t kiwi_export_arrow(kiwi_t* s, const char* name, size_t name_len,
                                 struct ArrowSchema* out_schema,
                                 struct ArrowArray* out_array);
+
+/* Remap symbol indices to per-column dictionaries in first-use order. */
+kiwi_status_t kiwi_export_arrow_compact(kiwi_t* s, const char* name, size_t name_len,
+                                        struct ArrowSchema* out_schema,
+                                        struct ArrowArray* out_array);
+
+/* Streaming flat Parquet. Borrow an empty output fd at offset zero, the fields
+ * and their unique UTF-8 names through destroy. A NULL compressor selects
+ * uncompressed pages. Otherwise supply ZSTD_compress or an ABI-compatible
+ * function. Create returns NULL on failure. Discard partial files on any error.
+ * Submit one column per field in order, repeating for each row group.
+ * Arrow buffers are trusted and borrowed only for the call (offset zero,
+ * 1..1000000 rows). Use b, C/c/s/i/l, e/f/g, u or I with a u dictionary. Timestamps use
+ * signed microseconds. An optional packed boolean mask marks missing strings.
+ * Finish once, then always destroy. Neither operation closes the descriptor. */
+typedef struct kiwi_parquet_writer kiwi_parquet_writer_t;
+typedef enum {
+    KIWI_PQ_BOOLEAN = 0, KIWI_PQ_BIGINT = 2, KIWI_PQ_DOUBLE = 5,
+    KIWI_PQ_VARCHAR = 6, KIWI_PQ_TIMESTAMP = 10
+} kiwi_parquet_kind_t;
+typedef struct { const char *name; uint32_t kind; } kiwi_parquet_field_t;
+typedef size_t (*kiwi_zstd_fn)(void *, size_t, const void *, size_t, int);
+kiwi_parquet_writer_t *kiwi_parquet_create(int fd, const kiwi_parquet_field_t *fields,
+                                          size_t count, kiwi_zstd_fn compress);
+/* Use Parquet codec IDs 0 (uncompressed), 1 (Snappy), 6 (Zstd), 7 (LZ4_RAW).
+ * The callback always uses the kiwi_zstd_fn signature. Return bytes written
+ * or zero on failure. Use a NULL callback only with codec 0. */
+kiwi_parquet_writer_t *kiwi_parquet_create_codec(int fd, const kiwi_parquet_field_t *fields,
+                                                size_t count, uint32_t codec, kiwi_zstd_fn compress);
+kiwi_status_t kiwi_parquet_column(kiwi_parquet_writer_t *, const struct ArrowSchema *,
+                                  const struct ArrowArray *, const struct ArrowArray *mask);
+/* Copy one prevalidated, immutable Zstd chunk matching the current field.
+ * prefix is the dictionary's byte length including its page header. Use
+ * nulls=-1 for unknown, NULL for missing exact bounds, and one bit per
+ * Parquet encoding ID. raw includes headers. Offsets are rebuilt. */
+typedef struct {
+    uint64_t start, length, raw, prefix;
+    int64_t nulls;
+    const uint8_t *min; size_t min_len;
+    const uint8_t *max; size_t max_len;
+    uint32_t encodings, codec;
+} kiwi_parquet_chunk_t;
+kiwi_status_t kiwi_parquet_copy(kiwi_parquet_writer_t *, int fd, size_t rows,
+                                const kiwi_parquet_chunk_t *);
+kiwi_status_t kiwi_parquet_finish(kiwi_parquet_writer_t *);
+void kiwi_parquet_destroy(kiwi_parquet_writer_t *);
 
 /* Diagnostics & stateless syntax highlighting */
 /* Returns 1 for a located evaluation failure. Lines and UTF-8 byte columns start at 1. */

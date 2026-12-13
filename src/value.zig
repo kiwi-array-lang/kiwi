@@ -13,6 +13,7 @@ pub const KError = error{
     Unsupported,
     Internal,
     OutOfMemory,
+    Cancelled,
 };
 
 pub const int_null: i64 = std.math.minInt(i64);

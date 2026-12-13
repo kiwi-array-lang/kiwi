@@ -3041,6 +3041,18 @@ fn conformBinaryList(vm: *Vm, verb: VerbKind, lh: *const ObjHeader, rh: *const O
 fn conformArrayScalar(vm: *Vm, verb: VerbKind, ah: *const ObjHeader, sc: Value, sc_on_left: bool) KError!Value {
     const heap = vm.heap;
     const len = array_mod.axis0Len(ah);
+    // Compare interned IDs directly, without boxing a boolean for every row.
+    // Keep the generic empty-list and nested-array semantics below.
+    if (verb == .eq and sc.isSym() and ah.rank == 1 and len != 0) {
+        if (array_mod.contiguousSlice(.sym, ah)) |ids| {
+            const bits = try heap.allocDense(.bit, len, null);
+            for (bits.payloadMut(.bit), 0..) |*word, i| {
+                const start = i * 64;
+                word.* = kernels.simdCompareScalarWord(u32, .equal, ids[start..@min(start + 64, len)], sc.asSym());
+            }
+            return Value.obj(&bits.header);
+        }
+    }
     if (len == 0 and ah.dtype == .val and isNumericScalar(sc)) {
         if (ah.prototype()) |p| {
             const mapped = if (sc_on_left) try evalDyad(vm, verb, sc, p) else try evalDyad(vm, verb, p, sc);

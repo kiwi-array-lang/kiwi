@@ -59,6 +59,7 @@ pub const ArrowArrayStream = extern struct {
 /// Optional host refcount hooks so exported zero-copy Arrow buffers remain valid even if the
 /// host calls `kiwi_destroy` before Arrow consumers release their buffers.
 pub const OwnerHooks = struct {
+    compact_symbols: bool = false,
     ctx: ?*anyopaque = null,
     retain: ?*const fn (*anyopaque) void = null,
     release: ?*const fn (*anyopaque) void = null,
@@ -640,7 +641,9 @@ pub fn importStream(session: *Session, stream: *ArrowArrayStream) KError!Value {
 // Zero-Copy Export: Kiwi Value -> ArrowSchema + ArrowArray
 // ---------------------------------------------------------------------------
 
+// Schemas can outlive their arrays and the allocator can belong to the owner.
 const ExportSchemaPriv = struct {
+    owner: OwnerHooks,
     allocator: std.mem.Allocator,
     name_z: ?[:0]u8 = null,
     children_ptrs: []?*ArrowSchema = &.{},
@@ -663,7 +666,9 @@ fn releaseExportSchema(schema: *ArrowSchema) callconv(.c) void {
     if (priv.children_vals.len > 0) alloc.free(priv.children_vals);
     if (priv.children_ptrs.len > 0) alloc.free(priv.children_ptrs);
     if (priv.name_z) |nz| alloc.free(nz);
+    const owner = priv.owner;
     alloc.destroy(priv);
+    if (owner.ctx) |ctx| if (owner.release) |rel| rel(ctx);
 }
 
 const ExportArrayPriv = struct {
@@ -714,13 +719,14 @@ fn retainOwner(owner: OwnerHooks) void {
 }
 
 fn initExportSchema(
+    owner: OwnerHooks,
     alloc: std.mem.Allocator,
     fmt: [*:0]const u8,
     name_opt: ?[]const u8,
     out_schema: *ArrowSchema,
 ) KError!*ExportSchemaPriv {
     const priv = alloc.create(ExportSchemaPriv) catch return error.OutOfMemory;
-    priv.* = .{ .allocator = alloc };
+    priv.* = .{ .allocator = alloc, .owner = owner };
     errdefer {
         if (priv.name_z) |nz| alloc.free(nz);
         alloc.destroy(priv);
@@ -730,6 +736,7 @@ fn initExportSchema(
         @memcpy(z, nm);
         priv.name_z = z;
     }
+    retainOwner(owner);
     out_schema.* = .{
         .format = fmt,
         .name = if (priv.name_z) |nz| nz.ptr else "",
@@ -766,7 +773,7 @@ fn exportUtf8List(
     }
     if (total_bytes > std.math.maxInt(i32)) return error.OutOfMemory;
 
-    _ = try initExportSchema(alloc, "u", name_opt, out_schema);
+    _ = try initExportSchema(owner, alloc, "u", name_opt, out_schema);
     errdefer releaseSchema(out_schema);
 
     const priv = alloc.create(ExportArrayPriv) catch return error.OutOfMemory;
@@ -825,21 +832,45 @@ fn exportSymDict(
     @branchHint(.cold);
     const syms = dense_sym.payloadConst(.sym);
     const len = syms.len;
-    const dict_count = session.symbols.names.items.len;
+    const names = session.symbols.names.items;
+    var dict_count = names.len;
+    // Keep the normal Arrow export zero-copy. For the writer build a local
+    // dictionary bounded by column length even in a long-lived session.
+    const compact = owner.compact_symbols;
+    const unique = try alloc.alloc(u32, if (compact) @min(len, names.len) else 0);
+    defer alloc.free(unique);
+    const indices = try alloc.alloc(i32, if (compact) len else 0);
+    errdefer alloc.free(indices);
+    if (compact) {
+        const slots = try alloc.alloc(u32, std.math.ceilPowerOfTwoAssert(usize, @max(2, unique.len * 2)));
+        defer alloc.free(slots);
+        @memset(slots, 0);
+        dict_count = 0;
+        for (syms, indices) |id, *index| {
+            var slot = (id *% @as(u32, 2654435761)) & (slots.len - 1);
+            while (slots[slot] != 0 and unique[slots[slot] - 1] != id) slot = (slot + 1) & (slots.len - 1);
+            if (slots[slot] == 0) {
+                unique[dict_count] = id;
+                dict_count += 1;
+                slots[slot] = @intCast(dict_count);
+            }
+            index.* = @intCast(slots[slot] - 1);
+        }
+    }
 
     // Schema: index type `I` (u32), dictionary type `u` (utf8)
-    const s_priv = try initExportSchema(alloc, "I", name_opt, out_schema);
+    const s_priv = try initExportSchema(owner, alloc, "I", name_opt, out_schema);
     errdefer releaseSchema(out_schema);
 
     const ds = alloc.create(ArrowSchema) catch return error.OutOfMemory;
     ds.* = .{};
     s_priv.dict_schema = ds;
-    _ = try initExportSchema(alloc, "u", null, ds);
+    _ = try initExportSchema(owner, alloc, "u", null, ds);
     out_schema.dictionary = ds;
 
     // Build dictionary UTF-8 ArrowArray
     var total_bytes: usize = 0;
-    for (session.symbols.names.items) |nm| total_bytes += nm.len;
+    for (0..dict_count) |i| total_bytes += names[if (compact) unique[i] else i].len;
     if (total_bytes > std.math.maxInt(i32)) return error.OutOfMemory;
 
     const priv = alloc.create(ExportArrayPriv) catch return error.OutOfMemory;
@@ -875,13 +906,16 @@ fn exportSymDict(
     };
     var cur: usize = 0;
     d_priv.owned_offsets[0] = 0;
-    for (session.symbols.names.items, 0..) |nm, i| {
+    for (0..dict_count) |i| {
+        const nm = names[if (compact) unique[i] else i];
         if (nm.len > 0) {
             @memcpy(d_priv.owned_data[cur .. cur + nm.len], nm);
             cur += nm.len;
         }
         d_priv.owned_offsets[i + 1] = @intCast(cur);
     }
+    d_priv.owner = owner;
+    retainOwner(owner);
     d_priv.buffers = .{ null, d_priv.owned_offsets.ptr, d_priv.owned_data.ptr };
     da.* = .{
         .length = @intCast(dict_count),
@@ -895,10 +929,14 @@ fn exportSymDict(
     };
     priv.dict_array = da;
 
-    // Zero-copy index buffer directly referencing Kiwi's dense `.sym` payload!
-    session.heap.retainHeader(&dense_sym.header);
-    priv.retained_hdr = &dense_sym.header;
-    priv.buffers = .{ null, syms.ptr, null };
+    if (compact) {
+        priv.owned_offsets = indices;
+        priv.buffers = .{ null, indices.ptr, null };
+    } else {
+        session.heap.retainHeader(&dense_sym.header);
+        priv.retained_hdr = &dense_sym.header;
+        priv.buffers = .{ null, syms.ptr, null };
+    }
 
     out_array.* = .{
         .length = @intCast(len),
@@ -946,7 +984,7 @@ pub fn exportValue(
         const ncols = array_mod.arrayLen(kh);
         const nrows = table_mod.tableRowCount(tbl);
 
-        const s_priv = try initExportSchema(alloc, "+s", name_opt, out_schema);
+        const s_priv = try initExportSchema(owner, alloc, "+s", name_opt, out_schema);
         errdefer releaseSchema(out_schema);
 
         const a_priv = alloc.create(ExportArrayPriv) catch return error.OutOfMemory;
@@ -1004,7 +1042,7 @@ pub fn exportValue(
     if (hdr.kind == .string_array) {
         const sa: *heap_mod.StringArray = @fieldParentPtr("header", @constCast(hdr));
         if (sa.bytes.len > std.math.maxInt(i32)) return error.OutOfMemory;
-        _ = try initExportSchema(alloc, "u", name_opt, out_schema);
+        _ = try initExportSchema(owner, alloc, "u", name_opt, out_schema);
         errdefer releaseSchema(out_schema);
 
         const priv = alloc.create(ExportArrayPriv) catch return error.OutOfMemory;
@@ -1058,7 +1096,7 @@ pub fn exportValue(
         else => return error.Unsupported,
     };
 
-    _ = try initExportSchema(alloc, fmt, name_opt, out_schema);
+    _ = try initExportSchema(owner, alloc, fmt, name_opt, out_schema);
     errdefer releaseSchema(out_schema);
 
     const priv = alloc.create(ExportArrayPriv) catch return error.OutOfMemory;

@@ -16,6 +16,9 @@ pub const Stats = struct {
 /// bytes, leak assertions, and an optional hard `max_live_bytes` budget.
 pub const AccountingAllocator = struct {
     child: std.mem.Allocator,
+    /// Configure before allocating. Crossing the boundary requires a new allocation
+    /// since the length determines which allocator owns the buffer.
+    page_threshold: usize = std.math.maxInt(usize),
     max_live_bytes: ?usize = null,
     stats: Stats = .{},
 
@@ -63,13 +66,17 @@ pub const AccountingAllocator = struct {
         return projected > limit;
     }
 
+    fn backing(self: *AccountingAllocator, len: usize) std.mem.Allocator {
+        return if (len >= self.page_threshold) std.heap.page_allocator else self.child;
+    }
+
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *AccountingAllocator = @ptrCast(@alignCast(ctx));
         if (self.wouldExceedLimit(len)) {
             self.stats.oom_reject_count += 1;
             return null;
         }
-        const ptr = self.child.rawAlloc(len, alignment, ret_addr) orelse return null;
+        const ptr = self.backing(len).rawAlloc(len, alignment, ret_addr) orelse return null;
         self.stats.alloc_count += 1;
         self.stats.live_allocs += 1;
         self.stats.live_bytes += len;
@@ -86,7 +93,8 @@ pub const AccountingAllocator = struct {
             self.stats.oom_reject_count += 1;
             return false;
         }
-        if (!self.child.rawResize(memory, alignment, new_len, ret_addr)) return false;
+        if ((memory.len >= self.page_threshold) != (new_len >= self.page_threshold)) return false;
+        if (!self.backing(memory.len).rawResize(memory, alignment, new_len, ret_addr)) return false;
         self.stats.resize_count += 1;
         if (new_len >= memory.len) {
             const delta = new_len - memory.len;
@@ -107,7 +115,8 @@ pub const AccountingAllocator = struct {
             self.stats.oom_reject_count += 1;
             return null;
         }
-        const ptr = self.child.rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
+        if ((memory.len >= self.page_threshold) != (new_len >= self.page_threshold)) return null;
+        const ptr = self.backing(memory.len).rawRemap(memory, alignment, new_len, ret_addr) orelse return null;
         self.stats.remap_count += 1;
         if (new_len >= memory.len) {
             const delta = new_len - memory.len;
@@ -124,7 +133,7 @@ pub const AccountingAllocator = struct {
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *AccountingAllocator = @ptrCast(@alignCast(ctx));
-        self.child.rawFree(memory, alignment, ret_addr);
+        self.backing(memory.len).rawFree(memory, alignment, ret_addr);
         self.stats.free_count += 1;
         std.debug.assert(self.stats.live_allocs >= 1);
         std.debug.assert(self.stats.live_bytes >= memory.len);
@@ -150,5 +159,37 @@ test "accounting allocator tracks live, peak, and rejects over budget" {
     a.free(p1);
     try std.testing.expectEqual(@as(usize, 64), acct.stats.live_bytes);
     a.free(p2);
+    try acct.expectZeroLeaks();
+}
+
+test "large buffers return to the correct backing allocator across resize boundaries" {
+    var acct = AccountingAllocator.initWithLimit(std.testing.allocator, 16384);
+    acct.page_threshold = 4096;
+    const a = acct.allocator();
+    {
+        var buf = try a.alloc(u8, 1024);
+        defer a.free(buf);
+        buf[0] = 42;
+        try std.testing.expect(!a.resize(buf, 4096));
+        try std.testing.expect(a.remap(buf, 4096) == null);
+        // A cross-allocator copy needs room for both buffers, even on shrink.
+        acct.max_live_bytes = 1024 + 4096 - 1;
+        try std.testing.expectError(error.OutOfMemory, a.realloc(buf, 4096));
+        try std.testing.expectEqual(@as(usize, 1024), acct.stats.live_bytes);
+        try std.testing.expectEqual(@as(u8, 42), buf[0]);
+        acct.max_live_bytes = 1024 + 4096;
+        buf = try a.realloc(buf, 4096);
+        try std.testing.expectEqual(@as(usize, 4096), acct.stats.live_bytes);
+        try std.testing.expectEqual(@as(usize, 5120), acct.stats.peak_bytes);
+        try std.testing.expectError(error.OutOfMemory, a.alloc(u8, 1025));
+        try std.testing.expect(!a.resize(buf, 1024));
+        try std.testing.expect(a.remap(buf, 1024) == null);
+        acct.max_live_bytes = 5120 - 1;
+        try std.testing.expectError(error.OutOfMemory, a.realloc(buf, 1024));
+        try std.testing.expectEqual(@as(usize, 4096), acct.stats.live_bytes);
+        acct.max_live_bytes = 5120;
+        buf = try a.realloc(buf, 1024);
+        try std.testing.expectEqual(@as(u8, 42), buf[0]);
+    }
     try acct.expectZeroLeaks();
 }

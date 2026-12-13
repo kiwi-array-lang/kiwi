@@ -4,6 +4,7 @@ import ctypes
 import json
 import os
 import platform
+import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Optional
@@ -21,6 +22,7 @@ STATUS_NAMES: dict[int, str] = {
     9: "device",
     10: "error",
     11: "oom",
+    12: "cancelled",
 }
 
 DEVICE_VALUES: dict[str, int] = {
@@ -514,6 +516,14 @@ def _load_cdll(lib_path: Path) -> ctypes.CDLL:
     lib = ctypes.CDLL(str(lib_path))
     lib.kiwi_create.argtypes = [ctypes.c_int]
     lib.kiwi_create.restype = ctypes.c_void_p
+    if hasattr(lib, "kiwi_set_cancelled"):
+        lib.kiwi_set_cancelled.argtypes = [ctypes.c_void_p, ctypes.c_bool]
+        lib.kiwi_set_cancelled.restype = None
+    if hasattr(lib, "kiwi_create_limited"):
+        lib.kiwi_create_limited.argtypes = [ctypes.c_size_t]
+        lib.kiwi_create_limited.restype = ctypes.c_void_p
+        lib.kiwi_memory_usage.argtypes = [ctypes.c_void_p] + [ctypes.POINTER(ctypes.c_size_t)] * 3
+        lib.kiwi_memory_usage.restype = ctypes.c_int
     lib.kiwi_destroy.argtypes = [ctypes.c_void_p]
     lib.kiwi_destroy.restype = None
     lib.kiwi_eval.argtypes = [
@@ -791,9 +801,16 @@ class DLPackTensor:
 class Session:
     """In-process Kiwi v2 session over `kiwi.h` with zero-copy NumPy and Arrow C Data Interface interop."""
 
-    def __init__(self, device: str = "auto", library_path: Optional[Path | str] = None) -> None:
+    def __init__(self, device: str = "auto", library_path: Optional[Path | str] = None,
+                 *, memory_limit_bytes: int | None = None) -> None:
         if device not in DEVICE_VALUES:
             raise ValueError(f"Unknown device {device!r}; expected one of {tuple(DEVICE_VALUES)}")
+        if memory_limit_bytes is not None:
+            if type(memory_limit_bytes) is not int or not 0 < memory_limit_bytes <= ctypes.c_size_t(-1).value:
+                raise ValueError("memory_limit_bytes must be a positive size_t")
+            if device == "gpu":
+                raise ValueError("memory_limit_bytes requires CPU execution")
+            device = "cpu"
         if device != "cpu":
             _maybe_hint_cuda_library()
             _maybe_hint_rocm_library()
@@ -801,15 +818,35 @@ class Session:
         self.device = device
         self.library_path = Path(library_path) if library_path else find_library_path()
         self._lib = _load_cdll(self.library_path)
-        handle = self._lib.kiwi_create(DEVICE_VALUES[device])
+        if memory_limit_bytes is None:
+            handle = self._lib.kiwi_create(DEVICE_VALUES[device])
+        else:
+            if not hasattr(self._lib, "kiwi_create_limited"):
+                raise BridgeError("This Kiwi bridge lacks memory limit support")
+            handle = self._lib.kiwi_create_limited(memory_limit_bytes)
+            if not handle:
+                raise MemoryError("Cannot initialize Kiwi session within the memory budget")
         if not handle:
             raise BridgeError("kiwi_create returned NULL")
+        self._cancel_lock = threading.Lock()
         self._handle: Optional[int] = handle
 
     def close(self) -> None:
-        if self._handle:
-            self._lib.kiwi_destroy(self._handle)
-            self._handle = None
+        with self._cancel_lock:
+            if self._handle:
+                self._lib.kiwi_destroy(self._handle)
+                self._handle = None
+
+    def cancel(self) -> None:
+        """Request cooperative cancellation. Safe from another thread, including during close."""
+        with self._cancel_lock:
+            if self._handle:
+                self._lib.kiwi_set_cancelled(self._handle, True)
+
+    def clear_cancel(self) -> None:
+        """Clear cancellation on the owning thread after evaluation has returned."""
+        with self._cancel_lock:
+            self._lib.kiwi_set_cancelled(self._require_handle(), False)
 
     def __enter__(self) -> "Session":
         return self
@@ -832,6 +869,16 @@ class Session:
         length = ctypes.c_size_t(0)
         ptr = self._lib.kiwi_runtime_info(self._require_handle(), ctypes.byref(length))
         return ptr.decode("utf-8", errors="replace") if ptr else ""
+
+    def memory_usage(self) -> dict[str, int] | None:
+        """Session allocator counters since creation, or None for an unmetered session."""
+        handle = self._require_handle()
+        if not hasattr(self._lib, "kiwi_memory_usage"):
+            return None
+        live, peak, rejected = ctypes.c_size_t(), ctypes.c_size_t(), ctypes.c_size_t()
+        if not self._lib.kiwi_memory_usage(handle, ctypes.byref(live), ctypes.byref(peak), ctypes.byref(rejected)):
+            return None
+        return {"live_bytes": live.value, "peak_bytes": peak.value, "rejected": rejected.value}
 
     @property
     def supports_source_ids(self) -> bool:
@@ -1013,12 +1060,27 @@ class Session:
         # Ownership transferred and deleter already run by kiwi_import_dlpack; mark capsule consumed per DLPack spec.
         _PyCapsule_SetName(cap, _CAP_NAME_USED_DLTENSOR)
 
+    def write_parquet(self, path, name: str, schema, *, compression="auto") -> int:
+        """Write one named table (1..1,000,000 rows) to a new Parquet file."""
+        from .parquet import PlainEncoder, write_parquet
+
+        batch = PlainEncoder(self.library_path).batch(self, name)
+        return write_parquet(path, schema, [batch], compression=compression)
+
+    def _compact_arrow(self, name: str) -> ArrowExport:
+        export = self._lib.kiwi_export_arrow_compact
+        export.argtypes = self._lib.kiwi_export_arrow.argtypes
+        return self._arrow_pair(name, export)
+
     def to_arrow(self, name: str) -> ArrowExport:
         """Return a zero-copy Arrow PyCapsule handle (ArrowTable for tables -> __arrow_c_stream__, ArrowArray for 1D vectors -> __arrow_c_array__)."""
+        return self._arrow_pair(name, self._lib.kiwi_export_arrow)
+
+    def _arrow_pair(self, name: str, export) -> ArrowExport:
         schema = _CArrowSchema()
         array = _CArrowArray()
         raw_name = name.encode("utf-8")
-        rc = self._lib.kiwi_export_arrow(
+        rc = export(
             self._require_handle(), raw_name, len(raw_name), ctypes.byref(schema), ctypes.byref(array)
         )
         if rc != 0:

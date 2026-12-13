@@ -62,6 +62,7 @@ pub const Vm = struct {
     default_math_fns: [6]?*const anyopaque = @splat(null),
     default_gb_fn: ?*const anyopaque = null,
     globals: std.ArrayListUnmanaged(Value) = .empty,
+    cancelled: std.atomic.Value(bool) = .init(false),
     max_steps: u64 = 0, // 0 = unlimited
     steps: u64 = 0,
 
@@ -148,6 +149,7 @@ pub const Vm = struct {
             self.input = src;
         }
         defer self.input = saved;
+        try self.checkCancelled();
         var pos: u32 = std.math.maxInt(u32);
         const code = compile_mod.compileLocated(self.allocator, self.heap, self.symbols, src, if (ast_mod.locations) &pos else null, if (ast_mod.locations) source_id else 0) catch |err| {
             if (ast_mod.locations and pos <= src.len) self.location = compile_mod.Location.advance(.{ .source_id = source_id }, src[0..pos]);
@@ -162,6 +164,7 @@ pub const Vm = struct {
     /// Uses an explicit call-frame stack for bytecode-to-bytecode calls (zero native recursion!).
     /// Returns an owned `Value` (caller must `heap.release`).
     pub fn runCode(self: *Vm, init_code: *const Code, init_args: []const Value, init_upvalues: []const Value) KError!Value {
+        try self.checkCancelled();
         return self.runCodeOpts(init_code, init_args, init_upvalues, false);
     }
 
@@ -275,16 +278,18 @@ pub const Vm = struct {
                 pc += 1;
                 continue :dispatch insts[pc].op;
             },
-            .load_global => {
+            .load_global, .load_global_const => {
                 const inst = insts[pc];
-                const g = self.getGlobal(inst.uimm16()) orelse return error.Name;
+                const id = if (inst.op == .load_global) inst.uimm16() else code.consts[inst.uimm16()].asSym();
+                const g = self.getGlobal(id) orelse return error.Name;
                 self.writeReg(frame, inst.dst, if (g.isHeap()) self.heap.retain(g) else g);
                 pc += 1;
                 continue :dispatch insts[pc].op;
             },
-            .store_global => {
+            .store_global, .store_global_const => {
                 const inst = insts[pc];
-                try self.setGlobal(inst.uimm16(), frame[inst.dst]);
+                const id = if (inst.op == .store_global) inst.uimm16() else code.consts[inst.uimm16()].asSym();
+                try self.setGlobal(id, frame[inst.dst]);
                 pc += 1;
                 continue :dispatch insts[pc].op;
             },
@@ -829,7 +834,12 @@ pub const Vm = struct {
         }
     }
 
+    pub inline fn checkCancelled(self: *const Vm) KError!void {
+        if (self.cancelled.load(.monotonic)) return error.Cancelled;
+    }
+
     inline fn tick(self: *Vm) KError!void {
+        try self.checkCancelled();
         if (self.max_steps != 0) {
             self.steps += 1;
             if (self.steps > self.max_steps) return error.Domain;

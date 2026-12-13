@@ -19,6 +19,7 @@ const SymbolTable = compile_mod.SymbolTable;
 
 pub const SymSpec = struct {
     all: bool = false,
+    null_masks: bool = false,
     cols: ?[]const []const u8 = null,
 
     pub fn matches(self: SymSpec, col_name: []const u8) bool {
@@ -293,6 +294,7 @@ const ThriftReader = struct {
 // ---------------------------------------------------------------------------
 
 const SchemaElem = struct {
+    null_sym: u32 = 0,
     phys_type: i32 = -1,
     type_length: i32 = 0,
     repetition: i32 = 0, // 0=REQUIRED, 1=OPTIONAL, 2=REPEATED
@@ -571,7 +573,7 @@ fn decodeDeltaBinaryPacked(alloc: std.mem.Allocator, src: []const u8, pos: *usiz
     const miniblocks: usize = @intCast(try readUvarint(src, pos));
     const total_vals: usize = @intCast(try readUvarint(src, pos));
     const first_val = zigzagDecode(try readUvarint(src, pos));
-    if (miniblocks == 0 or block_size == 0) return error.Parse;
+    if (miniblocks == 0 or block_size < miniblocks) return error.Parse;
     const vals_per_mini = block_size / miniblocks;
 
     var out = try alloc.alloc(i64, total_vals);
@@ -597,6 +599,24 @@ fn decodeDeltaBinaryPacked(alloc: std.mem.Allocator, src: []const u8, pos: *usiz
                         cur +%= min_delta;
                         out[written] = cur;
                         written += 1;
+                    }
+                } else if (bw <= 16) {
+                    // Narrow deltas fit a small rolling buffer. Consume each
+                    // byte once and never read beyond a partial miniblock.
+                    var bits: u32 = 0;
+                    var held: u8 = 0;
+                    var next = pos.*;
+                    const mask = (@as(u32, 1) << @intCast(bw)) - 1;
+                    for (0..take) |_| {
+                        while (held < bw) : (held += 8) {
+                            bits |= @as(u32, src[next]) << @intCast(held);
+                            next += 1;
+                        }
+                        cur +%= min_delta +% @as(i64, bits & mask);
+                        out[written] = cur;
+                        written += 1;
+                        bits >>= @intCast(bw);
+                        held -= bw;
                     }
                 } else {
                     const mask: u128 = if (bw == 64) std.math.maxInt(u64) else (@as(u128, 1) << bw) - 1;
@@ -1010,7 +1030,7 @@ fn decodeColumnChunk(
                     p += slen;
                     ni += 1;
                 } else {
-                    sdst[r_idx] = 0;
+                    sdst[r_idx] = se.null_sym;
                 }
             }
         } else if (ph.encoding == 7 and se.phys_type == 6) { // DELTA_BYTE_ARRAY (`.sym` only)
@@ -1038,7 +1058,7 @@ fn decodeColumnChunk(
                     dst_dense.payloadMut(.sym)[r_idx] = try st.intern(prev_buf.items);
                     ni += 1;
                 } else {
-                    dst_dense.payloadMut(.sym)[r_idx] = 0;
+                    dst_dense.payloadMut(.sym)[r_idx] = se.null_sym;
                 }
             }
         } else if (ph.encoding == 9 and (se.phys_type == 1 or se.phys_type == 2 or se.phys_type == 4 or se.phys_type == 5)) { // BYTE_STREAM_SPLIT
@@ -1175,7 +1195,7 @@ fn writeDictValue(
     di: u32,
 ) KError!void {
     if (!valid) {
-        writeNullCell(heap, dst, r_idx);
+        if (dst.header.dtype == .sym) dst.payloadMut(.sym)[r_idx] = se.null_sym else writeNullCell(heap, dst, r_idx);
         return;
     }
     switch (dict.*) {
@@ -1349,7 +1369,7 @@ fn decodePlainPage(
                     sdst[r_idx] = try st.intern(raw[p .. p + slen]);
                     p += slen;
                 } else {
-                    sdst[r_idx] = 0;
+                    sdst[r_idx] = se.null_sym;
                 }
             }
         },
@@ -1391,7 +1411,7 @@ fn decodePlainPage(
                             sdst[r_idx] = try st.intern(raw[ni * flen .. (ni + 1) * flen]);
                             ni += 1;
                         } else {
-                            sdst[r_idx] = 0;
+                            sdst[r_idx] = se.null_sym;
                         }
                     }
                 } else return error.Internal;
@@ -2179,6 +2199,7 @@ pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KErro
 
     var total: usize = 0;
     for (resolved.items) |rp| {
+        try session.vm.checkCancelled();
         const path_z = try alloc.alloc(u8, rp.len + 1);
         defer alloc.free(path_z);
         @memcpy(path_z[0..rp.len], rp);
@@ -2231,6 +2252,7 @@ pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KErro
         for (pl.leaf_cols, 0..) |se, ci| col_syms[ci] = try session.symbols.intern(se.name);
 
         for (pl.row_groups) |rg| {
+            try session.vm.checkCancelled();
             for (pl.leaf_cols, 0..) |se, ci| {
                 const cm = rg.columns[ci];
                 rg_dst[idx] = global_rg;
@@ -2287,6 +2309,7 @@ pub noinline fn decodeParquetFiles(session: *Session, raw_paths: []const []const
     try plans.ensureTotalCapacity(alloc, resolved.items.len);
 
     for (resolved.items) |path| {
+        try session.vm.checkCancelled();
         const path_z = try alloc.alloc(u8, path.len + 1);
         defer alloc.free(path_z);
         @memcpy(path_z[0..path.len], path);
@@ -2304,10 +2327,35 @@ pub noinline fn decodeParquetFiles(session: *Session, raw_paths: []const []const
     return decodeParquetPlans(session, plans.items, cols_filter, preds, sym_spec, rg_filter);
 }
 
+// A private marker lives only between page decode and table construction.
+// Preserve the original symbol payload convention even in masked mode.
+const null_symbol = std.math.maxInt(u32);
+
+fn finishTable(heap: *Heap, keys: Value, vals: Value, columns: []Value, ncols: usize) KError!Value {
+    if (columns.len > ncols) {
+        var next = ncols;
+        for (columns[0..ncols]) |col| {
+            if (col.asObj().dtype != .sym) continue;
+            const ids = @as(*DenseHeader, @fieldParentPtr("header", col.asObj())).payloadMut(.sym);
+            const bits = @as(*DenseHeader, @fieldParentPtr("header", columns[next].asObj())).payloadMut(.bit);
+            @memset(bits, 0);
+            for (ids, 0..) |*id, i| {
+                if (id.* == null_symbol) {
+                    bits[i >> 6] |= @as(u64, 1) << @intCast(i & 63);
+                    id.* = 0;
+                }
+            }
+            next += 1;
+        }
+    }
+    const tbl = try heap.allocTable(keys, vals);
+    return Value.obj(&tbl.header);
+}
+
 noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_filter: ?[]const []const u8, preds: []const Predicate, sym_spec: SymSpec, rg_filter: ?[]const usize) KError!Value {
     const alloc = session.allocator;
     const heap = &session.heap;
-    if (plans.len == 0) return error.Domain;
+    if (plans.len == 0 or (sym_spec.null_masks and !sym_spec.all)) return error.Domain;
 
     // Resolve projected column indices and surviving (unpruned) row groups per file
     const first_leaf = plans[0].leaf_cols;
@@ -2317,6 +2365,9 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
     var global_surv_idx: usize = 0;
 
     for (plans, 0..) |*pl, fi| {
+        if (sym_spec.null_masks) {
+            for (pl.leaf_cols) |*se| se.null_sym = null_symbol;
+        }
         const sel = try alloc.alloc(usize, ncols);
         pl.selected_cols = sel;
         if (cols_filter) |wants| {
@@ -2365,6 +2416,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
         var surv: std.ArrayListUnmanaged(usize) = .empty;
         errdefer surv.deinit(alloc);
         for (pl.row_groups, 0..) |rg, rgi| {
+            try session.vm.checkCancelled();
             if (preds.len == 0 or rowGroupMatches(pl.leaf_cols, rg, pred_cols, preds)) {
                 const cur_surv = global_surv_idx;
                 global_surv_idx += 1;
@@ -2386,9 +2438,15 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
         pl.surviving_rgs = try surv.toOwnedSlice(alloc);
     }
 
-    const keys = try array_mod.initDense(heap, .sym, ncols);
+    var width = ncols;
+    if (sym_spec.null_masks) {
+        for (plans[0].selected_cols) |fc| {
+            if (try schemaToKiwiDType(first_leaf[fc]) == .val) width += 1;
+        }
+    }
+    const keys = try array_mod.initDense(heap, .sym, width);
     defer heap.release(keys);
-    const vals = try array_mod.initDense(heap, .val, ncols);
+    const vals = try array_mod.initDense(heap, .val, width);
     defer heap.release(vals);
     const kslots = @as(*DenseHeader, @fieldParentPtr("header", keys.asObj())).payloadMut(.sym);
     const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals.asObj())).payloadMut(.val);
@@ -2425,9 +2483,22 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
         }
     }
 
+    if (width > ncols) {
+        var next = ncols;
+        for (vslots[0..ncols], 0..) |col, i| {
+            if (col.asObj().dtype != .sym) continue;
+            const name = try std.fmt.allocPrint(alloc, "{s}_is_null", .{session.symbols.nameOf(kslots[i])});
+            defer alloc.free(name);
+            const id = try session.symbols.intern(name);
+            if (std.mem.indexOfScalar(u32, kslots[0..next], id) != null) return error.Domain;
+            kslots[next] = id;
+            vslots[next] = try array_mod.initDense(heap, .bit, total_rows);
+            next += 1;
+        }
+    }
+
     if (total_rows == 0) {
-        const tbl = try heap.allocTable(keys, vals);
-        return Value.obj(&tbl.header);
+        return finishTable(heap, keys, vals, vslots, ncols);
     }
 
     if (comptime morsel_mod.supported) {
@@ -2620,8 +2691,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
                         }
                     }
 
-                    const tbl = try heap.allocTable(keys, vals);
-                    return Value.obj(&tbl.header);
+                    return finishTable(heap, keys, vals, vslots, ncols);
                 }
             }
         }
@@ -2640,6 +2710,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
         for (pl.surviving_rgs) |rgi| {
             const rg = pl.row_groups[rgi];
             for (0..ncols) |out_c| {
+                try session.vm.checkCancelled();
                 const fc = pl.selected_cols[out_c];
                 const sbase = col_str_base[out_c];
                 if (sbase != std.math.maxInt(usize)) {
@@ -2661,8 +2732,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
         }
     }
 
-    const tbl = try heap.allocTable(keys, vals);
-    return Value.obj(&tbl.header);
+    return finishTable(heap, keys, vals, vslots, ncols);
 }
 
 test "Snappy decompressor handles literals and overlapping copies with zero leaks" {
@@ -2672,4 +2742,30 @@ test "Snappy decompressor handles literals and overlapping copies with zero leak
     const dec = try decompressSnappy(std.testing.allocator, &compressed);
     defer std.testing.allocator.free(dec);
     try std.testing.expectEqualStrings("aaaaabbbbb", dec);
+}
+
+test "nullable symbol pages distinguish empty text and SQL null across a bit boundary" {
+    const s = try Session.create(std.testing.allocator, .{ .gpu_mode = .off });
+    defer s.destroy();
+    const heap = &s.heap;
+    const keys = try array_mod.initDense(heap, .sym, 2);
+    defer heap.release(keys);
+    const names = @as(*DenseHeader, @fieldParentPtr("header", keys.asObj())).payloadMut(.sym);
+    names[0] = try s.symbols.intern("label");
+    names[1] = try s.symbols.intern("label_is_null");
+    const vals = try array_mod.initDense(heap, .val, 2);
+    defer heap.release(vals);
+    const cols = @as(*DenseHeader, @fieldParentPtr("header", vals.asObj())).payloadMut(.val);
+    @memset(cols, Value.nil());
+    cols[0] = try array_mod.initDense(heap, .sym, 66);
+    cols[1] = try array_mod.initDense(heap, .bit, 66);
+    const data: *DenseHeader = @fieldParentPtr("header", cols[0].asObj());
+    @memset(data.payloadMut(.sym), 0);
+    const se = SchemaElem{ .phys_type = 6, .null_sym = null_symbol };
+    try decodePlainPage(heap, &s.symbols, data, se, "\x00\x00\x00\x00\x01\x00\x00\x00x", &.{ 1, 0, 0, 1 }, 62, 4, 2);
+    const table = try finishTable(heap, keys, vals, cols, 1);
+    defer heap.release(table);
+    const mask: *DenseHeader = @fieldParentPtr("header", cols[1].asObj());
+    try std.testing.expectEqualSlices(u64, &.{ @as(u64, 1) << 63, 1 }, mask.payloadConst(.bit));
+    try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, s.symbols.lookup("x").? }, data.payloadConst(.sym)[62..]);
 }

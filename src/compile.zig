@@ -57,7 +57,7 @@ pub const SymbolTable = struct {
     }
 };
 
-/// 39 orthogonal opcodes for the fixed-width 32-bit register VM.
+/// Opcodes for the fixed-width 32-bit register VM.
 pub const Opcode = enum(u8) {
     nop,
     move,
@@ -67,6 +67,8 @@ pub const Opcode = enum(u8) {
     load_builtin,
     load_global,
     store_global,
+    load_global_const,
+    store_global_const,
     load_upval,
     make_closure,
     make_list,
@@ -624,21 +626,7 @@ const Compiler = struct {
                     _ = try self.emit(.{ .op = .monad_verb, .dst = dst, .a = r_path, .b = @backingInt(VerbKind.dot) });
                     return;
                 }
-                if (!self.is_top_level) {
-                    if (self.findLocal(name)) |local_reg| {
-                        if (local_reg != dst) {
-                            _ = try self.emit(.{ .op = .move, .dst = dst, .a = local_reg, .b = 0 });
-                        }
-                        return;
-                    }
-                    if (try self.resolveUpvalue(name)) |up_idx| {
-                        _ = try self.emit(.{ .op = .load_upval, .dst = dst, .a = up_idx, .b = 0 });
-                        return;
-                    }
-                }
-                const sym_id = try self.symbols.intern(name);
-                if (sym_id > std.math.maxInt(u16)) return error.Domain;
-                _ = try self.emit(Inst.withU16(.load_global, dst, @intCast(sym_id)));
+                try self.emitLoadVar(name, false, dst);
             },
             .verb => |v| {
                 _ = try self.emit(.{
@@ -1069,7 +1057,6 @@ const Compiler = struct {
                 }
 
                 const sym_id = try self.symbols.intern(name);
-                if (sym_id > std.math.maxInt(u16)) return error.Domain;
 
                 const mark = self.next_reg;
                 defer self.freeRegTo(mark);
@@ -1594,6 +1581,20 @@ const Compiler = struct {
         };
     }
 
+    // Data and identifiers share session symbol IDs. Keep small operands direct.
+    fn emitGlobal(self: *Compiler, comptime op: Opcode, reg: u8, id: u32) KError!void {
+        if (id <= std.math.maxInt(u16)) {
+            _ = try self.emit(Inst.withU16(op, reg, @intCast(id)));
+        } else {
+            const indirect: Opcode = switch (op) {
+                .load_global => .load_global_const,
+                .store_global => .store_global_const,
+                else => unreachable,
+            };
+            _ = try self.emit(Inst.withU16(indirect, reg, try self.addConst(Value.sym(id))));
+        }
+    }
+
     fn emitLoadVar(self: *Compiler, name: []const u8, force_global: bool, dst: u8) KError!void {
         if (!force_global and !self.is_top_level) {
             if (self.findLocal(name)) |r| {
@@ -1605,9 +1606,7 @@ const Compiler = struct {
                 return;
             }
         }
-        const sym_id = try self.symbols.intern(name);
-        if (sym_id > std.math.maxInt(u16)) return error.Domain;
-        _ = try self.emit(Inst.withU16(.load_global, dst, @intCast(sym_id)));
+        try self.emitGlobal(.load_global, dst, try self.symbols.intern(name));
     }
 
     fn emitStoreVar(self: *Compiler, name: []const u8, force_global: bool, src_reg: u8) KError!void {
@@ -1618,9 +1617,7 @@ const Compiler = struct {
                 return;
             }
         }
-        const sym_id = try self.symbols.intern(name);
-        if (sym_id > std.math.maxInt(u16)) return error.Domain;
-        _ = try self.emit(Inst.withU16(.store_global, src_reg, @intCast(sym_id)));
+        try self.emitGlobal(.store_global, src_reg, try self.symbols.intern(name));
     }
 
     fn emitDyadVerb(self: *Compiler, verb: VerbKind, dst: u8, l_reg: u8, r_reg: u8) KError!void {
@@ -1751,7 +1748,7 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
                 live[inst.a] = true;
                 live[inst.b] = true;
             },
-            .store_global, .ret => {
+            .store_global, .store_global_const, .ret => {
                 if (!live[inst.dst]) f |= MoveFlags.move_a;
                 live[inst.dst] = true;
             },
@@ -1793,7 +1790,7 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
 
 fn writesDst(op: Opcode) bool {
     return switch (op) {
-        .nop, .store_global, .jmp, .jmp_if_false, .ret => false,
+        .nop, .store_global, .store_global_const, .jmp, .jmp_if_false, .ret => false,
         else => true,
     };
 }

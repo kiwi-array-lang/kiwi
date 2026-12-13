@@ -266,6 +266,11 @@ pub noinline fn tableFilterBitMask(
     if (m_len > nrows and kernels.hasBitSetFrom(words, nrows, m_len)) return error.Index;
     if (m_len != nrows) return null; // rare `< nrows` mask falls back to standard `t[&m]`
 
+    // An exact predicate can keep every row after row-group pruning.
+    // Share the immutable table before allocating indices or gathering columns.
+    if (kernels.popcountBits(words, m_len) == nrows)
+        return heap.retain(Value.obj(@constCast(&t.header)));
+
     const vals_d: *const DenseHeader = @fieldParentPtr("header", t.values.asObj());
     const src_cols = vals_d.payloadConst(.val);
 

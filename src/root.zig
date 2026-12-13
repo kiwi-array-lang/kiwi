@@ -22,6 +22,7 @@ pub const verbs = @import("verbs.zig");
 pub const adverbs = @import("adverbs.zig");
 pub const session = @import("session.zig");
 pub const arrow = @import("arrow.zig");
+pub const parquet_writer = @import("parquet_writer.zig");
 pub const ipc = @import("ipc.zig");
 pub const parquet = @import("parquet.zig");
 pub const safetensors = @import("safetensors.zig");

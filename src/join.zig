@@ -2127,6 +2127,7 @@ const WindowAggKind = enum(u8) {
     max,
     avg,
     count,
+    count_unique,
     first,
     last,
     wavg,
@@ -2142,6 +2143,7 @@ const WindowAggSpec = struct {
     fn_val: Value,
     col_indices: [4]usize,
     n_cols: u8,
+    mask_col: ?usize = null,
 };
 
 fn classifyAggSym(name: []const u8) ?WindowAggKind {
@@ -2157,6 +2159,27 @@ fn classifyAggSym(name: []const u8) ?WindowAggKind {
     if (std.mem.eql(u8, name, "argmin")) return .argmin;
     if (std.mem.eql(u8, name, "list")) return .list;
     return null;
+}
+
+fn simpleVerb(val: Value) ?value_mod.BuiltinId {
+    if (val.tag() == .builtin) return val.asBuiltin();
+    if (val.tag() != .closure) return null;
+    const cl: *const heap_mod.ClosureObj = @fieldParentPtr("header", val.asHeapHeader());
+    return switch (cl.payload) {
+        .forced_monad => |m| m.verb,
+        else => null,
+    };
+}
+
+// Recognize the actual train, including a stored value or forced monads.
+// Other compositions retain their ordinary callable semantics.
+fn isCountUnique(val: Value) bool {
+    if (val.tag() != .closure) return false;
+    const cl: *const heap_mod.ClosureObj = @fieldParentPtr("header", val.asHeapHeader());
+    if (cl.payload != .composition) return false;
+    const c = cl.payload.composition;
+    const outer = simpleVerb(c.f);
+    return (outer == .take or outer == .count) and simpleVerb(c.g) == .find;
 }
 
 fn classifyAggCallable(val: Value) ?WindowAggKind {
@@ -2789,6 +2812,7 @@ noinline fn parseWindowAggSpec(
     session: *Session,
     right: *const TableView,
     entry: Value,
+    grouped: bool,
 ) KError!WindowAggSpec {
     const heap = &session.heap;
     if (!table_mod.isArray(entry)) return error.Type;
@@ -2826,7 +2850,7 @@ noinline fn parseWindowAggSpec(
     }
 
     const fn_val = raw_vals[fn_idx];
-    const kind: WindowAggKind = if (fn_val.isSym())
+    const kind: WindowAggKind = if (grouped and isCountUnique(fn_val)) .count_unique else if (fn_val.isSym())
         classifyAggSym(session.symbols.nameOf(fn_val.asSym())) orelse return error.Domain
     else
         classifyAggCallable(fn_val) orelse return error.Type;
@@ -2834,8 +2858,14 @@ noinline fn parseWindowAggSpec(
     const col_slice = raw_vals[fn_idx + 1 .. len];
     if (col_slice.len == 0 or col_slice.len > 4) return error.Domain;
     const is_two_col = (kind == .wavg or kind == .argmax or kind == .argmin);
-    if (is_two_col and col_slice.len != 2) return error.Arity;
-    if (!is_two_col and kind != .custom and col_slice.len != 1) return error.Arity;
+    const inputs: usize = if (is_two_col) 2 else 1;
+    // The mask follows all native operands. Never consume a value or
+    // weight as a predicate, or change the arity of window callbacks.
+    const masked = grouped and col_slice.len == inputs + 1 and switch (kind) {
+        .count, .count_unique, .sum, .min, .max, .avg, .wavg => true,
+        else => false,
+    };
+    if (!masked and kind != .custom and col_slice.len != inputs) return error.Arity;
 
     var col_indices: [4]usize = .{ 0, 0, 0, 0 };
     var last_col_sym: u32 = 0;
@@ -2847,7 +2877,7 @@ noinline fn parseWindowAggSpec(
             break :blk session.symbols.lookup(sd.payloadConst(.u8)) orelse return error.Domain;
         } else return error.Type;
         col_indices[ci] = right.findCol(sid) orelse return error.Domain;
-        last_col_sym = sid;
+        if (!masked or ci < inputs) last_col_sym = sid;
     }
 
     return .{
@@ -2855,7 +2885,8 @@ noinline fn parseWindowAggSpec(
         .kind = kind,
         .fn_val = fn_val,
         .col_indices = col_indices,
-        .n_cols = @intCast(col_slice.len),
+        .n_cols = @intCast(col_slice.len - @intFromBool(masked)),
+        .mask_col = if (masked) col_indices[inputs] else null,
     };
 }
 
@@ -3225,6 +3256,7 @@ noinline fn evalSingleWindowAgg(
     const heap = &session.heap;
     const pool = session.vm.pool;
     switch (agg.kind) {
+        .count_unique => return error.Domain,
         .count => {
             const out = try heap.allocDense(.i64, left_nrows, null);
             const dst = out.payloadMut(.i64);
@@ -3476,7 +3508,7 @@ noinline fn evalWindowJoinInner(
 
     const aggs = try arena.alloc(WindowAggSpec, raw_aggs.len);
     for (raw_aggs, 0..) |rv, ai| {
-        aggs[ai] = try parseWindowAggSpec(session, right, rv);
+        aggs[ai] = try parseWindowAggSpec(session, right, rv, false);
     }
 
     const wb = try parseWindowBounds(arena, heap, w_val, lt_col, rt_col, left.nrows, right.nrows);
@@ -3890,10 +3922,12 @@ noinline fn assignGroupIds(
         return .{ .gids = gids, .rep_rows = rep_list.items };
     }
 
-    // Fast Path 1a: single integer/sym key fitting in direct LUT (`span <= 65_536`, parallelized!)
+    // Symbols from other columns can interleave with a compact key set.
+    // Allow two slots per input row for symbols, still capped at 1M slots.
     if (k_cols.len == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
         const kd0 = @constCast(asDense(k_cols[0]));
-        if (singleIntKeySpanMasked(kd0, nrows, 65_536, mask_words)) |sp| {
+        const limit = std.math.clamp(if (classes[0] == .sym) nrows *| 2 else nrows, 65_536, 1 << 20);
+        if (singleIntKeySpanMasked(kd0, nrows, limit, mask_words)) |sp| {
             const kd_arr = [_]*DenseHeader{kd0};
             const reps = try assignLutParallelOrSerial(arena, pool, &kd_arr, sp.min_v, 0, 1, sp.span, nrows, mask_words, gids);
             return .{ .gids = gids, .rep_rows = reps };
@@ -4402,6 +4436,7 @@ noinline fn tryEvalFusedMultiGroupAgg(
     const nrows = gids.len;
     if (ng == 0 or ng > 4096 or nrows < 4096 or aggs.len < 2 or aggs.len > 16) return false;
     for (aggs) |agg| {
+        if (agg.mask_col != null) return false;
         switch (agg.kind) {
             .count => {},
             .sum, .min, .max, .avg => {
@@ -4565,6 +4600,41 @@ noinline fn tryEvalFusedMultiGroupAgg(
     return true;
 }
 
+// Count unique (group, value) pairs using the same equality as grouping.
+// Store only representative row offsets. The source outlives this call.
+fn distinctCounts(session: *Session, col: *ObjHeader, gids: []const u32, mask: ?[]const u64, ng: usize) KError!Value {
+    const cols = [_]*ObjHeader{col};
+    const classes = [_]KeyClass{try classifyKeyDType(col.dtype)};
+    const active = if (mask) |bits| kernels.popcountBits(bits, gids.len) else gids.len;
+    if (gids.len > std.math.maxInt(u32)) return error.Length;
+    const capacity = std.math.ceilPowerOfTwo(usize, active +| (active / 2) +| 1) catch return error.OutOfMemory;
+    const slots = try session.allocator.alloc(u32, capacity);
+    defer session.allocator.free(slots);
+    @memset(slots, 0);
+    const out = try session.heap.allocDense(.i64, ng, null);
+    const dst = out.payloadMut(.i64);
+    @memset(dst, 0);
+    var it = if (mask) |bits| BitRowIter.init(bits, 0, gids.len) else undefined;
+    var plain: usize = 0;
+    while (if (mask != null) it.next() else if (plain < gids.len) blk: {
+        const row = plain;
+        plain += 1;
+        break :blk row;
+    } else null) |row| {
+        const g = gids[row];
+        const hash = hashU64(hashRowKeys(&cols, &classes, row) ^ g);
+        var pos = @as(usize, @truncate(hash)) & (capacity - 1);
+        while (slots[pos] != 0) : (pos = (pos + 1) & (capacity - 1)) {
+            const prev = slots[pos] - 1;
+            if (gids[prev] == g and rowKeysEqual(&cols, &cols, &classes, prev, row)) break;
+        } else {
+            slots[pos] = @intCast(row + 1);
+            dst[g] += 1;
+        }
+    }
+    return Value.obj(&out.header);
+}
+
 noinline fn evalSingleGroupAgg(
     session: *Session,
     arena: std.mem.Allocator,
@@ -4584,6 +4654,7 @@ noinline fn evalSingleGroupAgg(
     const nw: usize = if (comptime morsel_mod.supported) (if (use_par) (if (ng <= 8192) 8 else 4) else 1) else 1;
 
     switch (agg.kind) {
+        .count_unique => return distinctCounts(session, tbl.cols[agg.col_indices[0]], gids, mask_words, ng),
         .first => return gatherColumn(heap, pool, tbl.cols[agg.col_indices[0]], rep_rows),
         .last => {
             const last_r = try arena.alloc(i32, ng);
@@ -4602,6 +4673,7 @@ noinline fn evalSingleGroupAgg(
         },
         .count => {
             const out = try heap.allocDense(.i64, ng, null);
+            errdefer heap.releaseHeader(&out.header);
             const dst = out.payloadMut(.i64);
             @memset(dst, 0);
             if (nrows == 0 or ng == 0) return Value.obj(&out.header);
@@ -4667,7 +4739,18 @@ noinline fn evalSingleGroupAgg(
             const col = asDense(col_hdr);
             if ((agg.kind == .sum or agg.kind == .min or agg.kind == .max) and !col.header.dtype.isFloat()) {
                 const out = try heap.allocDense(.i64, ng, null);
+                errdefer heap.releaseHeader(&out.header);
                 const dst = out.payloadMut(.i64);
+                // A sum of flags counts set bits. Accumulate in the final
+                // column and never read group IDs for excluded rows.
+                if (agg.kind == .sum and col.header.dtype == .bit) {
+                    @memset(dst, 0);
+                    var it = BitRowIter.init(col.payloadConst(.bit), 0, nrows);
+                    while (it.next()) |i| {
+                        if (mask_words == null or array_mod.bitGet(mask_words.?, i)) dst[gids[i]] += 1;
+                    }
+                    return Value.obj(&out.header);
+                }
                 const init_v: i64 = switch (agg.kind) {
                     .sum => 0,
                     .min => std.math.maxInt(i64),
@@ -4676,6 +4759,12 @@ noinline fn evalSingleGroupAgg(
                 };
                 if (nrows == 0 or ng == 0) {
                     @memset(dst, if (agg.kind == .sum) 0 else value_mod.int_null);
+                    return Value.obj(&out.header);
+                }
+                // Serial sums require neither a merge buffer nor presence flags.
+                if (agg.kind == .sum and !use_par) {
+                    @memset(dst, 0);
+                    gbWorkI64Range(.sum, col, gids, mask_words, 0, nrows, dst, &.{});
                     return Value.obj(&out.header);
                 }
                 const w_acc = try arena.alloc(i64, nw * ng);
@@ -4709,6 +4798,7 @@ noinline fn evalSingleGroupAgg(
                 break :blk asDense(wh);
             } else null;
             const out = try heap.allocDense(.f64, ng, null);
+            errdefer heap.releaseHeader(&out.header);
             const dst = out.payloadMut(.f64);
             const init_a: f64 = switch (agg.kind) {
                 .min => std.math.inf(f64),
@@ -4840,7 +4930,8 @@ pub noinline fn evalGroupByMasked(
 
     const aggs = try arena.alloc(WindowAggSpec, raw_aggs.len);
     for (raw_aggs, 0..) |rv, ai| {
-        aggs[ai] = try parseWindowAggSpec(session, &tbl, rv);
+        aggs[ai] = try parseWindowAggSpec(session, &tbl, rv, true);
+        if (aggs[ai].mask_col) |ci| needed[ci] = true;
         if (aggs[ai].kind != .count) {
             for (0..aggs[ai].n_cols) |ci_pos| {
                 needed[aggs[ai].col_indices[ci_pos]] = true;
@@ -4895,8 +4986,26 @@ pub noinline fn evalGroupByMasked(
         vslots[ki] = try gatherColumn(heap, pool, k_cols[ki], grp.rep_rows);
     }
     if (!(try tryEvalFusedMultiGroupAgg(session, arena, &tbl, aggs, grp.gids, mask_words, grp.rep_rows.len, vslots[klen .. klen + aggs.len]))) {
+        // Each reduction finishes before the next, so a table filter and
+        // any number of per-column filters need just one intersection.
+        var intersection: ?[]u64 = null;
         for (aggs, 0..) |agg, ai| {
-            vslots[klen + ai] = try evalSingleGroupAgg(session, arena, &tbl, agg, grp.gids, mask_words, grp.rep_rows, argmax_cache, argmin_cache);
+            var filter = mask_words;
+            if (agg.mask_col) |ci| {
+                // Assign groups before applying the aggregate predicate so
+                // groups without matches retain the empty reduction.
+                const pred = cols[ci];
+                if (pred.dtype != .bit) return error.Type;
+                const bits = asDense(pred).payloadConst(.bit);
+                filter = bits;
+                if (mask_words) |mw| {
+                    const both = intersection orelse try arena.alloc(u64, (active_rows + 63) / 64);
+                    intersection = both;
+                    for (both, 0..) |*word, i| word.* = bits[i] & mw[i];
+                    filter = both;
+                }
+            }
+            vslots[klen + ai] = try evalSingleGroupAgg(session, arena, &tbl, agg, grp.gids, filter, grp.rep_rows, argmax_cache, argmin_cache);
         }
     }
 
@@ -4962,4 +5071,79 @@ test "lj, ij, aj, wj, and wj1 cover single/multi-key, collisions, nulls, duplica
         }
     }
     try acct.expectZeroLeaks();
+}
+
+test "grouped flag sums preserve first occurrence, masks, and partial words" {
+    const s = try Session.create(std.testing.allocator, .{ .gpu_mode = .off });
+    defer s.destroy();
+    // 65,537 keys cross the small lookup limit. The second pass contributes
+    // one more row per key. A short mask deliberately omits its final row.
+    const checks = [_][]const u8{
+        "n:65537;i:!2*n;k:(n!i)-50000;t:+`k`a`b!(k;i<n;i>n-1);g:gb[`k;t;((`x;+/;`a);(`y;+/;`b))];(g[`k]~n#k)&(g[`x]~g[`y])&(n=+/g[`x])",
+        "m:0<(!131073);g:gb[`k;t[&m];(`x;+/;`a)];(n=#g)&(g[`k]~n#1_k)&((n-1)=+/g[`x])&(0=*|g[`x])",
+        "t:+`k`a!(`b`a`c`a`c;11011b);g:gb[`k;t[&01110b];(`x;+/;`a)];(g[`k]~`a`c)&(g[`x]~2 0)",
+        "g:gb[`k;t[&00000b];(`x;+/;`a)];0=#g",
+        "t:+`k`a!(10000000 -10000000 10000000;101b);g:gb[`k;t;(`x;+/;`a)];(g[`k]~10000000 -10000000)&(g[`x]~2 0)",
+    };
+    for (checks) |expr| {
+        const got = try s.eval(expr);
+        defer s.heap.release(got);
+        if (!got.isBool() or !got.asBool()) {
+            std.debug.print("failed grouped flag check: {s}\n", .{expr});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "gb recognizes count after unique, and reduction masks intersect the input mask" {
+    const s = try Session.create(std.testing.allocator, .{ .gpu_mode = .off });
+    defer s.destroy();
+    const cases = [_][]const u8{
+        "q:+`k`v`w`ok`other!(`b`a`a`b`a;1 2 2 3 4;1 1 1 2 2;01101b;10010b);5=#q",
+        "f:#?;r:gb[`k;q;((`d;f;`v);(`s;#:?:;`v;`ok);(`direct;#?;`v;`ok))];(r[`d]~2 2)&(r[`s]~0 2)&(r[`s]~r[`direct])",
+        "r:gb[`k;q;(#?;`v;`ok)];r[`v]~0 2",
+        "r:gb[`k;q;((`n;#;`v;`ok);(`s;+/;`v;`ok);(`lo;&/;`v;`ok);(`hi;|/;`v;`ok);(`a;`avg;`v;`ok);(`w;`wavg;`w;`v;`ok))];(r[`n]~0 3)&(r[`s]~0 8)&(r[`lo]~0N 2)&(r[`hi]~0N 4)&(r[`a]~0n 2.6666666666666665)&(r[`w]~0n 3.0)",
+        "r:gb[`k;q[&1110b];((`s;+/;`v;`ok);(`o;+/;`v;`other);(`d;#?;`v;`ok))];(r[`s]~0 4)&(r[`o]~1 0)&(r[`d]~0 1)",
+        "r:gb[`k;q[&00000b];(#?;`v;`ok)];0=#r",
+        "i:!140003;q:+`k`v`ok!(2!i;i;0=2!i);r:gb[`k;q;((`n;#;`v;`ok);(`s;+/;`v;`ok))];(r[`n]~70002 0)&(r[`s]~4900210002 0)",
+    };
+    for (cases) |expr| {
+        const got = try s.eval(expr);
+        defer s.heap.release(got);
+        if (!got.isBool() or !got.asBool()) {
+            std.debug.print("failed grouped mask check: {s}\n", .{expr});
+            return error.TestUnexpectedResult;
+        }
+    }
+    try std.testing.expectError(error.Type, s.eval("gb[`k;q;(#?;`v;`v)]"));
+    try std.testing.expectError(error.Domain, s.eval("gb[`k;q;(#?;`v;`missing)]"));
+    try std.testing.expectError(error.Arity, s.eval("gb[`k;q;(#?;`v;`ok;`ok)]"));
+    try std.testing.expectError(error.Unsupported, s.eval("gb[`k;q;(#|;`v)]"));
+    try std.testing.expectError(error.Domain, s.eval("gb[`k;q;(`n;`countdistinct;`v)]"));
+    try std.testing.expectError(error.Domain, s.eval("gb[`k;q;(`n;`countif;`ok)]"));
+    try std.testing.expectError(error.Domain, s.eval("gb[`k;q;(`n;`countdistinctif;`v;`ok)]"));
+}
+
+test "grouped #? follows key equality and skips masked rows" {
+    const s = try Session.create(std.testing.allocator, .{ .gpu_mode = .off });
+    defer s.destroy();
+    const cases = [_][]const u8{
+        "t:+`k`v!(`b`a`a`b`a;`a`a`a`b`b);g:gb[`k;t;((`hits;#;`v);(`runs;#?;`v))];(g[`runs]~2 2)&(g[`hits]~2 3)",
+        "q:+`k`v`ok!(`b`a`a`b`a;1 2 2 3 4;01101b);r:gb[`k;q;((`hits;+/;`ok);(`runs;#?;`v;`ok);(`base;#;`v))];(r[`hits]~0 3)&(r[`runs]~0 2)&(r[`base]~2 3)",
+        "r:gb[`k;q[&1110b];((`hits;+/;`ok);(`runs;#?;`v;`ok))];(r[`hits]~0 2)&(r[`runs]~0 1)",
+        "g:gb[`k;t[&0111b];(`n;#?;`v)];(g[`k]~`a`b)&(g[`n]~1 1)",
+        "g:gb[`k;t[&00000b];(`n;#?;`v)];0=#g",
+        "t:+`k`v!(0 0 1 1 1;0N 0N 0N 3 3);g:gb[`k;t;(`n;#?;`v)];g[`n]~1 2",
+        "t:+`k`v!(0 0 0 1 1;0n 0n 1.0 0.0 -0.0);g:gb[`k;t;(`n;#?;`v)];g[`n]~2 1",
+        "i:!140003;t:+`k`v`ok!(2!i;70000!i;0=2!i);g:gb[`k;t;((`hits;+/;`ok);(`runs;#?;`v;`ok))];(g[`hits]~70002 0)&(g[`runs]~35000 0)",
+        "i:!140003;t:+`k`v!(2!i;70000!i);g:gb[`k;t;(`n;#?;`v)];g[`n]~35000 35000",
+    };
+    for (cases) |expr| {
+        const got = try s.eval(expr);
+        defer s.heap.release(got);
+        if (!got.isBool() or !got.asBool()) {
+            std.debug.print("failed #? check: {s}\n", .{expr});
+            return error.TestUnexpectedResult;
+        }
+    }
 }

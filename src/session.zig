@@ -1103,6 +1103,8 @@ fn extractSymSpec(
     owned_bufs: *std.ArrayListUnmanaged([]u8),
 ) KError!ExtractedSymSpec {
     if (v.isNil()) return .{};
+    // 2 requests symbol columns with companion null masks.
+    if (v.isInt() and v.asInt() == 2) return .{ .spec = .{ .all = true, .null_masks = true } };
     if (v.isBool()) return .{ .spec = .{ .all = v.asBool() } };
     if (v.isSym() and std.mem.eql(u8, vm.symbols.nameOf(v.asSym()), "all")) {
         return .{ .spec = .{ .all = true } };
@@ -1118,7 +1120,7 @@ fn extractSymSpec(
 /// - `fromparquet bytes` -> all columns
 /// - `fromparquet[cols; bytes]` -> projected columns only (`cols` = symbol/syms/string/strings or `()` for all)
 /// - `fromparquet[cols; bytes; preds]` -> projected columns + row-group pruning
-/// - `fromparquet[cols; bytes; preds; sym_cols]` -> opt-in `.sym` interning for string columns (`1b`/`\`all` or col names)
+/// - `fromparquet[cols; bytes; preds; sym_cols]` -> opt-in `.sym` interning for string columns (`1b`/`\`all` or col names). Mode 2 adds a packed <name>_is_null column per symbol column.
 noinline fn extractRgFilter(alloc: std.mem.Allocator, heap: *Heap, arg: Value) KError!?[]usize {
     if (arg.isNil()) return null;
     if (arg.isInt()) {
@@ -1199,7 +1201,7 @@ fn nativeFromParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
 /// - `readparquet["path"]` / `readparquet["dir/*.parquet"]` / `readparquet[("a.pq";"b.pq")]` -> all columns
 /// - `readparquet[path; cols]` -> projected columns only (`cols` = `()` for all)
 /// - `readparquet[path; cols; preds]` -> projected columns + row-group statistics pruning before `pread`
-/// - `readparquet[path; cols; preds; sym_cols]` -> opt-in `.sym` interning for string columns (`1b`/`\`all` or col names)
+/// - `readparquet[path; cols; preds; sym_cols]` -> opt-in `.sym` interning for string columns (`1b`/`\`all` or col names). Mode 2 adds a packed <name>_is_null column per symbol column.
 /// - `readparquet[path; cols; preds; sym_cols; rgs]` -> global surviving row-group window (scalar int or int vector/range)
 fn nativeReadParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
@@ -2452,6 +2454,7 @@ test "allocation failure cleanup for join overlays, grouped aggregates and IPC r
     const cases = [_][]const u8{
         "l:+`k`v!(100000 100001 100002;200000 200001 200002);r:+`k`v`w!(100001 100002;300000 300001;2 3);lj[`k;l;r]",
         "l:+`k`v!(1.0 2.0 3.0;|!3);r:+`k`w!(2.0 1.0 2.0;!3);lj[`k;l;r]",
+        "t:+`k`v!(`a`b`a;10 20 10);gb[`k;t;((`n;#;`v);(`d;#?;`v))]",
         "t:+`k`v!(100000 100001 100000;10 20 30);gb[`k;t;((`n;#;`v);(`s;+/;`v))]",
         "t:+`k`v!(`a`b`a;1.0 0n 3.0);fromipc toipc t",
     };
@@ -2682,5 +2685,71 @@ test "distinct preserves first occurrences and does not mutate shared input" {
         const result = try s.evalRender(std.testing.allocator, source);
         defer std.testing.allocator.free(result);
         try std.testing.expectEqualStrings("1b", result);
+    }
+}
+
+test "global names across the u16 symbol boundary survive separate evaluations" {
+    var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer arena.deinit();
+    const s = try Session.create(arena.allocator(), .{ .gpu_mode = .off });
+    defer s.destroy();
+
+    // Reserve real data symbols up to the last direct global operand.
+    var buf: [16]u8 = undefined;
+    while (s.symbols.names.items.len < std.math.maxInt(u16)) {
+        const name = try std.fmt.bufPrint(&buf, "data{d}", .{s.symbols.names.items.len});
+        _ = try s.symbols.intern(name);
+    }
+    try std.testing.expectEqual(65535, try s.symbols.intern("boundary"));
+    try std.testing.expectEqual(65536, try s.symbols.intern("fresh"));
+    s.heap.release(try s.eval("boundary:9;fresh:1 2 3;reader:{fresh[x]+boundary}"));
+    s.heap.release(try s.eval("fresh[1]:30;fresh+:1"));
+    const got = try s.eval("reader 1");
+    defer s.heap.release(got);
+    try std.testing.expectEqual(40, got.asInt());
+    try std.testing.expectError(error.Name, s.eval("neverdefined"));
+}
+
+test "all-true table masks share the input and partial masks still gather" {
+    const s = try Session.create(std.testing.allocator, .{ .gpu_mode = .off });
+    defer s.destroy();
+    const t = try s.eval("t:+`a`b!(!65;!65);t");
+    defer s.heap.release(t);
+    const same = try s.eval("m:65>!65;u:t[&m];u");
+    defer s.heap.release(same);
+    try std.testing.expect(t.asObj() == same.asObj());
+    const partial = try s.eval("m:64>!65;#t[&m]");
+    defer s.heap.release(partial);
+    try std.testing.expectEqual(64, partial.asInt());
+    try std.testing.expectError(error.Index, s.eval("m:66>!66;t[&m]"));
+}
+
+test "symbol equality packs exact masks in both directions across word boundaries" {
+    const s = try Session.create(std.testing.allocator, .{ .gpu_mode = .off });
+    defer s.destroy();
+    for ([_]usize{ 1, 15, 16, 63, 64, 65, 127, 128, 129 }) |n| {
+        var buf: [128]u8 = undefined;
+        s.heap.release(try s.eval(try std.fmt.bufPrint(&buf, "v:{d}#`a``b", .{n})));
+        const cases = [_]struct { expr: []const u8, residue: usize, reverse: bool = false }{
+            .{ .expr = "v=`a", .residue = 0 },
+            .{ .expr = "`a=v", .residue = 0 },
+            .{ .expr = "v=`", .residue = 1 },
+            .{ .expr = "`=v", .residue = 1 },
+            .{ .expr = "v=`absent", .residue = 3 },
+            .{ .expr = "(|v)=`a", .residue = 0, .reverse = true },
+        };
+        for (cases) |case| {
+            const result = try s.eval(case.expr);
+            defer s.heap.release(result);
+            const words = array_mod.contiguousSlice(.bit, result.asObj()).?;
+            for (words, 0..) |word, wi| {
+                var expected: u64 = 0;
+                for (wi * 64..@min(wi * 64 + 64, n)) |i| {
+                    const index = if (case.reverse) n - 1 - i else i;
+                    if (index % 3 == case.residue) expected |= @as(u64, 1) << @intCast(i % 64);
+                }
+                try std.testing.expectEqual(expected, word);
+            }
+        }
     }
 }

@@ -2,11 +2,17 @@ const std = @import("std");
 pub const kiwi_locations = @import("kiwi_options").locations;
 const kiwi = @import("kiwi");
 
+// Include the streaming writer in the normal bridge and Python wheel.
+comptime {
+    _ = kiwi.parquet_writer;
+}
+
 const c_alloc = std.heap.c_allocator;
 const vegalite_mime: []const u8 = "application/vnd.vegalite.v5+json";
 const html_mime: []const u8 = "text/html";
 
 const BridgeHandle = struct {
+    budget: kiwi.AccountingAllocator = .init(c_alloc),
     allocator: std.mem.Allocator,
     session: *kiwi.Session,
     ref_count: std.atomic.Value(usize) = .init(1),
@@ -28,7 +34,7 @@ const BridgeHandle = struct {
             self.text_buf.deinit(alloc);
             self.display_buf.deinit(alloc);
             self.session.destroy();
-            alloc.destroy(self);
+            c_alloc.destroy(self);
         }
     }
 
@@ -91,6 +97,7 @@ fn errorToStatus(err: kiwi.KError) c_int {
         error.Index => 8,
         error.Internal => 10,
         error.OutOfMemory => 11,
+        error.Cancelled => 12,
     };
 }
 
@@ -116,30 +123,58 @@ pub export fn kiwi_status_name(status: c_int) [*:0]const u8 {
         8 => "index",
         9 => "device",
         11 => "oom",
+        12 => "cancelled",
         else => "error",
     };
 }
 
 pub export fn kiwi_create(device: c_int) ?*anyopaque {
+    return createSession(device, null);
+}
+
+/// Serial CPU execution keeps decoder scratch on the session allocator.
+pub export fn kiwi_create_limited(max_bytes: usize) ?*anyopaque {
+    return createSession(1, max_bytes);
+}
+
+pub export fn kiwi_memory_usage(raw: ?*anyopaque, live: *usize, peak: *usize, rejected: *usize) c_int {
+    const h: *BridgeHandle = @ptrCast(@alignCast(raw orelse return 0));
+    if (h.budget.max_live_bytes == null) return 0;
+    const stats = h.budget.snapshot();
+    live.* = stats.live_bytes;
+    peak.* = stats.peak_bytes;
+    rejected.* = stats.oom_reject_count;
+    return 1;
+}
+
+fn createSession(device: c_int, limit: ?usize) ?*anyopaque {
     const gpu_mode: kiwi.GpuMode = switch (device) {
         1 => .off, // KIWI_DEVICE_CPU
         2 => .metal, // KIWI_DEVICE_GPU (Metal on Apple, CUDA on Linux)
         else => .auto, // KIWI_DEVICE_AUTO
     };
     const h = c_alloc.create(BridgeHandle) catch return null;
-    const s = kiwi.Session.create(c_alloc, .{
-        .pool_budget_bytes = 64 * 1024 * 1024,
-        .max_workers = kiwi.morsel.defaultWorkerCount(),
+    h.* = .{ .allocator = c_alloc, .session = undefined };
+    if (limit) |max_bytes| {
+        h.budget = .initWithLimit(c_alloc, max_bytes);
+        // Avoid retaining large freed scans in the macOS malloc cache.
+        if (@import("builtin").os.tag == .macos) h.budget.page_threshold = 1 << 20;
+        h.allocator = h.budget.allocator();
+    }
+    h.session = kiwi.Session.create(h.allocator, .{
+        .pool_budget_bytes = if (limit == null) 64 * 1024 * 1024 else 0,
+        .max_workers = if (limit == null) kiwi.morsel.defaultWorkerCount() else 0,
         .gpu_mode = gpu_mode,
     }) catch {
         c_alloc.destroy(h);
         return null;
     };
-    h.* = .{
-        .allocator = c_alloc,
-        .session = s,
-    };
     return @ptrCast(h);
+}
+
+pub export fn kiwi_set_cancelled(raw: ?*anyopaque, flag: bool) void {
+    const h: *BridgeHandle = @ptrCast(@alignCast(raw orelse return));
+    h.session.vm.cancelled.store(flag, .monotonic);
 }
 
 pub export fn kiwi_destroy(raw: ?*anyopaque) void {
@@ -547,6 +582,27 @@ pub export fn kiwi_export_arrow(
     out_schema: ?*kiwi.arrow.ArrowSchema,
     out_array: ?*kiwi.arrow.ArrowArray,
 ) c_int {
+    return exportArrow(raw, name_ptr, name_len, out_schema, out_array, false);
+}
+
+pub export fn kiwi_export_arrow_compact(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    out_schema: ?*kiwi.arrow.ArrowSchema,
+    out_array: ?*kiwi.arrow.ArrowArray,
+) c_int {
+    return exportArrow(raw, name_ptr, name_len, out_schema, out_array, true);
+}
+
+noinline fn exportArrow(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    out_schema: ?*kiwi.arrow.ArrowSchema,
+    out_array: ?*kiwi.arrow.ArrowArray,
+    compact: bool,
+) c_int {
     if (out_schema) |s| s.* = .{};
     if (out_array) |a| a.* = .{};
     const ptr = raw orelse return 10;
@@ -559,7 +615,9 @@ pub export fn kiwi_export_arrow(
     const val = h.session.vm.globals.items[sym_id];
     if (val.isNil() or !val.isObj()) return 2;
 
-    kiwi.arrow.exportValue(h.allocator, h.session, h.ownerHooks(), val, null, schema_dst, array_dst) catch |err| return errorToStatus(err);
+    var hooks = h.ownerHooks();
+    hooks.compact_symbols = compact;
+    kiwi.arrow.exportValue(h.allocator, h.session, hooks, val, null, schema_dst, array_dst) catch |err| return errorToStatus(err);
     return 0;
 }
 
