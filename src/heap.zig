@@ -811,7 +811,7 @@ pub const Heap = struct {
         return c;
     }
 
-    pub inline fn retain(self: *Heap, v: Value) Value {
+    pub noinline fn retain(self: *Heap, v: Value) Value {
         if (v.isHeap()) self.retainHeader(v.asHeapHeader());
         return v;
     }
@@ -823,7 +823,7 @@ pub const Heap = struct {
         hdr.ref_count += 1;
     }
 
-    pub inline fn release(self: *Heap, v: Value) void {
+    pub noinline fn release(self: *Heap, v: Value) void {
         if (v.isHeap()) self.releaseHeader(v.asHeapHeader());
     }
 

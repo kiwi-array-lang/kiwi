@@ -77,7 +77,11 @@ pub fn decompressSnappy(alloc: std.mem.Allocator, src: []const u8) KError![]u8 {
                 lit_len = n + 1;
             }
             if (pos + lit_len > src.len or out_pos + lit_len > uncomp_len) return error.Parse;
-            @memcpy(out[out_pos .. out_pos + lit_len], src[pos .. pos + lit_len]);
+            // Inline short copies. Extra bytes are in bounds and overwritten
+            // before they can become a back-reference or returned output.
+            if (lit_len <= 16 and src.len - pos >= 16 and uncomp_len - out_pos >= 16) {
+                @memcpy(out[out_pos..][0..16], src[pos..][0..16]);
+            } else @memcpy(out[out_pos .. out_pos + lit_len], src[pos .. pos + lit_len]);
             pos += lit_len;
             out_pos += lit_len;
         } else {
@@ -100,7 +104,11 @@ pub fn decompressSnappy(alloc: std.mem.Allocator, src: []const u8) KError![]u8 {
                 pos += 4;
             }
             if (offset == 0 or offset > out_pos or out_pos + copy_len > uncomp_len) return error.Parse;
-            if (offset == 1) {
+            // A full word must fit entirely inside the decoded prefix.
+            if (offset >= 16 and copy_len <= 16 and uncomp_len - out_pos >= 16) {
+                @memcpy(out[out_pos..][0..16], out[out_pos - offset ..][0..16]);
+                out_pos += copy_len;
+            } else if (offset == 1) {
                 @memset(out[out_pos .. out_pos + copy_len], out[out_pos - 1]);
                 out_pos += copy_len;
             } else {
@@ -540,13 +548,24 @@ fn decodeRleBitPacked(
             out_i += take;
         } else {
             // Bit-packed run (groups of 8 values)
+            if (hdr >> 1 > (src.len - pos) / bit_width) return error.Parse;
             const groups: usize = @intCast(hdr >> 1);
             const total_vals = groups * 8;
-            const total_bytes = (total_vals * @as(usize, bit_width) + 7) / 8;
-            if (pos + total_bytes > src.len) return error.Parse;
+            const total_bytes = groups * bit_width;
             var bit_pos: usize = 0;
             const take = @min(total_vals, out.len - out_i);
-            for (0..take) |_| {
+            const end = out_i + take;
+            // Four indices start at bit 0 or 4. Even at 15 bits each
+            // they fit in one word. Leave short tails to the scalar loop.
+            if (bit_width <= 15) {
+                while (end - out_i >= 4 and src.len - pos - (bit_pos >> 3) >= 8) {
+                    const word = std.mem.readInt(u64, src[pos + (bit_pos >> 3) ..][0..8], .little) >> @intCast(bit_pos & 7);
+                    inline for (0..4) |j| out[out_i + j] = @intCast((word >> @as(u6, @intCast(bit_width * j))) & mask);
+                    bit_pos += @as(usize, bit_width) * 4;
+                    out_i += 4;
+                }
+            }
+            while (out_i < end) {
                 const byte_i = pos + (bit_pos >> 3);
                 const bit_off: u6 = @intCast(bit_pos & 7);
                 const acc: u64 = if (byte_i + 8 <= src.len)
@@ -564,7 +583,7 @@ fn decodeRleBitPacked(
             pos += total_bytes;
         }
     }
-    if (out_i < out.len) @memset(out[out_i..], 0);
+    if (out_i < out.len) return error.Parse;
 }
 
 fn decodeDeltaBinaryPacked(alloc: std.mem.Allocator, src: []const u8, pos: *usize) KError![]i64 {
@@ -943,7 +962,8 @@ fn decodeColumnChunk(
             defer alloc.free(idxs);
             if (non_null > 0) {
                 if (val_bytes.len < 1) return error.Parse;
-                const bw: u6 = @intCast(@min(val_bytes[0], 32));
+                if (val_bytes[0] > 32) return error.Parse;
+                const bw: u6 = @intCast(val_bytes[0]);
                 try @call(.never_inline, decodeRleBitPacked, .{ val_bytes[1..], bw, idxs });
             }
             if (def_levels_opt == null or non_null == nv) {
@@ -1610,7 +1630,8 @@ noinline fn decodeStrColumnChunk(
             defer alloc.free(idxs);
             if (non_null > 0) {
                 if (val_bytes.len < 1) return error.Parse;
-                const bw: u6 = @intCast(@min(val_bytes[0], 32));
+                if (val_bytes[0] > 32) return error.Parse;
+                const bw: u6 = @intCast(val_bytes[0]);
                 try @call(.never_inline, decodeRleBitPacked, .{ val_bytes[1..], bw, idxs });
             }
             if (all_valid) {
@@ -2768,4 +2789,34 @@ test "nullable symbol pages distinguish empty text and SQL null across a bit bou
     const mask: *DenseHeader = @fieldParentPtr("header", cols[1].asObj());
     try std.testing.expectEqualSlices(u64, &.{ @as(u64, 1) << 63, 1 }, mask.payloadConst(.bit));
     try std.testing.expectEqualSlices(u32, &.{ 0, 0, 0, s.symbols.lookup("x").? }, data.payloadConst(.sym)[62..]);
+}
+
+test "packed runs decode across half-byte boundaries and tails" {
+    var data: [65]u8 = undefined;
+    for (1..33) |width| {
+        @memset(&data, 0);
+        data[0] = 5; // Two groups, with the last index padded.
+        var expected: [15]u32 = undefined;
+        for (&expected, 0..) |*value, i| {
+            value.* = 0;
+            for (0..width) |j| {
+                const b = i * width + j;
+                if ((i + j * 3) % 5 < 2) {
+                    data[1 + b / 8] |= @as(u8, 1) << @intCast(b % 8);
+                    value.* |= @as(u32, 1) << @intCast(j);
+                }
+            }
+        }
+        var actual: [15]u32 = undefined;
+        try decodeRleBitPacked(data[0 .. 1 + 2 * width], @intCast(width), &actual);
+        try std.testing.expectEqualSlices(u32, &expected, &actual);
+        try std.testing.expectError(error.Parse, decodeRleBitPacked(data[0 .. 2 * width], @intCast(width), &actual));
+    }
+}
+
+test "short Snappy copies overwrite speculative bytes and respect the tail" {
+    const input = "\x24\x3cabcdefghijklmnop\x01\x10\x3cABCDEFGHIJKLMNOP";
+    const dec = try decompressSnappy(std.testing.allocator, input);
+    defer std.testing.allocator.free(dec);
+    try std.testing.expectEqualStrings("abcdefghijklmnopabcdABCDEFGHIJKLMNOP", dec);
 }

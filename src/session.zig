@@ -143,8 +143,6 @@ pub const Session = struct {
         try self.registerNative("aj", nativeAsofJoin, @ptrCast(self), 3);
         try self.registerNative("wj", nativeWindowJoin, @ptrCast(self), 4);
         try self.registerNative("wj1", nativeWindowJoin1, @ptrCast(self), 4);
-        try self.registerNative("gb", nativeGroupBy, @ptrCast(self), 3);
-        self.vm.default_gb_fn = @ptrCast(&nativeGroupBy);
         if (comptime builtin.os.tag != .freestanding) {
             try self.registerNative("read", nativeRead, null, 1);
             try self.registerNative("write", nativeWrite, null, 2);
@@ -1871,23 +1869,6 @@ fn nativeWindowJoin1(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
     return nativeWindowJoinDispatch(ctx, vm, args, false);
 }
 
-fn nativeGroupBy(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
-    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
-    if (args.len != 3 and args.len != 4) return error.Arity;
-    var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
-    defer {
-        for (owned_bufs.items) |b| vm.allocator.free(b);
-        owned_bufs.deinit(vm.allocator);
-    }
-    const keys: []const []const u8 = if (table_mod.isArray(args[0]) and array_mod.arrayLen(args[0].asObj()) == 0)
-        &.{}
-    else
-        try extractColNames(vm.allocator, vm, args[0], &owned_bufs);
-    defer if (keys.len > 0) vm.allocator.free(keys);
-    const mask_opt: ?Value = if (args.len == 4) args[3] else null;
-    return @call(.never_inline, join_mod.evalGroupByMasked, .{ sess, keys, args[1], args[2], mask_opt });
-}
-
 /// Pure-Zig zero-dep JSON parser using `std.json` -> K scalars, arrays, and dicts!
 fn nativeFromJson(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     if (args.len != 1 or !table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
@@ -2454,8 +2435,11 @@ test "allocation failure cleanup for join overlays, grouped aggregates and IPC r
     const cases = [_][]const u8{
         "l:+`k`v!(100000 100001 100002;200000 200001 200002);r:+`k`v`w!(100001 100002;300000 300001;2 3);lj[`k;l;r]",
         "l:+`k`v!(1.0 2.0 3.0;|!3);r:+`k`w!(2.0 1.0 2.0;!3);lj[`k;l;r]",
-        "t:+`k`v!(`a`b`a;10 20 10);gb[`k;t;((`n;#;`v);(`d;#?;`v))]",
-        "t:+`k`v!(100000 100001 100000;10 20 30);gb[`k;t;((`n;#;`v);(`s;+/;`v))]",
+        "t:+`k`v!(1 2 1 3;3 4 3 5);g:=t;h:t?t;!g",
+        "x:!16;k:+`a`b`c!(2!x;3!x;5!x);v:x+100000;s:+/'v@=k;!s",
+        "x:1.0+!4;k:+`a`b!(1 1 2 2;3 3 4 4);a:#'=k;b:+/'x@=k;c:|/'x@=k;!c",
+        "t:+`k`v!(1 2 1 3;3 4 3 5);g:=t;v:1.0+!4;n:#?t;!((#?)'v@g)",
+        "t:+`k`v!(1 2 1 3;3 4 3 5);g:=t;x:1.0+!4;m:x>2;a:#'g;b:+/'m@g;!+/'x@g",
         "t:+`k`v!(`a`b`a;1.0 0n 3.0);fromipc toipc t",
     };
     for (cases) |expr| try std.testing.checkAllAllocationFailures(std.testing.allocator, analyticsOom, .{expr});
@@ -2466,13 +2450,20 @@ test "optimized opcodes agree with materialized intermediates at mask and SIMD b
     const cases = [_]struct { op: compile_mod.Opcode, fast: []const u8, reference: []const u8 }{
         .{ .op = .fast_fused, .fast = "(x+2)*x", .reference = "z*x" },
         .{ .op = .fast_topk_asc, .fast = "3#<k", .reference = "3#d" },
+        .{ .op = .fast_classify, .fast = "(?k)?k", .reference = "keys:?k;keys?k" },
+        .{ .op = .fast_classify, .fast = "(?t)?t", .reference = "keys:?t;keys?t" },
         .{ .op = .fast_group_sum, .fast = "+/'x@=k", .reference = "+/'x@g" },
+        .{ .op = .fast_cardinality, .fast = "#?k", .reference = "tmp:?k;#tmp" },
+        .{ .op = .fast_index_distinct, .fast = "(#?)'x@g", .reference = "tmp:x@g;{u:?x;#u}'tmp" },
+        .{ .op = .fast_index_sum, .fast = "+/'x@g", .reference = "tmp:x@g;+/'tmp" },
+        .{ .op = .fast_index_sum, .fast = "+/'m@g", .reference = "tmp:m@g;+/'tmp" },
+        .{ .op = .fast_index_min, .fast = "&/'x@g", .reference = "tmp:x@g;&/'tmp" },
+        .{ .op = .fast_index_max, .fast = "|/'x@g", .reference = "tmp:x@g;|/'tmp" },
         .{ .op = .fast_where_index, .fast = "y[&m]", .reference = "y[i]" },
         .{ .op = .fast_masked_sum, .fast = "+/x[&m]", .reference = "+/x[i]" },
         .{ .op = .fast_masked_dot, .fast = "+/x[&m]*y[&m]", .reference = "+/p" },
         .{ .op = .fast_where_project, .fast = "t[&m][`v]", .reference = "u[`v]" },
         .{ .op = .fast_where_project_sum, .fast = "+/t[&m][`v]", .reference = "+/u[`v]" },
-        .{ .op = .fast_masked_gb, .fast = "gb[`k;t[&m];a]", .reference = "gb[`k;u;a]" },
     };
     for ([_]usize{ 7, 31, 32, 63, 64, 65, 255, 256, 257 }) |n| {
         const s = try Session.create(alloc, .{});
@@ -2482,6 +2473,7 @@ test "optimized opcodes agree with materialized intermediates at mask and SIMD b
         for ([_][]const u8{ "k<0", "k<2", "k<5" }) |mask| {
             s.heap.release(try s.eval(try std.fmt.bufPrint(&buf, "m:{s};i:&m;u:t[i];p:x[i]*y[i]", .{mask})));
             for (cases) |c| {
+                if (@import("builtin").mode == .small and (c.op == .fast_cardinality or std.mem.startsWith(u8, @tagName(c.op), "fast_index_"))) continue;
                 const code = try compile_mod.compileSource(alloc, &s.heap, &s.symbols, c.fast);
                 defer code.release(&s.heap);
                 for (code.instructions.items(.inst)) |inst| {
@@ -2750,6 +2742,176 @@ test "symbol equality packs exact masks in both directions across word boundarie
                 }
                 try std.testing.expectEqual(expected, word);
             }
+        }
+    }
+}
+
+test "distinct counts match explicit unique across key layouts and masks" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        "v:!0;0~#?v",
+        "v:0n 0n 0.0 -0.0 3.14;3~#?v",
+        "v:0N 0N 1 2 1;3~#?v",
+        "v:`a`c`a`b;f:#?;(f v)~3",
+        "v:65#1b;1~#?v",
+        "v:(64#1b),0b;10b~?v",
+        "v:(64#0b),1b;01b~?v",
+        "v:0#1b;()~?v",
+        "v:101b;g:=0 1 1;((#?)'v@g)~0 1!1 2",
+        "v:1,0 1;u:?v;(#u)~#?v",
+        "v:(1 2;3 4;1 2);2~#?v",
+        "v:3 2#1 2 3 4 1 2;2~#?v",
+        "v:5000#1234567;1~#?v",
+        "v:(5000#1234567),!100000;100001~#?v",
+        "x:!200000;t:+`a`b!((100000!x)-50000;0*x);100000~#?t",
+        "((?t)?t)~100000!x",
+        "x:!100000;t:+`a`b!((257!x)-128;(263!x)-131);67591~#?t",
+        "((?t)?t)~67591!x",
+        "q:+`a`b!(0 2147483647 0 1;0 2 0 1);3~#?q",
+        "g:=0 1 0 1 1;v:`a`a`a`b`b;(.((#?)'v@g))~1 2",
+        "v:1.0 0n 1.0 0n 1.0;tmp:v@g;((#?)'v@g)~{u:?x;#u}'tmp",
+        "v:1.0 2.0;tmp:v@g;((#?)'v@g)~{u:?x;#u}'tmp",
+        "v:1 2 2 3 2;m:00000b;p:&m;g:=0 1 0 1 1@p;y:v[p];0~#(#?)'y@g",
+    }) |expr| {
+        const val = try s.eval(expr);
+        defer s.heap.release(val);
+        if (!val.isBool() or !val.asBool()) {
+            std.debug.print("failed {s}\n", .{expr});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "grouped flag sums preserve empty matches and ignore bits past the slice" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_]usize{ 1, 63, 64, 65, 127, 129, 1025 }) |n| {
+        var buf: [256]u8 = undefined;
+        const expr = try std.fmt.bufPrint(&buf, "i:!{d};k:+`a`b!(3!i;7!i);g:=k;m:0=3!i;v:{d}#2048#1b;z:i<0", .{ n, n });
+        s.heap.release(try s.eval(expr));
+        for ([_][]const u8{ "(+/'m@=k)~(+/'m@g)", "(+/'v@=k)~(#'g)", "(+/'z@=k)~(+/'z@g)" }) |check| {
+            const result = try s.eval(check);
+            defer s.heap.release(result);
+            try std.testing.expect(result.isBool() and result.asBool());
+        }
+    }
+}
+
+test "gb is available as an ordinary variable" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    try std.testing.expectError(error.Name, s.eval("gb"));
+    s.heap.release(try s.eval("gb:42;gb"));
+}
+
+test "numeric classification preserves first occurrences across grids and fallback" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        "a:3 2 3 2 3;b:9 8 9 8 9;c:0 0 1 0 0;k:+`a`b`c!(a;b;c);((?k)?k)~0 1 2 1 0",
+        "k:+`a`b`c!(a;100000*b;c);((?k)?k)~0 1 2 1 0",
+        "k:+`a`b`c!(100000*a;100000*b;c);((?k)?k)~0 1 2 1 0",
+        "k:+`a`b`c!(a;b;0*c);((?k)?k)~0 1 0 1 0",
+        "k:+`a`b`c!(0*a;0*b;0*c);((?k)?k)~0 0 0 0 0",
+        "x:!257;v:x-130;k:+`a`b`c!(2!x;3!x;0*x);g:=k;s:+/'v@=k;l:&/'v@=k;h:|/'v@=k;(s~+/'v@g)&(l~&/'v@g)&(h~|/'v@g)",
+        "k:(7!x)-4;g:=k;s:+/'v@=k;l:&/'v@=k;h:|/'v@=k;(s~+/'v@g)&(l~&/'v@g)&(h~|/'v@g)",
+    }) |expr| {
+        const val = try s.eval(expr);
+        defer s.heap.release(val);
+        try std.testing.expect(val.isBool() and val.asBool());
+    }
+}
+
+test "adjacent table reductions reuse only the same source and release IDs on error" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    s.heap.release(try s.eval("k:+`a`b!(1 1 2 2;2 2 1 1);p:+`a`b!(1 2 1 2;2 1 2 1);v:1 2 4 8"));
+    for ([_][]const u8{
+        "n:#'=k;b:+/'v@=k;l:&/'v@=k;h:|/'v@=k;((.n)~2 2)&((.b)~3 12)&((.l)~1 4)&((.h)~2 8)",
+        "n:#'=k;b:+/'v@=p;(.b)~5 10",
+        "n:#'=k;k:p;b:+/'v@=k;(.b)~5 10",
+        "a:#'=k;b:+/'v@=k;(!a)~!b",
+        "f:{[x;y] n:#'=x;b:+/'y@=x;.b};(f[k;v])~5 10",
+        "aa:#'=k;bb:+/'v@=k;cc:#'=v;(.cc)~1 1 1 1",
+        "z:0#k;aa:#'=z;bb:#'=z;0~#bb",
+    }) |expr| {
+        const val = try s.eval(expr);
+        defer s.heap.release(val);
+        try std.testing.expect(val.isBool() and val.asBool());
+    }
+    try std.testing.expectError(error.Name, s.eval("n:#'=k;b:+/'missing@=k"));
+    const code = try compile_mod.compileSource(std.testing.allocator, &s.heap, &s.symbols, "a:#'=k;b:+/'v@=k;c:|/'v@=k");
+    defer code.release(&s.heap);
+    var kept: usize = 0;
+    for (code.move_flags) |flags| kept += @intFromBool(flags & compile_mod.MoveFlags.keep_groups != 0);
+    try std.testing.expectEqual(@as(usize, if (@import("builtin").mode == .small) 0 else 2), kept);
+}
+
+test "saved indices preserve gather semantics and reductions" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        "g:=0 1 1 0;v:0n 3.0 0n 2.0;tmp:v@g;(+/'v@g)~(+/'tmp)",
+        "(&/'v@g)~(&/'tmp)",
+        "(|/'v@g)~(|/'tmp)",
+        "v:0N 3 2 0N;tmp:v@g;(+/'v@g)~(+/'tmp)",
+        "v:9223372036854775807 1 1 1;tmp:v@g;(+/'v@g)~(+/'tmp)",
+        "v:10b;tmp:v@g;(+/'v@g)~(+/'tmp)",
+        "v:2.1 3.1;tmp:v@g;(+/'v@g)~(+/'tmp)",
+        "v:1.0+!4;tmp:v@.g;(+/'v@.g)~(+/'tmp)",
+        "i:0 1 2;tmp:v@i;(+/'v@i)~(+/'tmp)",
+        "i:(0 1;2 3);tmp:v@i;(+/'v@i)~(+/'tmp)",
+        "g:=0#i;tmp:v@g;(+/'v@g)~(+/'tmp)",
+        "z:(1 2;3;4 5 6);(#'z)~2 1 3",
+    }) |expr| {
+        const val = try s.eval(expr);
+        defer s.heap.release(val);
+        if (!val.isBool() or !val.asBool()) {
+            std.debug.print("failed {s}\n", .{expr});
+            return error.TestUnexpectedResult;
+        }
+    }
+}
+
+test "first occurrence, lookup and classification of compound keys" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        "t:+`a`b!(2 1 2 2;7 8 7 9);g:=t;(!g)~?t",
+        "(.g)~(0 2;,1;,3)",
+        "(g[t[0]])~0 2",
+        "(g[!g])~.g",
+        "v:1 2 3 4;(+/'v@=t)~(+/'v@g)",
+        "(&/'v@=t)~(&/'v@g)",
+        "(|/'v@=t)~(|/'v@g)",
+        "y:+`a`b!(2 1 2;7.1 8.0 7.1);0~y?y[0]",
+        "y:+`a`b!(\"xyx\";2 1 2);((?y)?y)~0 1 0",
+
+        "(t?t)~0 1 0 3",
+        "((?t)?t)~0 1 0 2",
+        "(t?(`b`a!7 2))~0",
+        "(t?3 5)~0N",
+        "(t?+`b`a!(7 7 8;2 4 1))~0 0N 1",
+        "(#'=t)~(#'g)",
+        "(.#'=t)~2 1 1",
+        "(.+/'1 2 3 4@=t)~4 2 4",
+        "u:0#t;(!=u)~?u",
+        "0~#(?u)?u",
+        "d:`a`b`c!2 1 2;(d?d)~`a`b`c!`a`b`a",
+        "m:3 2#2 7 1 8 2 7;((?m)?m)~0 1 0",
+        "a:1000003!7919*!70000;u:?a;(u?a)~(?a)?a",
+        "a:0n 0.0 -0.0 0n 3.14;u:?a;(u?a)~(?a)?a",
+        "a:17557!!70000;u:?a;(u?a)~(?a)?a",
+        "x:+(`a`b`a;1 2 1);((?x)?x)~0 1 0",
+        "x:+`a`b!(0n 0n 0.0 -0.0;1 1 2 2);((?x)?x)~0 0 1 1",
+        "x:+`a`b!(`b`a`b;101b);((?x)?x)~0 1 0",
+    }) |expr| {
+        const val = try s.eval(expr);
+        defer s.heap.release(val);
+        if (!val.isBool() or !val.asBool()) {
+            std.debug.print("failed {s}\n", .{expr});
+            return error.TestUnexpectedResult;
         }
     }
 }

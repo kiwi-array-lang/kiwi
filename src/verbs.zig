@@ -1,3 +1,4 @@
+const join = @import("join.zig");
 const std = @import("std");
 const lexer = @import("lexer.zig");
 const value_mod = @import("value.zig");
@@ -553,7 +554,7 @@ fn monadWhere(vm: *Vm, rhs: Value) KError!Value {
         const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
         const idxs = try monadWhere(vm, d.values);
         defer heap.release(idxs);
-        return indexArrayByArray(heap, d.keys.asObj(), idxs.asObj());
+        return gatherKeys(heap, d.keys, idxs);
     }
     if (!isArray(rhs)) return error.Type;
     const hdr = rhs.asObj();
@@ -591,7 +592,7 @@ fn monadGrade(vm: *Vm, rhs: Value, ascending: bool) KError!Value {
         const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
         const order = try monadGrade(vm, d.values, ascending);
         defer heap.release(order);
-        return indexArrayByArray(heap, d.keys.asObj(), order.asObj());
+        return gatherKeys(heap, d.keys, order);
     }
     if (isTable(rhs)) {
         return gradeTable(vm, @fieldParentPtr("header", rhs.asObj()), ascending);
@@ -737,6 +738,7 @@ fn compareValuesLex(heap: *Heap, a: Value, b: Value) std.math.Order {
 /// O(N) hash / 256-LUT `=x` (group): returns Dict mapping unique elements -> `i32` index vectors,
 /// or on non-negative integer scalar `n`, returns `n x n` unit/identity matrix.
 fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
+    if (isTable(rhs)) return tableGroups(heap, rhs, .group);
     if (rhs.isInt()) {
         const n_i = rhs.asInt();
         if (n_i < 0) return error.Domain;
@@ -767,7 +769,7 @@ fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
         for (0..ng) |i| {
             const idxs = try array_mod.getElement(heap, gd.values.asObj(), i);
             defer heap.release(idxs);
-            slots[i] = try indexArrayByArray(heap, d.keys.asObj(), idxs.asObj());
+            slots[i] = try gatherKeys(heap, d.keys, idxs);
         }
         const out = try heap.allocDict(gd.keys, new_vals);
         heap.release(new_vals);
@@ -790,175 +792,171 @@ fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
             else => {},
         }
     }
-    if (hdr.kind == .string_array) {
-        return monadGroupStringArray(heap, @fieldParentPtr("header", hdr));
-    }
-    return monadGroupGeneric(heap, hdr, len);
+    if (hdr.kind == .string_array) return stringGroups(heap, hdr, .group);
+    return groupItems(heap, hdr, .group);
 }
 
-noinline fn monadGroupStringArray(heap: *Heap, sa: *const heap_mod.StringArray) KError!Value {
-    if (sa.len == 0) {
-        const ek = try heap.allocStringArray(0, 0);
-        defer heap.releaseHeader(&ek.header);
-        const ev = try array_mod.initDense(heap, .val, 0);
-        defer heap.release(ev);
-        return table_mod.makeDict(heap, Value.obj(&ek.header), ev);
-    }
-    var scratch_state = std.heap.ArenaAllocator.init(heap.backing);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
+// Distinct, group, counts and reductions share a streaming string index.
+// Only group and explicit classification need a per-row buffer.
+const StringGroups = struct {
+    sa: *const heap_mod.StringArray,
+    map: std.StringHashMapUnmanaged(u32) = .empty,
+    rows: std.ArrayListUnmanaged(usize) = .empty,
+    bytes: usize = 0,
+    previous: ?[]const u8 = null,
+    last: u32 = 0,
 
-    var uniq_rows: std.ArrayListUnmanaged(usize) = .empty;
-    var uniq_bytes: usize = 0;
-    var buckets: std.ArrayListUnmanaged(std.ArrayListUnmanaged(i32)) = .empty;
-    var str_map: std.StringHashMapUnmanaged(usize) = .empty;
-    var prev_s: []const u8 = &.{};
-    var have_prev = false;
-    var prev_bidx: usize = 0;
-
-    for (0..sa.len) |i| {
-        const s = sa.sliceAt(i);
-        if (have_prev and std.mem.eql(u8, s, prev_s)) {
-            try buckets.items[prev_bidx].append(scratch, @intCast(i));
-            continue;
+    noinline fn id(self: *StringGroups, arena: std.mem.Allocator, i: usize) KError!u32 {
+        const s = self.sa.sliceAt(i);
+        if (self.previous) |prev| if (std.mem.eql(u8, s, prev)) return self.last;
+        const entry = try self.map.getOrPut(arena, s);
+        if (!entry.found_existing) {
+            entry.value_ptr.* = @intCast(self.rows.items.len);
+            try self.rows.append(arena, i);
+            self.bytes += s.len;
         }
-        const gop = try str_map.getOrPut(scratch, s);
-        if (!gop.found_existing) {
-            const bidx = uniq_rows.items.len;
-            try uniq_rows.append(scratch, i);
-            uniq_bytes += s.len;
-            try buckets.append(scratch, .empty);
-            gop.value_ptr.* = bidx;
-            prev_bidx = bidx;
-        } else {
-            prev_bidx = gop.value_ptr.*;
-        }
-        prev_s = s;
-        have_prev = true;
-        try buckets.items[prev_bidx].append(scratch, @intCast(i));
+        self.previous = s;
+        self.last = entry.value_ptr.*;
+        return self.last;
     }
 
-    const n_unique = uniq_rows.items.len;
-    const keys_sa = try heap.allocStringArray(n_unique, uniq_bytes);
-    errdefer heap.releaseHeader(&keys_sa.header);
-    var bpos: usize = 0;
-    keys_sa.offsets[0] = 0;
-    for (uniq_rows.items, 0..) |ri, ui| {
-        const s = sa.sliceAt(ri);
-        if (s.len > 0) {
-            @memcpy(keys_sa.bytes[bpos .. bpos + s.len], s);
-            bpos += s.len;
+    fn keys(self: *StringGroups, heap: *Heap) KError!Value {
+        const out = try heap.allocStringArray(self.rows.items.len, self.bytes);
+        var pos: usize = 0;
+        out.offsets[0] = 0;
+        for (self.rows.items, 0..) |row, i| {
+            const s = self.sa.sliceAt(row);
+            @memcpy(out.bytes[pos..][0..s.len], s);
+            pos += s.len;
+            out.offsets[i + 1] = @intCast(pos);
         }
-        keys_sa.offsets[ui + 1] = @intCast(bpos);
+        return Value.obj(&out.header);
     }
+};
 
-    const vals_val = try array_mod.initDense(heap, .val, n_unique);
-    errdefer heap.release(vals_val);
-    const vd: *DenseHeader = @fieldParentPtr("header", vals_val.asObj());
-    const vslots = vd.payloadMut(.val);
-    @memset(vslots, Value.nil());
-    for (buckets.items, 0..) |b, ui| {
-        vslots[ui] = try array_mod.fromSlice(heap, .i32, b.items);
+fn stringGroups(heap: *Heap, hdr: *const ObjHeader, op: GroupOp) KError!Value {
+    var scratch = std.heap.ArenaAllocator.init(heap.backing);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var index = StringGroups{ .sa = @fieldParentPtr("header", hdr) };
+    const n = index.sa.len;
+    if (op != .reduce and op != .count) {
+        const keep_ids = op == .group or op == .classify;
+        const ids = try arena.alloc(u32, if (keep_ids) n else 0);
+        for (0..n) |i| {
+            const id = try index.id(arena, i);
+            if (keep_ids) ids[i] = id;
+        }
+        if (op == .cardinality) return heap.intValue(@intCast(index.rows.items.len));
+        if (op == .classify) return array_mod.fromSlice(heap, .i32, @ptrCast(ids));
+        const keys = try index.keys(heap);
+        if (op == .unique) return keys;
+        defer heap.release(keys);
+        return groupedResult(heap, arena, keys, ids, index.rows.items.len, op);
     }
-    const d = try heap.allocDict(Value.obj(&keys_sa.header), vals_val);
-    heap.releaseHeader(&keys_sa.header);
-    heap.release(vals_val);
-    return Value.obj(&d.header);
+    const vals = switch (op == .reduce and op.reduce.values.dtype.isFloat()) {
+        inline else => |float| blk: {
+            const T = if (float) f64 else i64;
+            var acc: std.ArrayListUnmanaged(T) = .empty;
+            var buf: [kernels.chunk_len]T = undefined;
+            var start: usize = 0;
+            while (start < n) : (start += buf.len) {
+                const chunk = buf[0..@min(buf.len, n - start)];
+                if (op == .count) @memset(chunk, 1) else kernels.loadChunk(T, op.reduce.values, start, chunk);
+                for (chunk, start..) |v, i| {
+                    const id = try index.id(arena, i);
+                    if (id == acc.items.len) try acc.append(arena, v) else acc.items[id] = try combineGroup(T, if (op == .count) .sum else op.reduce.op, acc.items[id], v);
+                }
+            }
+            break :blk if (float) try packFloatResults(heap, op.reduce.values.dtype, acc.items) else try packTightInts(heap, acc.items);
+        },
+    };
+    defer heap.release(vals);
+    const keys = try index.keys(heap);
+    defer heap.release(keys);
+    return table_mod.makeDict(heap, keys, vals);
 }
 
-noinline fn monadGroupGeneric(heap: *Heap, hdr: *const ObjHeader, len: usize) KError!Value {
-    // O(N) counting path using canonical scalar key (arena scratch eliminates duplicated defer edges)
-    var scratch_state = std.heap.ArenaAllocator.init(heap.backing);
-    defer scratch_state.deinit();
-    const scratch = scratch_state.allocator();
+// Structural keys for boxed lists and matrix rows. Hash leading-axis
+// items recursively so views and equivalent boxed rows probe the same
+// slots. A hash hit is never sufficient evidence of equality.
+fn itemHash(heap: *Heap, v: Value) KError!u64 {
+    if (v.isBool()) return canonicalValueKey(Value.inlineInt(@intFromBool(v.asBool()))).?;
+    if (canonicalValueKey(v)) |key| return key;
+    if (!isArray(v)) return 0;
+    const h = v.asObj();
+    var hash: u64 = array_mod.axis0Len(h);
+    for (0..array_mod.axis0Len(h)) |i| {
+        const cell = try array_mod.getAxis0Item(heap, h, i);
+        defer heap.release(cell);
+        hash = (hash ^ try itemHash(heap, cell)) *% 0x9e3779b97f4a7c15;
+        hash ^= hash >> 32;
+    }
+    return hash;
+}
 
-    var keys_list: std.ArrayListUnmanaged(Value) = .empty;
-    defer for (keys_list.items) |k| heap.release(k);
-    var buckets: std.ArrayListUnmanaged(std.ArrayListUnmanaged(i32)) = .empty;
-    var map: std.AutoHashMapUnmanaged(u64, usize) = .empty;
-    var str_map: std.StringHashMapUnmanaged(usize) = .empty;
+const ItemIndex = struct {
+    slots: []u32,
+    first: []u32,
+    source: *const ObjHeader,
+    len: usize = 0,
+    const empty = std.math.maxInt(u32);
 
-    var prev_str_raw: u64 = 0;
-    var prev_str_bidx: usize = 0;
-
-    for (0..len) |i| {
-        const elem = try array_mod.getAxis0Item(heap, hdr, i);
-        errdefer heap.release(elem);
-        if (canonicalValueKey(elem)) |key_hash| {
-            const gop = try map.getOrPut(scratch, key_hash);
-            if (!gop.found_existing) {
-                const bidx = keys_list.items.len;
-                try keys_list.append(scratch, elem);
-                try buckets.append(scratch, .empty);
-                gop.value_ptr.* = bidx;
-                try buckets.items[bidx].append(scratch, @intCast(i));
-            } else {
-                heap.release(elem);
-                try buckets.items[gop.value_ptr.*].append(scratch, @intCast(i));
+    fn init(alloc: std.mem.Allocator, source: *const ObjHeader) KError!ItemIndex {
+        const n = array_mod.axis0Len(source);
+        if (n > std.math.maxInt(i32)) return error.Length;
+        const cap = std.math.ceilPowerOfTwo(usize, n + n / 2 + 1) catch return error.OutOfMemory;
+        const slots = try alloc.alloc(u32, cap);
+        @memset(slots, empty);
+        return .{ .slots = slots, .first = try alloc.alloc(u32, n), .source = source };
+    }
+    fn probe(self: ItemIndex, heap: *Heap, x: Value) KError!*u32 {
+        const hash = (try itemHash(heap, x)) *% 0x9e3779b97f4a7c15;
+        const mask = self.slots.len - 1;
+        var pos = @as(usize, @truncate(hash ^ (hash >> 32))) & mask;
+        while (self.slots[pos] != empty) : (pos = (pos + 1) & mask) {
+            const prev = try array_mod.getAxis0Item(heap, self.source, self.first[self.slots[pos]]);
+            defer heap.release(prev);
+            if (try deepMatch(heap, prev, x)) break;
+        }
+        return &self.slots[pos];
+    }
+    fn build(self: *ItemIndex, heap: *Heap, ids: ?[]u32) KError!void {
+        for (0..self.first.len) |i| {
+            const x = try array_mod.getAxis0Item(heap, self.source, i);
+            defer heap.release(x);
+            const slot = try self.probe(heap, x);
+            if (slot.* == empty) {
+                slot.* = @intCast(self.len);
+                self.first[self.len] = @intCast(i);
+                self.len += 1;
             }
-        } else if (isArray(elem) and elem.asObj().dtype == .u8 and elem.asObj().kind == .dense_array) {
-            if (elem.raw == prev_str_raw) {
-                heap.release(elem);
-                try buckets.items[prev_str_bidx].append(scratch, @intCast(i));
-            } else {
-                const bytes = @as(*const DenseHeader, @fieldParentPtr("header", elem.asObj())).payloadConst(.u8);
-                const gop = try str_map.getOrPut(scratch, bytes);
-                if (!gop.found_existing) {
-                    const bidx = keys_list.items.len;
-                    try keys_list.append(scratch, elem);
-                    try buckets.append(scratch, .empty);
-                    gop.value_ptr.* = bidx;
-                    prev_str_raw = elem.raw;
-                    prev_str_bidx = bidx;
-                    try buckets.items[bidx].append(scratch, @intCast(i));
-                } else {
-                    prev_str_raw = elem.raw;
-                    prev_str_bidx = gop.value_ptr.*;
-                    heap.release(elem);
-                    try buckets.items[prev_str_bidx].append(scratch, @intCast(i));
-                }
-            }
-        } else {
-            var found_idx: ?usize = null;
-            for (keys_list.items, 0..) |prev, ki| {
-                if (try deepMatch(heap, prev, elem)) {
-                    found_idx = ki;
-                    break;
-                }
-            }
-            if (found_idx) |ki| {
-                heap.release(elem);
-                try buckets.items[ki].append(scratch, @intCast(i));
-            } else {
-                const bidx = keys_list.items.len;
-                try keys_list.append(scratch, elem);
-                try buckets.append(scratch, .empty);
-                try buckets.items[bidx].append(scratch, @intCast(i));
-            }
+            if (ids) |dst| dst[i] = slot.*;
         }
     }
+};
 
-    const n_unique = keys_list.items.len;
-    const keys_val = try array_mod.initDense(heap, .val, n_unique);
-    errdefer heap.release(keys_val);
-    const kd: *DenseHeader = @fieldParentPtr("header", keys_val.asObj());
-    for (keys_list.items, kd.payloadMut(.val)) |k, *dst| dst.* = heap.retain(k);
-    const tight_keys = try table_mod.tightenList(heap, keys_val);
-    errdefer heap.release(tight_keys);
-
-    const vals_val = try array_mod.initDense(heap, .val, n_unique);
-    errdefer heap.release(vals_val);
-    const vd: *DenseHeader = @fieldParentPtr("header", vals_val.asObj());
-    const vslots = vd.payloadMut(.val);
-    @memset(vslots, Value.nil());
-    for (buckets.items, 0..) |b, bi| {
-        vslots[bi] = try array_mod.fromSlice(heap, .i32, b.items);
-    }
-
-    const d = try heap.allocDict(tight_keys, vals_val);
-    heap.release(tight_keys);
-    heap.release(vals_val);
-    return Value.obj(&d.header);
+fn groupItems(heap: *Heap, hdr: *const ObjHeader, op: GroupOp) KError!Value {
+    var scratch = std.heap.ArenaAllocator.init(heap.backing);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var index = try ItemIndex.init(arena, hdr);
+    const keep_ids = op != .unique and op != .cardinality;
+    const ids = try arena.alloc(u32, if (keep_ids) index.first.len else 0);
+    try index.build(heap, if (keep_ids) ids else null);
+    if (op == .cardinality) return heap.intValue(@intCast(index.len));
+    if (op == .classify) return array_mod.fromSlice(heap, .i32, @ptrCast(ids));
+    const keys = blk: {
+        const raw = try array_mod.initDense(heap, .val, index.len);
+        errdefer heap.release(raw);
+        const slots = @as(*DenseHeader, @fieldParentPtr("header", raw.asObj())).payloadMut(.val);
+        @memset(slots, Value.nil());
+        for (index.first[0..index.len], slots) |row, *k| k.* = try array_mod.getAxis0Item(heap, hdr, row);
+        break :blk try table_mod.tightenList(heap, raw);
+    };
+    if (op == .unique) return keys;
+    defer heap.release(keys);
+    return groupedResult(heap, arena, keys, ids, index.len, op);
 }
 
 noinline fn groupDirectFast(heap: *Heap, hdr: *const ObjHeader) KError!?Value {
@@ -995,10 +993,16 @@ noinline fn groupHashNumeric(heap: *Heap, hdr: *const ObjHeader) KError!Value {
         }
     }
 
-    const n_unique = counts.items.len;
     const keys_val = try buildTypedKeysFromIndices(heap, &dense.header, first_idx.items);
-    errdefer heap.release(keys_val);
+    defer heap.release(keys_val);
 
+    const vals_val = try groupIndices(heap, scratch, row_gid, counts.items);
+    defer heap.release(vals_val);
+    return table_mod.makeDict(heap, keys_val, vals_val);
+}
+
+fn groupIndices(heap: *Heap, scratch: std.mem.Allocator, row_gid: []const u32, counts: []const u32) KError!Value {
+    const n_unique = counts.len;
     const vals_val = try array_mod.initDense(heap, .val, n_unique);
     errdefer heap.release(vals_val);
     const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals_val.asObj())).payloadMut(.val);
@@ -1006,22 +1010,228 @@ noinline fn groupHashNumeric(heap: *Heap, hdr: *const ObjHeader) KError!Value {
 
     const bucket_ptrs = scratch.alloc([*]i32, n_unique) catch return error.OutOfMemory;
     for (0..n_unique) |g| {
-        const b = try array_mod.initDense(heap, .i32, counts.items[g]);
+        const b = try array_mod.initDense(heap, .i32, counts[g]);
         vslots[g] = b;
         bucket_ptrs[g] = @as(*DenseHeader, @fieldParentPtr("header", b.asObj())).payloadMut(.i32).ptr;
-        counts.items[g] = 0; // reuse as write cursor
     }
 
     for (row_gid, 0..) |gid, i| {
-        const cur = &counts.items[gid];
-        bucket_ptrs[gid][cur.*] = @intCast(i);
+        const cur = &bucket_ptrs[gid];
+        cur.*[0] = @intCast(i);
         cur.* += 1;
     }
 
-    const d = try heap.allocDict(keys_val, vals_val);
-    heap.release(keys_val);
-    heap.release(vals_val);
-    return Value.obj(&d.header);
+    return vals_val;
+}
+
+const GroupOp = union(enum) {
+    group,
+    count,
+    unique,
+    cardinality,
+    classify,
+    reduce: struct { op: GroupAggOp, values: *const ObjHeader },
+};
+
+noinline fn classifySparse(heap: *Heap, dense: *const DenseHeader, dst: []i32) KError!void {
+    const index = try kernels.KeyIndex.init(heap.backing, dense, .rows);
+    defer index.deinit(heap.backing);
+    var next: i32 = 0;
+    for (dst, 0..) |*d, i| {
+        const first = index.firstRow(i);
+        if (first == i) {
+            d.* = next;
+            next += 1;
+        } else d.* = dst[first];
+    }
+}
+
+pub fn classify(heap: *Heap, val: Value) KError!Value {
+    if (isTable(val)) return tableGroups(heap, val, .classify);
+    if (isArray(val)) {
+        const h = val.asObj();
+        if (h.kind == .string_array) return stringGroups(heap, h, .classify);
+        if (h.rank == 2 and h.dtype != .val and array_mod.axis0Len(h) != 0) return groupItems(heap, h, .classify);
+        // Size-optimized builds reuse the typed unique and find kernels below.
+        if ((comptime @import("builtin").mode != .small) and h.rank == 1 and h.kind == .dense_array and array_mod.arrayLen(h) > 0) switch (h.dtype) {
+            inline .i16, .i32, .i64, .sym, .f64, .f32 => |dt| {
+                const dense: *const DenseHeader = @fieldParentPtr("header", h);
+                dense.syncToHost();
+                // Repeated rows read their ID from the output itself.
+                if (dense.len > std.math.maxInt(i32)) return error.Length;
+                const out = try heap.allocDense(.i32, dense.len, null);
+                errdefer heap.releaseHeader(&out.header);
+                const dst = out.payloadMut(.i32);
+                if (comptime dt != .f32) {
+                    if (kernels.CompactKeys.from(dense.payloadConst(dt), 65535)) |bins| {
+                        const slots = try heap.backing.alloc(i32, bins.count);
+                        defer heap.backing.free(slots);
+                        @memset(slots, -1);
+                        var next: i32 = 0;
+                        for (dense.payloadConst(dt), dst) |x, *d| {
+                            const slot = &slots[bins.index(x)];
+                            if (slot.* < 0) {
+                                slot.* = next;
+                                next += 1;
+                            }
+                            d.* = slot.*;
+                        }
+                        return Value.obj(&out.header);
+                    }
+                }
+                try classifySparse(heap, dense, dst);
+                return Value.obj(&out.header);
+            },
+            else => {},
+        };
+    }
+    const keys = try monadUnique(heap, val);
+    defer heap.release(keys);
+    return dyadFind(heap, keys, val);
+}
+
+// Scoped to one straight-line run of direct reductions. Retain the source
+// for identity checks and to prevent in-place mutation between reductions.
+// Group IDs have a separate lifetime from the classifier's hash scratch.
+pub const TableGroups = struct {
+    source: Value = Value.nil(),
+    keys: Value = Value.nil(),
+    ids: []u32 = &.{},
+
+    pub noinline fn clear(self: *TableGroups, heap: *Heap) void {
+        if (self.source.isNil()) return;
+        heap.release(self.source);
+        heap.release(self.keys);
+        heap.backing.free(self.ids);
+        self.* = .{};
+    }
+};
+
+fn tableGroups(heap: *Heap, val: Value, op: GroupOp) KError!Value {
+    return tableGroupsWithReuse(heap, val, op, null, false);
+}
+
+fn tableGroupsWithReuse(heap: *Heap, val: Value, op: GroupOp, cache: ?*TableGroups, keep: bool) KError!Value {
+    var scratch = std.heap.ArenaAllocator.init(heap.backing);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    if (cache) |c| {
+        if (c.source.raw == val.raw) {
+            const n = table_mod.tableRowCount(@fieldParentPtr("header", c.keys.asObj()));
+            return groupedResult(heap, arena, c.keys, c.ids, n, op);
+        }
+        c.clear(heap);
+    }
+    const groups = try join.classifyRows(arena, if (keep) heap.backing else arena, heap, val);
+    if (keep) {
+        cache.?.ids = groups.ids;
+        cache.?.source = heap.retain(val);
+    }
+    if (op == .cardinality) return heap.intValue(@intCast(groups.reps.len));
+    if (op == .classify) return array_mod.fromSlice(heap, .i32, @ptrCast(groups.ids));
+    const idx = try array_mod.fromSlice(heap, .i32, groups.reps);
+    defer heap.release(idx);
+    const keys = try table_mod.tableLookup(heap, @fieldParentPtr("header", val.asObj()), idx);
+    if (op == .unique) return keys;
+    defer heap.release(keys);
+    if (keep) cache.?.keys = heap.retain(keys);
+    return groupedResult(heap, arena, keys, groups.ids, groups.reps.len, op);
+}
+
+// With at most 2^31 - 1 rows all partial sums of i32 inputs fit i64.
+inline fn combineI32(comptime op: GroupAggOp, x: i64, y: i64) i64 {
+    return switch (op) {
+        .sum => x + y,
+        .min => @min(x, y),
+        .max => @max(x, y),
+    };
+}
+
+fn groupedResult(heap: *Heap, arena: std.mem.Allocator, keys: Value, ids: []const u32, n: usize, op: GroupOp) KError!Value {
+    if (op == .reduce) {
+        const v = op.reduce.values;
+        // A grouped flag sum only needs the set bits. The final physical
+        // word can include bits outside a contiguous slice.
+        if (op.reduce.op == .sum) {
+            if (array_mod.contiguousSlice(.bit, v)) |words| {
+                const acc = try arena.alloc(i64, n);
+                @memset(acc, 0);
+                for (words, 0..) |word, wi| {
+                    var bits = word;
+                    while (bits != 0) : (bits &= bits - 1) {
+                        const row = wi * 64 + @ctz(bits);
+                        if (row >= ids.len) break;
+                        acc[ids[row]] += 1;
+                    }
+                }
+                const values = try packTightInts(heap, acc);
+                defer heap.release(values);
+                return table_mod.makeDict(heap, keys, values);
+            }
+        }
+        if (@import("builtin").mode != .small and ids.len <= std.math.maxInt(i32)) {
+            if (array_mod.contiguousSlice(.i32, v)) |src| {
+                // Split long dependency chains on hot groups across four lanes.
+                const striped = n <= 8192 and ids.len >= 16 * n;
+                const acc = try arena.alloc(i64, if (striped) 4 * n else n);
+                switch (op.reduce.op) {
+                    inline else => |kind| {
+                        @memset(acc, switch (kind) {
+                            .sum => 0,
+                            .min => std.math.maxInt(i32),
+                            .max => std.math.minInt(i32),
+                        });
+                        if (striped) {
+                            for (ids, src, 0..) |id, x, i| {
+                                const slot = id * 4 + (i & 3);
+                                acc[slot] = combineI32(kind, acc[slot], x);
+                            }
+                            for (0..n) |i| {
+                                const a = acc[4 * i ..][0..4];
+                                acc[i] = combineI32(kind, combineI32(kind, a[0], a[1]), combineI32(kind, a[2], a[3]));
+                            }
+                        } else for (ids, src) |id, x| {
+                            acc[id] = combineI32(kind, acc[id], x);
+                        }
+                    },
+                }
+                const values = try packTightInts(heap, acc[0..n]);
+                defer heap.release(values);
+                return table_mod.makeDict(heap, keys, values);
+            }
+        }
+        // IDs are consecutive in first-occurrence order. The first
+        // observation initializes each accumulator, including nulls.
+        const vals = switch (v.dtype.isFloat()) {
+            inline else => |float| blk: {
+                const T = if (float) f64 else i64;
+                const acc = try arena.alloc(T, n);
+                var used: usize = 0;
+                var buf: [kernels.chunk_len]T = undefined;
+                var start: usize = 0;
+                while (start < ids.len) : (start += buf.len) {
+                    const chunk = buf[0..@min(buf.len, ids.len - start)];
+                    kernels.loadChunk(T, v, start, chunk);
+                    for (chunk, start..) |x, i| {
+                        const id = ids[i];
+                        if (id == used) {
+                            acc[id] = x;
+                            used += 1;
+                        } else acc[id] = try combineGroup(T, op.reduce.op, acc[id], x);
+                    }
+                }
+                break :blk if (float) try packFloatResults(heap, v.dtype, acc) else try packTightInts(heap, acc);
+            },
+        };
+        defer heap.release(vals);
+        return table_mod.makeDict(heap, keys, vals);
+    }
+    const counts = try arena.alloc(u32, n);
+    @memset(counts, 0);
+    for (ids) |id| counts[id] += 1;
+    const values = if (op == .count) try array_mod.fromSlice(heap, .i32, @ptrCast(counts)) else try groupIndices(heap, arena, ids, counts);
+    defer heap.release(values);
+    return table_mod.makeDict(heap, keys, values);
 }
 
 noinline fn groupDirectByOffs(heap: *Heap, hdr: *const ObjHeader, min_v: i64, span: usize, len: usize) KError!Value {
@@ -1105,11 +1315,76 @@ fn groupDirectTyped(
 // Fused Single-Pass O(G)-Memory Grouped Reductions (`#'=k`, `(+/'|&/'||/') v@=k`)
 // ---------------------------------------------------------------------------
 
-pub const GroupAggOp = enum(u8) {
-    sum,
-    min,
-    max,
-};
+pub const GroupAggOp = kernels.ReduceOp;
+
+// A null reduction selects the count-after-unique train. Process one indexed
+// vector at a time and reuse the ordinary reduction kernel
+// so float ordering, integer overflow and nulls agree with explicit gathers.
+pub noinline fn tryIndexReduce(vm: *Vm, op: ?GroupAggOp, v: Value, g: Value) KError!?Value {
+    if (vm.max_steps != 0 or !isArray(v)) return null;
+    const h = v.asObj();
+    if (h.rank != 1 or !(h.dtype.isNumeric() or (op == null and h.dtype == .sym))) return null;
+    if (isDict(g)) {
+        const d: *const DictObj = @fieldParentPtr("header", g.asObj());
+        const reduced = try reduceIndices(vm, op, h, d.values) orelse return null;
+        defer vm.heap.release(reduced);
+        return try table_mod.makeDict(vm.heap, d.keys, reduced);
+    }
+    return reduceIndices(vm, op, h, g);
+}
+
+fn reduceIndices(vm: *Vm, op: ?GroupAggOp, h: *const ObjHeader, vals: Value) KError!?Value {
+    if (!isArray(vals) or vals.asObj().rank != 1) return null;
+    const items = array_mod.contiguousSlice(.val, vals.asObj()) orelse return null;
+    var size: usize = 0;
+    for (items) |item| {
+        if (!isArray(item)) return null;
+        const idx = item.asObj();
+        if (idx.rank != 1 or idx.kind != .dense_array or idx.dtype != .i32) return null;
+        size = @max(size, array_mod.arrayLen(idx));
+    }
+    // Leave potential GPU reductions on the normal dispatch path.
+    if (h.dtype == .f32 and size >= 65536) return null;
+    const slen = array_mod.arrayLen(h);
+    const heap = vm.heap;
+    const out = try table_mod.ValListBuilder.init(heap, items.len);
+    var complete = false;
+    defer if (!complete) out.deinit();
+    if (h.dtype == .bit) {
+        if (op != .sum) return null;
+        const words = array_mod.contiguousSlice(.bit, h) orelse return null;
+        for (items, out.slots) |item, *slot| {
+            try vm.checkCancelled();
+            const idx: *const DenseHeader = @fieldParentPtr("header", item.asObj());
+            var count: i64 = 0;
+            for (idx.payloadConst(.i32)) |i| {
+                // Out-of-range bits gather as false under @.
+                if (i >= 0 and i < slen) count += @intFromBool(array_mod.bitGet(words, @intCast(i)));
+            }
+            slot.* = try heap.intValue(count);
+        }
+    } else {
+        const src = array_mod.contiguousBytes(h) orelse return null;
+        const tmp = try heap.allocDense(h.dtype, size, null);
+        defer heap.releaseHeader(&tmp.header);
+        const dst = tmp.rawBytes() + heap_mod.dense_payload_offset;
+        const width: u8 = @intCast(h.dtype.elemBytes());
+        for (items, out.slots) |item, *slot| {
+            try vm.checkCancelled();
+            const idx: *const DenseHeader = @fieldParentPtr("header", item.asObj());
+            const indices = idx.payloadConst(.i32);
+            tmp.len = indices.len;
+            if (!gatherSpanDynamic(width, false, 0, src, slen, false, @ptrCast(indices.ptr), dst, 0, indices.len, false)) return null;
+            slot.* = if (op) |reduce|
+                try kernels.reduceFlat(heap, vm.pool, reduce, &tmp.header)
+            else
+                try cardinality(heap, Value.obj(&tmp.header));
+        }
+    }
+    const result = try out.finishTighten();
+    complete = true;
+    return result;
+}
 
 noinline fn packTightInts(heap: *Heap, vals: []const i64) KError!Value {
     if (vals.len == 0) return array_mod.initDense(heap, .val, 0);
@@ -1375,40 +1650,61 @@ noinline fn groupAggDirectSerial(heap: *Heap, op: GroupAggOp, kh: *const ObjHead
 
     var acc: [4096]i64 = undefined;
     if (op == .sum) @memset(acc[0..span], 0);
-    var v_buf: [kernels.chunk_len]i64 = undefined;
-    const can_overflow = (op == .sum and vh.dtype == .i64);
-    var base: usize = 0;
-    while (base < len) : (base += kernels.chunk_len) {
-        const count = @min(kernels.chunk_len, len - base);
-        loadKeyOffsets(kh, min_v, base, k_buf[0..count]);
-        kernels.loadChunk(i64, vh, base, v_buf[0..count]);
-        for (k_buf[0..count], v_buf[0..count]) |off, vx| {
-            if (op == .sum and !can_overflow) {
-                if (slot_of[off] == 0xffff) {
-                    slot_of[off] = @intCast(n_unique);
-                    order[n_unique] = off;
-                    n_unique += 1;
-                }
-                acc[off] += vx;
-            } else if (slot_of[off] == 0xffff) {
+    if (@import("builtin").mode != .small and len <= std.math.maxInt(i32) and kh.dtype == .i32 and array_mod.contiguousSlice(.i32, vh) != null) {
+        const keys = array_mod.contiguousSlice(.i32, kh).?;
+        const vals = array_mod.contiguousSlice(.i32, vh).?;
+        // Once every slot has appeared, first-seen tracking is finished.
+        var i: usize = 0;
+        while (i < len and n_unique < span) : (i += 1) {
+            const off: u16 = @intCast(@as(i64, keys[i]) - min_v);
+            if (slot_of[off] == 0xffff) {
                 slot_of[off] = @intCast(n_unique);
                 order[n_unique] = off;
-                acc[off] = vx;
                 n_unique += 1;
-            } else {
-                switch (op) {
-                    .sum => {
-                        const s = @addWithOverflow(acc[off], vx);
-                        if (s[1] != 0) return error.Domain;
-                        acc[off] = s[0];
-                    },
-                    .min => acc[off] = @min(acc[off], vx),
-                    .max => acc[off] = @max(acc[off], vx),
+                acc[off] = vals[i];
+            } else acc[off] = try combineGroup(i64, op, acc[off], vals[i]);
+        }
+        switch (op) {
+            inline else => |kind| for (keys[i..], vals[i..]) |key, x| {
+                const off: u16 = @intCast(@as(i64, key) - min_v);
+                acc[off] = combineI32(kind, acc[off], x);
+            },
+        }
+    } else {
+        var v_buf: [kernels.chunk_len]i64 = undefined;
+        const can_overflow = (op == .sum and vh.dtype == .i64);
+        var base: usize = 0;
+        while (base < len) : (base += kernels.chunk_len) {
+            const count = @min(kernels.chunk_len, len - base);
+            loadKeyOffsets(kh, min_v, base, k_buf[0..count]);
+            kernels.loadChunk(i64, vh, base, v_buf[0..count]);
+            for (k_buf[0..count], v_buf[0..count]) |off, vx| {
+                if (op == .sum and !can_overflow) {
+                    if (slot_of[off] == 0xffff) {
+                        slot_of[off] = @intCast(n_unique);
+                        order[n_unique] = off;
+                        n_unique += 1;
+                    }
+                    acc[off] += vx;
+                } else if (slot_of[off] == 0xffff) {
+                    slot_of[off] = @intCast(n_unique);
+                    order[n_unique] = off;
+                    acc[off] = vx;
+                    n_unique += 1;
+                } else {
+                    switch (op) {
+                        .sum => {
+                            const s = @addWithOverflow(acc[off], vx);
+                            if (s[1] != 0) return error.Domain;
+                            acc[off] = s[0];
+                        },
+                        .min => acc[off] = @min(acc[off], vx),
+                        .max => acc[off] = @max(acc[off], vx),
+                    }
                 }
             }
         }
     }
-
     var out_vals: [4096]i64 = undefined;
     for (0..n_unique) |ui| out_vals[ui] = acc[order[ui]];
 
@@ -1599,6 +1895,14 @@ noinline fn buildTypedKeysFromIndices(heap: *Heap, kh: *const ObjHeader, first_i
 
 // A count is a sum of ones. Keep first rows and accumulators on the
 // backing allocator so growth can release old buffers even for many groups.
+inline fn combineGroup(comptime T: type, op: GroupAggOp, a: T, b: T) KError!T {
+    return switch (op) {
+        .sum => if (T == f64) a + b else std.math.add(i64, a, b) catch return error.Domain,
+        .min => @min(a, b),
+        .max => @max(a, b),
+    };
+}
+
 noinline fn groupAggHash(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh: ?*const ObjHeader) KError!?Value {
     if (kh.kind != .dense_array) return null;
     switch (kh.dtype) {
@@ -1644,11 +1948,7 @@ noinline fn groupAggHash(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh: ?*co
                         continue;
                     }
                     const slot = &acc.items[id];
-                    slot.* = switch (op) {
-                        .sum => if (float) slot.* + x else std.math.add(i64, slot.*, x) catch return error.Domain,
-                        .min => @min(slot.*, x),
-                        .max => @max(slot.*, x),
-                    };
+                    slot.* = try combineGroup(T, op, slot.*, x);
                 }
             }
             break :blk if (float) try packFloatResults(vm.heap, vh.?.dtype, acc.items) else try packTightInts(vm.heap, acc.items);
@@ -1727,62 +2027,8 @@ noinline fn finishStrGroupDict(heap: *Heap, keys: []const Value, vals_val: Value
     return Value.obj(&dict.header);
 }
 
-noinline fn finishStrArrayGroupDict(heap: *Heap, sa: *const heap_mod.StringArray, uniq_rows: []const usize, uniq_bytes: usize, vals_val: Value) KError!Value {
-    defer heap.release(vals_val);
-    const keys_sa = try heap.allocStringArray(uniq_rows.len, uniq_bytes);
-    defer heap.releaseHeader(&keys_sa.header);
-    var bpos: usize = 0;
-    keys_sa.offsets[0] = 0;
-    for (uniq_rows, 0..) |ri, ui| {
-        const s = sa.sliceAt(ri);
-        if (s.len > 0) {
-            @memcpy(keys_sa.bytes[bpos .. bpos + s.len], s);
-            bpos += s.len;
-        }
-        keys_sa.offsets[ui + 1] = @intCast(bpos);
-    }
-    const dict = try heap.allocDict(Value.obj(&keys_sa.header), vals_val);
-    return Value.obj(&dict.header);
-}
-
 fn groupCountStrings(vm: *Vm, hdr: *const ObjHeader) KError!?Value {
-    if (hdr.kind == .string_array) {
-        const sa: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
-        if (sa.len == 0) return null;
-        const heap = vm.heap;
-        var scratch_state = std.heap.ArenaAllocator.init(vm.allocator);
-        defer scratch_state.deinit();
-        const alloc = scratch_state.allocator();
-        var map: std.StringHashMapUnmanaged(u32) = .empty;
-        var uniq_rows: std.ArrayListUnmanaged(usize) = .empty;
-        var uniq_bytes: usize = 0;
-        var counts: std.ArrayListUnmanaged(i64) = .empty;
-        var prev_s: []const u8 = &.{};
-        var have_prev = false;
-        var prev_g: u32 = 0;
-        for (0..sa.len) |i| {
-            const s = sa.sliceAt(i);
-            if (have_prev and std.mem.eql(u8, s, prev_s)) {
-                counts.items[prev_g] += 1;
-                continue;
-            }
-            const gop = try map.getOrPut(alloc, s);
-            if (!gop.found_existing) {
-                const g: u32 = @intCast(uniq_rows.items.len);
-                gop.value_ptr.* = g;
-                try uniq_rows.append(alloc, i);
-                uniq_bytes += s.len;
-                try counts.append(alloc, 1);
-                prev_g = g;
-            } else {
-                prev_g = gop.value_ptr.*;
-                counts.items[prev_g] += 1;
-            }
-            prev_s = s;
-            have_prev = true;
-        }
-        return try finishStrArrayGroupDict(heap, sa, uniq_rows.items, uniq_bytes, try packTightInts(heap, counts.items));
-    }
+    if (hdr.kind == .string_array) return try stringGroups(vm.heap, hdr, .count);
     if (hdr.kind != .dense_array or hdr.dtype != .val) return null;
     const d: *const DenseHeader = @fieldParentPtr("header", hdr);
     const items = d.payloadConst(.val);
@@ -1809,7 +2055,8 @@ fn groupCountStrings(vm: *Vm, hdr: *const ObjHeader) KError!?Value {
 }
 
 /// Fused single-pass `#' =k` (grouped count / frequency histogram with O(G) memory).
-pub fn tryGroupedCount(vm: *Vm, k_val: Value) KError!?Value {
+pub fn tryGroupedCount(vm: *Vm, k_val: Value, cache: *TableGroups, keep: bool) KError!?Value {
+    if (isTable(k_val)) return try tableGroupsWithReuse(vm.heap, k_val, .count, cache, keep);
     if (!isArray(k_val)) return null;
     const kh = k_val.asObj();
     if (kh.rank != 1 or array_mod.arrayLen(kh) == 0) return null;
@@ -1872,111 +2119,7 @@ fn groupAggDirect(
 }
 
 noinline fn groupAggStrings(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh: *const ObjHeader) KError!?Value {
-    if (kh.kind == .string_array) {
-        const sa: *const heap_mod.StringArray = @fieldParentPtr("header", kh);
-        const len = sa.len;
-        if (len == 0) return null;
-        const heap = vm.heap;
-        var scratch_state = std.heap.ArenaAllocator.init(vm.allocator);
-        defer scratch_state.deinit();
-        const alloc = scratch_state.allocator();
-        var map: std.StringHashMapUnmanaged(u32) = .empty;
-        var uniq_rows: std.ArrayListUnmanaged(usize) = .empty;
-        var uniq_bytes: usize = 0;
-        var prev_s: []const u8 = &.{};
-        var have_prev = false;
-        var prev_g: u32 = 0;
-
-        if (vh.dtype.isFloat()) {
-            var acc: std.ArrayListUnmanaged(f64) = .empty;
-            const direct_f64 = array_mod.contiguousSlice(.f64, vh);
-            var v_buf: [kernels.chunk_len]f64 = undefined;
-            var base: usize = 0;
-            while (base < len) : (base += kernels.chunk_len) {
-                const count = @min(kernels.chunk_len, len - base);
-                const vals_slice: []const f64 = if (direct_f64) |df| df[base .. base + count] else blk: {
-                    kernels.loadChunk(f64, vh, base, v_buf[0..count]);
-                    break :blk v_buf[0..count];
-                };
-                for (0..count) |j| {
-                    const i = base + j;
-                    const s = sa.sliceAt(i);
-                    const vx = vals_slice[j];
-                    var is_new = false;
-                    var g: u32 = prev_g;
-                    if (!(have_prev and std.mem.eql(u8, s, prev_s))) {
-                        const gop = try map.getOrPut(alloc, s);
-                        if (!gop.found_existing) {
-                            g = @intCast(uniq_rows.items.len);
-                            gop.value_ptr.* = g;
-                            try uniq_rows.append(alloc, i);
-                            uniq_bytes += s.len;
-                            is_new = true;
-                        } else {
-                            g = gop.value_ptr.*;
-                        }
-                        prev_s = s;
-                        prev_g = g;
-                        have_prev = true;
-                    }
-                    if (is_new) {
-                        try acc.append(alloc, vx);
-                    } else {
-                        acc.items[g] = switch (op) {
-                            .sum => acc.items[g] + vx,
-                            .min => @min(acc.items[g], vx),
-                            .max => @max(acc.items[g], vx),
-                        };
-                    }
-                }
-            }
-            return try finishStrArrayGroupDict(heap, sa, uniq_rows.items, uniq_bytes, try packFloatResults(heap, vh.dtype, acc.items));
-        }
-
-        var acc: std.ArrayListUnmanaged(i64) = .empty;
-        var v_buf: [kernels.chunk_len]i64 = undefined;
-        var base: usize = 0;
-        while (base < len) : (base += kernels.chunk_len) {
-            const count = @min(kernels.chunk_len, len - base);
-            kernels.loadChunk(i64, vh, base, v_buf[0..count]);
-            for (0..count) |j| {
-                const i = base + j;
-                const s = sa.sliceAt(i);
-                const vx = v_buf[j];
-                var is_new = false;
-                var g: u32 = prev_g;
-                if (!(have_prev and std.mem.eql(u8, s, prev_s))) {
-                    const gop = try map.getOrPut(alloc, s);
-                    if (!gop.found_existing) {
-                        g = @intCast(uniq_rows.items.len);
-                        gop.value_ptr.* = g;
-                        try uniq_rows.append(alloc, i);
-                        uniq_bytes += s.len;
-                        is_new = true;
-                    } else {
-                        g = gop.value_ptr.*;
-                    }
-                    prev_s = s;
-                    prev_g = g;
-                    have_prev = true;
-                }
-                if (is_new) {
-                    try acc.append(alloc, vx);
-                } else {
-                    switch (op) {
-                        .sum => {
-                            const ov = @addWithOverflow(acc.items[g], vx);
-                            if (ov[1] != 0) return error.Domain;
-                            acc.items[g] = ov[0];
-                        },
-                        .min => acc.items[g] = @min(acc.items[g], vx),
-                        .max => acc.items[g] = @max(acc.items[g], vx),
-                    }
-                }
-            }
-        }
-        return try finishStrArrayGroupDict(heap, sa, uniq_rows.items, uniq_bytes, try packTightInts(heap, acc.items));
-    }
+    if (kh.kind == .string_array) return try stringGroups(vm.heap, kh, .{ .reduce = .{ .op = op, .values = vh } });
     if (kh.kind != .dense_array or kh.dtype != .val) return null;
     const kd: *const DenseHeader = @fieldParentPtr("header", kh);
     const items = kd.payloadConst(.val);
@@ -2043,14 +2186,21 @@ noinline fn groupAggStrings(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh: *
     return try finishStrGroupDict(heap, st.keys.items, try packTightInts(heap, acc.items));
 }
 
-/// Fused single-pass `(+/'|&/'||/') v@=k` with O(G) memory (zero index or gather buffers).
-pub noinline fn tryGroupedAgg(vm: *Vm, op: GroupAggOp, v_val: Value, k_val: Value) KError!?Value {
-    if (!isArray(k_val) or !isArray(v_val)) return null;
-    const kh = k_val.asObj();
+/// Grouped reductions avoid materializing row lists. Tables use one group ID per row.
+pub noinline fn tryGroupedAgg(vm: *Vm, op: GroupAggOp, v_val: Value, k_val: Value, cache: *TableGroups, keep: bool) KError!?Value {
+    if (!isArray(v_val)) return null;
     const vh = v_val.asObj();
-    if (kh.rank != 1 or vh.rank != 1 or !vh.dtype.isNumeric()) return null;
+    if (vh.rank != 1 or !vh.dtype.isNumeric()) return null;
     // Preserve `.bit` boolean min/max result types via normal path
     if (vh.dtype == .bit and op != .sum) return null;
+    if (isTable(k_val)) {
+        const n = table_mod.tableRowCount(@fieldParentPtr("header", k_val.asObj()));
+        if (n == 0 or n != array_mod.arrayLen(vh)) return null;
+        return try tableGroupsWithReuse(vm.heap, k_val, .{ .reduce = .{ .op = op, .values = vh } }, cache, keep);
+    }
+    if (!isArray(k_val)) return null;
+    const kh = k_val.asObj();
+    if (kh.rank != 1) return null;
     const len = array_mod.arrayLen(kh);
     if (len == 0 or len != array_mod.arrayLen(vh)) return null;
 
@@ -2070,12 +2220,34 @@ pub noinline fn tryGroupedAgg(vm: *Vm, op: GroupAggOp, v_val: Value, k_val: Valu
 
 /// O(N) hash / 256-LUT `?x` (unique): preserves first-appearance order.
 fn monadUnique(heap: *Heap, rhs: Value) KError!Value {
+    return uniqueResult(heap, rhs, false);
+}
+
+pub fn cardinality(heap: *Heap, rhs: Value) KError!Value {
+    return uniqueResult(heap, rhs, true);
+}
+
+noinline fn uniqueResult(heap: *Heap, rhs: Value, count_only: bool) KError!Value {
+    const op: GroupOp = if (count_only) .cardinality else .unique;
+    if (isTable(rhs)) return tableGroups(heap, rhs, op);
     if (!isArray(rhs)) return error.Type;
     const hdr = rhs.asObj();
     const len = array_mod.axis0Len(hdr);
 
+    if (hdr.rank == 1 and len != 0) {
+        if (array_mod.contiguousSlice(.bit, hdr)) |words| {
+            const n = kernels.popcountBits(words, len);
+            const distinct: usize = if (n == 0 or n == len) 1 else 2;
+            if (count_only) return Value.inlineInt(@intCast(distinct));
+            const first = array_mod.bitGet(words, 0);
+            const bits = [_]bool{ first, !first };
+            return array_mod.fromBoolSlice(heap, bits[0..distinct]);
+        }
+    }
+
     if (hdr.kind == .range_array) {
         const r: *const heap_mod.RangeArray = @fieldParentPtr("header", hdr);
+        if (count_only) return heap.intValue(if (r.step == 0 and len > 0) 1 else @intCast(len));
         if (r.step != 0 or len <= 1) return heap.retain(rhs);
         return array_mod.initRange(heap, r.start, 0, 1);
     }
@@ -2094,96 +2266,27 @@ fn monadUnique(heap: *Heap, rhs: Value) KError!Value {
             kept[n] = b;
             n += 1;
         }
+        if (count_only) return heap.intValue(@intCast(n));
         const out = try heap.allocDense(hdr.dtype, n, null);
         @memcpy((out.rawBytes() + heap_mod.dense_payload_offset)[0..n], kept[0..n]);
         return Value.obj(&out.header);
     }
 
     // Typed numeric / sym fast path: small-range bitset (zero hashing) or flat open-addressed table (zero Value boxing)
-    switch (hdr.dtype) {
-        inline .i16, .i32, .i64, .f32, .f64, .sym => |dt| {
-            if (hdr.rank == 1) {
-                return uniqueTyped(dt, heap, hdr);
-            }
+    if (hdr.rank == 1) switch (hdr.dtype) {
+        .i16, .i32, .i64, .f32, .f64, .sym => {
+            const dense = try array_mod.ensureDense(heap, hdr);
+            defer heap.releaseHeader(&dense.header);
+            return uniqueTyped(heap, dense, count_only);
         },
         else => {},
-    }
+    };
 
-    if (hdr.kind == .string_array) {
-        const sa: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
-        if (sa.len == 0) {
-            const empty = try heap.allocStringArray(0, 0);
-            return Value.obj(&empty.header);
-        }
-        var smap: std.StringHashMapUnmanaged(void) = .empty;
-        defer smap.deinit(heap.backing);
-        var uniq_rows: std.ArrayListUnmanaged(usize) = .empty;
-        defer uniq_rows.deinit(heap.backing);
-        var uniq_bytes: usize = 0;
-        for (0..sa.len) |i| {
-            const s = sa.sliceAt(i);
-            const gop = try smap.getOrPut(heap.backing, s);
-            if (!gop.found_existing) {
-                try uniq_rows.append(heap.backing, i);
-                uniq_bytes += s.len;
-            }
-        }
-        const out_sa = try heap.allocStringArray(uniq_rows.items.len, uniq_bytes);
-        var bpos: usize = 0;
-        out_sa.offsets[0] = 0;
-        for (uniq_rows.items, 0..) |ri, ui| {
-            const s = sa.sliceAt(ri);
-            if (s.len > 0) {
-                @memcpy(out_sa.bytes[bpos .. bpos + s.len], s);
-                bpos += s.len;
-            }
-            out_sa.offsets[ui + 1] = @intCast(bpos);
-        }
-        return Value.obj(&out_sa.header);
-    }
-
-    var map: std.AutoHashMapUnmanaged(u64, void) = .empty;
-    defer map.deinit(heap.backing);
-    var out_items: std.ArrayListUnmanaged(Value) = .empty;
-    defer {
-        for (out_items.items) |it| heap.release(it);
-        out_items.deinit(heap.backing);
-    }
-
-    for (0..len) |i| {
-        const elem = try array_mod.getAxis0Item(heap, hdr, i);
-        errdefer heap.release(elem);
-        if (canonicalValueKey(elem)) |key_hash| {
-            const gop = try map.getOrPut(heap.backing, key_hash);
-            if (!gop.found_existing) {
-                try out_items.append(heap.backing, elem);
-            } else {
-                heap.release(elem);
-            }
-        } else {
-            var dup = false;
-            for (out_items.items) |prev| {
-                if (try deepMatch(heap, prev, elem)) {
-                    dup = true;
-                    break;
-                }
-            }
-            if (!dup) {
-                try out_items.append(heap.backing, elem);
-            } else {
-                heap.release(elem);
-            }
-        }
-    }
-
-    const out = try array_mod.initDense(heap, .val, out_items.items.len);
-    errdefer heap.release(out);
-    const od: *DenseHeader = @fieldParentPtr("header", out.asObj());
-    for (out_items.items, od.payloadMut(.val)) |it, *dst| dst.* = heap.retain(it);
-    return table_mod.tightenList(heap, out);
+    if (hdr.kind == .string_array) return stringGroups(heap, hdr, op);
+    return groupItems(heap, hdr, op);
 }
 
-noinline fn uniqueHash(heap: *Heap, dense: *DenseHeader) KError!Value {
+noinline fn uniqueHash(heap: *Heap, dense: *DenseHeader, count_only: bool) KError!Value {
     var kept: std.ArrayListUnmanaged(u32) = .empty;
     defer kept.deinit(heap.backing);
     var pos: usize = 0;
@@ -2196,12 +2299,18 @@ noinline fn uniqueHash(heap: *Heap, dense: *DenseHeader) KError!Value {
             const row = small.directRow(pos) orelse break;
             if (row == pos) try kept.append(heap.backing, row);
         }
+        if (pos == dense.len and count_only) return heap.intValue(@intCast(kept.items.len));
         if (pos == dense.len) return buildTypedKeysFromIndices(heap, &dense.header, kept.items);
     }
     const map = try kernels.KeyIndex.init(heap.backing, dense, .rows);
     defer map.deinit(heap.backing);
     // Replay only first occurrences. A long constant prefix is read once.
     for (kept.items) |row| _ = map.firstRow(row);
+    if (count_only) {
+        var n = kept.items.len;
+        for (pos..dense.len) |i| n += @intFromBool(map.firstRow(i) == i);
+        return heap.intValue(@intCast(n));
+    }
     if (pos == kept.items.len) {
         // Keep an implicit identity permutation until the first duplicate.
         while (pos < dense.len and map.firstRow(pos) == pos) : (pos += 1) {}
@@ -2216,38 +2325,54 @@ noinline fn uniqueHash(heap: *Heap, dense: *DenseHeader) KError!Value {
     return buildTypedKeysFromIndices(heap, &dense.header, kept.items);
 }
 
-fn uniqueTyped(comptime dt: DType, heap: *Heap, hdr: *const ObjHeader) KError!Value {
-    const T = dt.ElemType();
-    const dense = try array_mod.ensureDense(heap, @constCast(hdr));
-    defer heap.releaseHeader(&dense.header);
-    const src = dense.payloadConst(dt);
-    const len = src.len;
-    if (len == 0) return array_mod.initDense(heap, dt, 0);
-
-    if (comptime dt != .f32) {
-        if (kernels.CompactKeys.from(src, 65535)) |bins| {
-            var stack_words: [1024]u64 = undefined;
-            const words = stack_words[0 .. (bins.count + 63) >> 6];
-            @memset(words, 0);
-            var out_buf: std.ArrayListUnmanaged(T) = .empty;
-            defer out_buf.deinit(heap.backing);
-            try out_buf.ensureTotalCapacity(heap.backing, @min(len, bins.count));
+fn uniqueTyped(heap: *Heap, dense: *DenseHeader, count_only: bool) KError!Value {
+    const dt = dense.header.dtype;
+    const len = dense.len;
+    if (len == 0) return if (count_only) Value.inlineInt(0) else array_mod.initDense(heap, dt, 0);
+    if (count_only and len <= 8 and (dt == .i32 or dt == .sym)) {
+        const src: []const u32 = if (dt == .sym) dense.payloadConst(.sym) else @ptrCast(dense.payloadConst(.i32));
+        var n: i64 = 0;
+        outer: for (src, 0..) |x, i| {
+            for (src[0..i]) |earlier| if (x == earlier) continue :outer;
+            n += 1;
+        }
+        return Value.inlineInt(n);
+    }
+    const bins = switch (dt) {
+        inline .i16, .i32, .i64, .sym, .f64 => |ty| kernels.CompactKeys.from(dense.payloadConst(ty), 65535),
+        else => null,
+    } orelse return uniqueHash(heap, dense, count_only);
+    var stack_words: [1024]u64 = undefined;
+    const words = stack_words[0 .. (bins.count + 63) >> 6];
+    @memset(words, 0);
+    const width = dt.elemBytes();
+    const kept = try heap.backing.alignedAlloc(u8, .@"8", if (count_only) 0 else width * @min(len, bins.count));
+    defer heap.backing.free(kept);
+    var n: usize = 0;
+    switch (dt) {
+        inline .i16, .i32, .i64, .sym, .f64 => |ty| {
+            const src = dense.payloadConst(ty);
+            const dst: [*]ty.ElemType() = @ptrCast(kept.ptr);
             var start: usize = 0;
-            while (start < len and out_buf.items.len < bins.count) : (start += kernels.chunk_len) {
+            while (start < len and n < bins.count) : (start += kernels.chunk_len) {
                 for (src[start..@min(start + kernels.chunk_len, len)]) |x| {
                     const off = bins.index(x);
                     const w = &words[off >> 6];
                     const bit: u64 = @as(u64, 1) << @intCast(off & 63);
                     if (w.* & bit == 0) {
                         w.* |= bit;
-                        out_buf.appendAssumeCapacity(x);
+                        if (!count_only) dst[n] = x;
+                        n += 1;
                     }
                 }
             }
-            return array_mod.fromSlice(heap, dt, out_buf.items);
-        }
+        },
+        else => unreachable,
     }
-    return uniqueHash(heap, dense);
+    if (count_only) return heap.intValue(@intCast(n));
+    const out = try heap.allocDense(dt, n, null);
+    @memcpy((out.rawBytes() + heap_mod.dense_payload_offset)[0 .. n * width], kept[0 .. n * width]);
+    return Value.obj(&out.header);
 }
 
 fn monadNot(vm: *Vm, rhs: Value) KError!Value {
@@ -2425,7 +2550,7 @@ fn isScalarNull(v: Value) bool {
 fn monadCount(heap: *Heap, rhs: Value) KError!Value {
     if (isDict(rhs)) {
         const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
-        return heap.intValue(@intCast(array_mod.arrayLen(d.keys.asObj())));
+        return heap.intValue(@intCast(array_mod.axis0Len(d.values.asObj())));
     }
     if (isTable(rhs)) {
         const t: *const TableObj = @fieldParentPtr("header", rhs.asObj());
@@ -3401,6 +3526,7 @@ fn kDivMod(m: i64, x: i64) KError!i64 {
 fn dyadConcat(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
     if (isDict(lhs) and isDict(rhs)) {
         const db: *const DictObj = @fieldParentPtr("header", rhs.asObj());
+        if (isTable(db.keys)) return error.Type;
         var acc = heap.retain(lhs);
         errdefer heap.release(acc);
         const blen = array_mod.arrayLen(db.keys.asObj());
@@ -4044,6 +4170,7 @@ fn dyadDropCut(vm: *Vm, lhs: Value, rhs: Value) KError!Value {
     // Delete key(s) from dict: `dict _ key` (e.g. `(`a`b`c!3 4 5)_`b` -> `` `a`c!3 5 ``)
     if (isDict(lhs)) {
         const d: *const DictObj = @fieldParentPtr("header", lhs.asObj());
+        if (isTable(d.keys)) return error.Type;
         const kh = d.keys.asObj();
         const vh = d.values.asObj();
         const len = array_mod.arrayLen(kh);
@@ -4784,15 +4911,32 @@ fn mapCastList(vm: *Vm, lhs: Value, rh: *const ObjHeader) KError!Value {
     return table_mod.tightenList(heap, out);
 }
 
+fn gatherKeys(heap: *Heap, keys: Value, indices: Value) KError!Value {
+    if (isTable(keys)) return table_mod.tableLookup(heap, @fieldParentPtr("header", keys.asObj()), indices);
+    return indexArrayByArray(heap, keys.asObj(), indices.asObj());
+}
+
 fn dyadFind(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
+    if (isTable(lhs)) {
+        if (isTable(rhs)) return join.findRows(heap, lhs, rhs);
+        const row = try table_mod.findRow(heap, @fieldParentPtr("header", lhs.asObj()), rhs);
+        return heap.intValue(if (row) |i| @intCast(i) else value_mod.int_null);
+    }
+    if (isDict(rhs)) {
+        const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
+        const found = try dyadFind(heap, lhs, d.values);
+        defer heap.release(found);
+        return table_mod.makeDict(heap, d.keys, found);
+    }
     // Dict inverse find: `dict ? val` -> key matching `val` (or null key on miss)
     if (isDict(lhs)) {
         const d: *const DictObj = @fieldParentPtr("header", lhs.asObj());
         const idxs = try dyadFind(heap, d.values, rhs);
         defer heap.release(idxs);
         if (isArray(idxs)) {
-            return indexArrayByArray(heap, d.keys.asObj(), idxs.asObj());
+            return gatherKeys(heap, d.keys, idxs);
         }
+        if (isTable(d.keys)) return gatherKeys(heap, d.keys, idxs);
         const i = idxs.asInt();
         if (i < 0 or i == value_mod.int_null or @as(usize, @intCast(i)) >= array_mod.arrayLen(d.keys.asObj())) {
             return table_mod.nullForDType(heap, d.keys.asObj().dtype);
@@ -4980,49 +5124,15 @@ fn dyadFind(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
         }
     }
 
-    // O(N + M) canonical-key hash path for 1D mixed numeric vector lookup (`i32 ? i64`, `f32 ? f64`, etc.)
-    if (lh.rank == 1 and rh.rank == 1 and lh.dtype.isNumeric() and rh.dtype.isNumeric() and llen >= 16 and rlen >= 8) {
-        var map: std.AutoHashMapUnmanaged(u64, usize) = .empty;
-        defer map.deinit(heap.backing);
-        var all_keyed = true;
-        for (0..llen) |i| {
-            const e = try array_mod.getElement(heap, lh, i);
-            defer heap.release(e);
-            if (canonicalValueKey(e)) |k| {
-                const hit = try map.getOrPut(heap.backing, k);
-                if (!hit.found_existing) hit.value_ptr.* = i;
-            } else {
-                all_keyed = false;
-                break;
-            }
-        }
-        if (all_keyed) {
-            for (0..rlen) |qi| {
-                const q = try array_mod.getElement(heap, rh, qi);
-                defer heap.release(q);
-                if (canonicalValueKey(q)) |k| {
-                    dst[qi] = if (map.get(k)) |hit| @intCast(hit) else value_mod.int_null;
-                } else {
-                    dst[qi] = value_mod.int_null;
-                }
-            }
-            return out;
-        }
-    }
-
-    for (0..rlen) |qi| {
+    var scratch = std.heap.ArenaAllocator.init(heap.backing);
+    defer scratch.deinit();
+    var index = try ItemIndex.init(scratch.allocator(), lh);
+    try index.build(heap, null);
+    for (dst, 0..) |*d, qi| {
         const q = try array_mod.getAxis0Item(heap, rh, qi);
         defer heap.release(q);
-        var hit: i64 = value_mod.int_null;
-        for (0..llen) |i| {
-            const e = try array_mod.getAxis0Item(heap, lh, i);
-            defer heap.release(e);
-            if (try deepMatch(heap, e, q)) {
-                hit = @intCast(i);
-                break;
-            }
-        }
-        dst[qi] = hit;
+        const slot = try index.probe(heap, q);
+        d.* = if (slot.* == ItemIndex.empty) value_mod.int_null else index.first[slot.*];
     }
     return out;
 }
@@ -6046,6 +6156,7 @@ noinline fn writeJsonRec(vm: *Vm, out: *std.ArrayListUnmanaged(u8), val: Value) 
             const hdr = val.asObj();
             if (hdr.kind == .dict) {
                 const d: *const DictObj = @fieldParentPtr("header", hdr);
+                if (isTable(d.keys)) return error.Type;
                 const kh = d.keys.asObj();
                 const vh = d.values.asObj();
                 const n = array_mod.arrayLen(kh);
@@ -6339,6 +6450,7 @@ noinline fn liftDyadDictTable(vm: *Vm, verb: VerbKind, lhs: Value, rhs: Value) K
             defer heap.release(nv);
             return table_mod.makeDict(heap, da.keys, nv);
         }
+        if (isTable(da.keys) or isTable(db.keys)) return error.Type;
         const alen = array_mod.arrayLen(da.keys.asObj());
         const blen = array_mod.arrayLen(db.keys.asObj());
         var keys_list: std.ArrayListUnmanaged(Value) = .empty;

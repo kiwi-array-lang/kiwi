@@ -77,10 +77,16 @@ pub const Opcode = enum(u8) {
     make_compose,
     fast_adverb_1,
     fast_dot,
+    fast_classify,
+    fast_cardinality,
     fast_group_count,
     fast_group_sum,
     fast_group_min,
     fast_group_max,
+    fast_index_sum,
+    fast_index_min,
+    fast_index_max,
+    fast_index_distinct,
     fast_topk_asc,
     fast_topk_desc,
     fast_masked_sum,
@@ -88,7 +94,6 @@ pub const Opcode = enum(u8) {
     fast_where_index,
     fast_where_project,
     fast_where_project_sum,
-    fast_masked_gb,
     fast_fused,
     jmp,
     jmp_if_false,
@@ -153,6 +158,7 @@ comptime {
 pub const MoveFlags = struct {
     pub const move_a: u8 = 1 << 0;
     pub const move_b: u8 = 1 << 1;
+    pub const keep_groups: u8 = 1 << 2;
 };
 
 /// Packs a builtin verb + adverb into a single `u8` for `fast_adverb_1` (zero closure alloc).
@@ -650,10 +656,33 @@ const Compiler = struct {
                 const mark = self.next_reg;
                 defer self.freeRegTo(mark);
                 const rhs_reg = try self.allocReg();
+                const inner = self.ast.nodes.items[m.rhs];
+                if (@import("builtin").mode != .small and m.verb == .hash and inner == .monad and inner.monad.verb == .question) {
+                    try self.compileExpr(inner.monad.rhs, rhs_reg);
+                    _ = try self.emit(.{ .op = .fast_cardinality, .dst = dst, .a = rhs_reg, .b = 0 });
+                    return;
+                }
                 try self.compileExpr(m.rhs, rhs_reg);
                 _ = try self.emit(.{ .op = .monad_verb, .dst = dst, .a = rhs_reg, .b = @backingInt(m.verb) });
             },
             .dyad => |d| {
+                // (?x)?x. Only combine two reads of the same plain name.
+                if (d.verb == .question) {
+                    const l = self.ast.nodes.items[d.lhs];
+                    const r = self.ast.nodes.items[d.rhs];
+                    if (l == .monad and l.monad.verb == .question and r == .ident) {
+                        const x = self.ast.nodes.items[l.monad.rhs];
+                        const name = r.ident.slice(self.ast.src);
+                        if (x == .ident and std.mem.indexOfScalar(u8, name, '.') == null and std.mem.eql(u8, x.ident.slice(self.ast.src), name)) {
+                            const mark = self.next_reg;
+                            defer self.freeRegTo(mark);
+                            const reg = try self.allocReg();
+                            try self.compileExpr(d.rhs, reg);
+                            _ = try self.emit(.{ .op = .fast_classify, .dst = dst, .a = reg, .b = 0 });
+                            return;
+                        }
+                    }
+                }
                 if (d.verb == .at) {
                     if (self.matchWhereProject(idx)) |wp| {
                         const mark = self.next_reg;
@@ -845,28 +874,7 @@ const Compiler = struct {
                         _ = try self.emit(.{ .op = .fast_where_index, .dst = dst, .a = x_reg, .b = m_reg });
                         return;
                     }
-                } else if (args.len == 3) {
-                    const callee_node = self.ast.nodes.items[a.callee];
-                    if (callee_node == .ident) {
-                        const cname = callee_node.ident.slice(self.ast.src);
-                        if (std.mem.eql(u8, cname, "gb") and !self.isLexicalVar(cname)) {
-                            if (self.matchIndexedWhere(args[1])) |wm| {
-                                const mark = self.next_reg;
-                                defer self.freeRegTo(mark);
-                                const base = try self.allocReg();
-                                for (0..4) |_| _ = try self.allocReg();
-                                try self.compileExpr(args[2], @intCast(base + 3));
-                                try self.compileExpr(wm.mask, @intCast(base + 4));
-                                try self.compileExpr(wm.arr, @intCast(base + 2));
-                                try self.compileExpr(args[0], @intCast(base + 1));
-                                try self.compileExpr(a.callee, base);
-                                _ = try self.emit(.{ .op = .fast_masked_gb, .dst = dst, .a = base, .b = 0 });
-                                return;
-                            }
-                        }
-                    }
                 }
-
                 if (args.len > 240) return error.Arity;
                 const mark = self.next_reg;
                 defer self.freeRegTo(mark);
@@ -1199,6 +1207,14 @@ const Compiler = struct {
             return null;
         }
 
+        // A composed count after unique, mapped over indexed vectors.
+        if (@import("builtin").mode != .small and inner == .compose and arg == .dyad and arg.dyad.verb == .at) {
+            const f = self.ast.nodes.items[inner.compose.f];
+            const g = self.ast.nodes.items[inner.compose.g];
+            if (f == .verb and f.verb.kind == .hash and g == .verb and g.verb.kind == .question)
+                return .{ .op = .fast_index_distinct, .v_node = arg.dyad.lhs, .k_node = arg.dyad.rhs };
+        }
+
         // `(+/'|&/'||/') v@=k` or `v[=k]`
         if (inner != .adverb_mod or inner.adverb_mod.adverb != .over) return null;
         const base = self.ast.nodes.items[inner.adverb_mod.base];
@@ -1214,6 +1230,19 @@ const Compiler = struct {
             const rhs = self.ast.nodes.items[arg.dyad.rhs];
             if (rhs == .monad and rhs.monad.verb == .eq) {
                 return .{ .op = op, .v_node = arg.dyad.lhs, .k_node = rhs.monad.rhs };
+            }
+            // Only @ uses non-wrapping indexing. Leave bracket calls alone.
+            if (comptime @import("builtin").mode != .small) {
+                const saved = rhs == .ident or (rhs == .monad and rhs.monad.verb == .dot);
+                if (saved and !base.verb.forced_monad) return .{
+                    .op = switch (op) {
+                        .fast_group_sum => .fast_index_sum,
+                        .fast_group_min => .fast_index_min,
+                        else => .fast_index_max,
+                    },
+                    .v_node = arg.dyad.lhs,
+                    .k_node = arg.dyad.rhs,
+                };
             }
         } else if (arg == .apply) {
             const sub_args = self.ast.extraSlice(arg.apply.args_start, arg.apply.args_len);
@@ -1717,11 +1746,25 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
         }
     }
 
+    var next_group = false;
     var live: [256]bool = @splat(false);
     var pc: usize = insts.len;
     while (pc > 0) {
         pc -= 1;
         const inst = insts[pc];
+
+        // Reuse is only possible across straight-line variable transfers.
+        // A hint does not guarantee identity. The runtime verifies that.
+        var keep: u8 = 0;
+        if (comptime @import("builtin").mode != .small) switch (inst.op) {
+            .fast_group_count, .fast_group_sum, .fast_group_min, .fast_group_max => {
+                if (next_group) keep = MoveFlags.keep_groups;
+                next_group = true;
+            },
+            .load_global, .load_upval, .store_global, .move, .load_global_const, .store_global_const => {},
+            else => next_group = false,
+        };
+        if (is_target[pc]) next_group = false;
 
         // Control-flow barrier: conservatively assume all regs may be live on another path.
         if (inst.op == .jmp or inst.op == .jmp_if_false) {
@@ -1736,11 +1779,11 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
 
         var f: u8 = 0;
         switch (inst.op) {
-            .move, .make_adverb, .monad_verb, .fast_adverb_1, .fast_group_count => {
+            .move, .make_adverb, .monad_verb, .fast_adverb_1, .fast_classify, .fast_cardinality, .fast_group_count => {
                 if (!live[inst.a]) f |= MoveFlags.move_a;
                 live[inst.a] = true;
             },
-            .add, .sub, .mul, .div, .min, .max, .less, .more, .equal, .concat, .take, .drop, .cast, .find, .at, .dot, .match, .bang, .caret, .make_left_proj, .make_compose, .fast_dot, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_topk_asc, .fast_topk_desc, .fast_masked_sum, .fast_where_index => {
+            .add, .sub, .mul, .div, .min, .max, .less, .more, .equal, .concat, .take, .drop, .cast, .find, .at, .dot, .match, .bang, .caret, .make_left_proj, .make_compose, .fast_dot, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_index_sum, .fast_index_min, .fast_index_max, .fast_index_distinct, .fast_topk_asc, .fast_topk_desc, .fast_masked_sum, .fast_where_index => {
                 if (inst.a != inst.b) {
                     if (!live[inst.a]) f |= MoveFlags.move_a;
                     if (!live[inst.b]) f |= MoveFlags.move_b;
@@ -1774,12 +1817,9 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
                 live[inst.a + 1] = true;
                 live[inst.a + 2] = true;
             },
-            .fast_masked_gb => {
-                for (0..5) |k| live[inst.a + k] = true;
-            },
             else => {},
         }
-        flags[pc] = f;
+        flags[pc] = f | keep;
 
         if (is_target[pc]) {
             @memset(&live, true);

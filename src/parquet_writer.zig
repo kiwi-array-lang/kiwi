@@ -233,7 +233,24 @@ const Writer = struct {
         }
         var data: []const u8 = raw;
         var encoding: u8 = 0;
-        if (valid >= 32 and (f.kind == 2 or (f.kind == 5 and w.compress != null)) and
+        if ((f.kind == 6 or (f.kind == 5 and valid >= 1024) or f.kind == 10) and valid >= 32 and
+            // A large Arrow dictionary usually indicates a high-cardinality
+            // column. Avoid building a second dictionary just to discard it.
+            (a.dictionary == null or a.dictionary.?.length <= @as(i64, @intCast(@min(valid / 2, 65536)))))
+        {
+            try w.dict.resize(alloc, raw.len + 2 * valid + 24);
+            const dst = w.dict.items;
+            var parts: [2]usize = undefined;
+            const used = pages.dictionary(raw.ptr, raw.len, valid, typ, dst.ptr, dst.len, &parts);
+            if (used != 0) {
+                info.raw = try w.page(dst[0..parts[1]], parts[0], true, 0);
+                info.prefix = w.offset - info.start;
+                data = dst[parts[1]..used];
+                encoding = 8;
+                info.encodings |= 1 << 8;
+            }
+        }
+        if (encoding == 0 and valid >= 32 and (f.kind == 2 or (f.kind == 5 and w.compress != null)) and
             (w.compress == null or pages.diverse(raw[raw.len - 8 * valid ..])))
         {
             try w.dict.resize(alloc, raw.len);
@@ -251,22 +268,6 @@ const Writer = struct {
                 data = dst;
             }
             if (encoding != 0) info.encodings = (1 << 3) | (@as(u32, 1) << @intCast(encoding));
-        } else if ((f.kind == 6 or f.kind == 10) and valid >= 32 and
-            // A large Arrow dictionary usually indicates a high-cardinality
-            // column. Avoid building a second dictionary just to discard it.
-            (a.dictionary == null or a.dictionary.?.length <= @as(i64, @intCast(@min(valid / 2, 65536)))))
-        {
-            try w.dict.resize(alloc, raw.len + 2 * valid + 24);
-            const dst = w.dict.items;
-            var parts: [2]usize = undefined;
-            const used = pages.dictionary(raw.ptr, raw.len, valid, typ, dst.ptr, dst.len, &parts);
-            if (used != 0) {
-                info.raw = try w.page(dst[0..parts[1]], parts[0], true, 0);
-                info.prefix = w.offset - info.start;
-                data = dst[parts[1]..used];
-                encoding = 8;
-                info.encodings |= 1 << 8;
-            }
         }
         info.raw += try w.page(data, n, false, encoding);
         info.length = w.offset - info.start;

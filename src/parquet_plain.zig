@@ -243,46 +243,84 @@ pub fn split(src: []const u8, dst: []u8) void {
     }
 }
 
+// A bounded index avoids hashing byte slices and allocating a map per
+// numeric page. Abandon near-unique samples and long probe chains early.
+fn doubleDictionary(raw: []const u8, ids: []u8, dst: [*]u8) usize {
+    const n = ids.len / 2;
+    var count: usize = 0;
+    // Compare IEEE bits, including the sign of zero. Slot zero means empty.
+    if (raw.len != 8 * n) return 0;
+    var slots: [16384]u16 = @splat(0);
+    const limit = @min(n / 8, slots.len / 2);
+    for (0..n) |i| {
+        if (i == 1024 and count > 7 * i / 8) return 0;
+        const key = std.mem.readInt(u64, raw[8 * i ..][0..8], .little);
+        var slot: usize = @intCast((key *% 0x9e3779b97f4a7c15) >> 50);
+        for (0..32) |_| {
+            if (slots[slot] == 0) {
+                if (count == limit) return 0;
+                std.mem.writeInt(u64, dst[8 * count ..][0..8], key, .little);
+                count += 1;
+                slots[slot] = @intCast(count);
+                break;
+            }
+            if (std.mem.readInt(u64, dst[8 * @as(usize, slots[slot] - 1) ..][0..8], .little) == key) break;
+            slot = (slot + 1) & (slots.len - 1);
+        } else return 0;
+        std.mem.writeInt(u16, ids[2 * i ..][0..2], slots[slot] - 1, .little);
+    }
+    return count;
+}
+
 // Recode the valid values of an already checked PLAIN page. Dictionary entries
 // retain first-use order. The scratch output starts with the dictionary, then
 // the RLE_DICTIONARY data page including the original definition levels.
 pub fn dictionary(raw: [*]const u8, size: usize, n: usize, physical: u32, dst: [*]u8, capacity: usize, info: *[2]usize) usize {
-    if (size < 4 or size > 256 * 1024 * 1024 or n < 32 or n > 1000000 or capacity < size + 2 * n + 24 or (physical != 2 and physical != 6)) return 0;
+    if (size < 4 or size > 256 * 1024 * 1024 or n < 32 or n > 1000000 or capacity < size + 2 * n + 24 or (physical != 2 and physical != 5 and physical != 6)) return 0;
     const levels = 4 + @as(usize, std.mem.readInt(u32, raw[0..4], .little));
     if (levels > size) return 0;
-    const limit: u32 = @intCast(@min(n / 2, 65536));
-    var dict: std.StringHashMapUnmanaged(u16) = .empty;
-    const alloc = std.heap.page_allocator;
-    defer dict.deinit(alloc);
-    dict.ensureTotalCapacity(alloc, limit) catch return 0;
     const ids = dst[size + 24 ..][0 .. 2 * n];
-    var start = levels;
     var used: usize = 0;
-    var previous: []const u8 = &.{};
-    var last: u16 = 0;
-    for (0..n) |i| {
-        if (start + 4 > size) return 0;
-        const len: usize = if (physical == 6) 4 + @as(usize, std.mem.readInt(u32, raw[start..][0..4], .little)) else 8;
-        if (start + len > size) return 0;
-        const key = raw[start..][0..len];
-        const id = if (key.len == previous.len and memcmp(previous.ptr, key.ptr, key.len) == 0) last else dict.get(key) orelse blk: {
-            if (dict.count() == limit) return 0;
-            const index: u16 = @intCast(dict.count());
-            dict.putAssumeCapacity(key, index);
-            @memcpy(dst[used..][0..len], key);
-            used += len;
-            break :blk index;
-        };
-        previous = key;
-        last = id;
-        std.mem.writeInt(u16, ids[2 * i ..][0..2], id, .little);
-        start += len;
+    var count: usize = 0;
+    if (physical == 5) {
+        count = doubleDictionary(raw[levels..size], ids, dst);
+        if (count == 0) return 0;
+        used = 8 * count;
+    } else {
+        const limit: u32 = @intCast(@min(n / 2, 65536));
+        var dict: std.StringHashMapUnmanaged(u16) = .empty;
+        const alloc = std.heap.page_allocator;
+        defer dict.deinit(alloc);
+        dict.ensureTotalCapacity(alloc, limit) catch return 0;
+
+        var start = levels;
+        var previous: []const u8 = &.{};
+        var last: u16 = 0;
+        for (0..n) |i| {
+            if (start + 4 > size) return 0;
+            const len: usize = if (physical == 6) 4 + @as(usize, std.mem.readInt(u32, raw[start..][0..4], .little)) else 8;
+            if (start + len > size) return 0;
+            const key = raw[start..][0..len];
+            const id = if (key.len == previous.len and memcmp(previous.ptr, key.ptr, key.len) == 0) last else dict.get(key) orelse blk: {
+                if (dict.count() == limit) return 0;
+                const index: u16 = @intCast(dict.count());
+                dict.putAssumeCapacity(key, index);
+                @memcpy(dst[used..][0..len], key);
+                used += len;
+                break :blk index;
+            };
+            previous = key;
+            last = id;
+            std.mem.writeInt(u16, ids[2 * i ..][0..2], id, .little);
+            start += len;
+        }
+        if (start != size) return 0;
+        count = dict.count();
     }
-    if (start != size) return 0;
-    info.* = .{ dict.count(), used };
+    info.* = .{ count, used };
     @memcpy(dst[used..][0..levels], raw[0..levels]);
     var pos = used + levels;
-    const width: usize = if (dict.count() <= 256) 1 else 2;
+    const width: usize = if (count <= 256) 1 else 2;
     dst[pos] = @intCast(width * 8);
     pos += 1;
     const groups = (n + 7) / 8;

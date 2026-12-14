@@ -105,6 +105,7 @@ fn classifyKeyDType(dt: DType) KError!KeyClass {
 noinline fn readKeyInt(col: *const DenseHeader, row: usize) i64 {
     return switch (col.header.dtype) {
         .bit => @intFromBool(array_mod.bitGet(col.payloadConst(.bit), row)),
+        .u8 => col.payloadConst(.u8)[row],
         .i8 => col.payloadConst(.i8)[row],
         .i16 => col.payloadConst(.i16)[row],
         .i32 => col.payloadConst(.i32)[row],
@@ -188,88 +189,13 @@ fn rowKeysEqual(
     return true;
 }
 
-const BitRowIter = struct {
-    mw: []const u64,
-    wi: usize,
-    last_wi: usize,
-    end: usize,
-    cur_w: u64,
-
-    inline fn init(mw: []const u64, start: usize, end: usize) BitRowIter {
-        if (start >= end) return .{ .mw = mw, .wi = 1, .last_wi = 0, .end = end, .cur_w = 0 };
-        const wi = start >> 6;
-        const last_wi = (end - 1) >> 6;
-        var w = mw[wi] & ((~@as(u64, 0)) << @intCast(start & 63));
-        if (wi == last_wi and (end & 63) != 0) w &= (@as(u64, 1) << @intCast(end & 63)) - 1;
-        return .{ .mw = mw, .wi = wi, .last_wi = last_wi, .end = end, .cur_w = w };
-    }
-
-    inline fn next(self: *BitRowIter) ?usize {
-        while (self.cur_w == 0) {
-            if (self.wi >= self.last_wi) return null;
-            self.wi += 1;
-            var w = self.mw[self.wi];
-            if (self.wi == self.last_wi and (self.end & 63) != 0) {
-                w &= (@as(u64, 1) << @intCast(self.end & 63)) - 1;
-            }
-            self.cur_w = w;
-        }
-        const w = self.cur_w;
-        self.cur_w = w & (w - 1);
-        return (self.wi << 6) + @ctz(w);
-    }
-};
-
-inline fn forEachActiveRow(
-    mask_words: ?[]const u64,
-    start: usize,
-    end: usize,
-    ctx: anytype,
-    comptime body: anytype,
-) void {
-    if (mask_words) |mw| {
-        if (start >= end) return;
-        var wi = start >> 6;
-        const last_wi = (end - 1) >> 6;
-        while (wi <= last_wi) : (wi += 1) {
-            var w = mw[wi];
-            if (wi == (start >> 6)) w &= (~@as(u64, 0)) << @intCast(start & 63);
-            if (wi == last_wi and (end & 63) != 0) w &= (@as(u64, 1) << @intCast(end & 63)) - 1;
-            const base = wi << 6;
-            while (w != 0) {
-                const r = base + @ctz(w);
-                w &= w - 1;
-                body(ctx, r);
-            }
-        }
-    } else {
-        for (start..end) |r| body(ctx, r);
-    }
-}
-
 const IntKeySpan = struct { min_v: i64, span: usize };
 
 /// Computes `(min_v, span)` if a single integer/sym key column fits in a direct LUT (`span <= max_span`).
-noinline fn singleIntKeySpanMasked(col: *const DenseHeader, nrows: usize, max_span: usize, mask_words: ?[]const u64) ?IntKeySpan {
+noinline fn singleIntKeySpan(col: *const DenseHeader, nrows: usize, max_span: usize) ?IntKeySpan {
     if (nrows == 0) return null;
     const dt = col.header.dtype;
     if (dt != .i8 and dt != .i16 and dt != .i32 and dt != .i64 and dt != .sym) return null;
-    if (mask_words) |mw| {
-        const SpanAcc = struct { col: *const DenseHeader, lo: i64 = std.math.maxInt(i64), hi: i64 = std.math.minInt(i64), any: bool = false };
-        var acc = SpanAcc{ .col = col };
-        forEachActiveRow(mw, 0, nrows, &acc, struct {
-            inline fn step(a: *SpanAcc, r: usize) void {
-                const xi = readKeyInt(a.col, r);
-                if (xi < a.lo) a.lo = xi;
-                if (xi > a.hi) a.hi = xi;
-                a.any = true;
-            }
-        }.step);
-        if (!acc.any) return null;
-        const diff_ov = @subWithOverflow(acc.hi, acc.lo);
-        if (diff_ov[1] != 0 or diff_ov[0] < 0 or @as(u64, @intCast(diff_ov[0])) >= max_span) return null;
-        return .{ .min_v = acc.lo, .span = @intCast(diff_ov[0] + 1) };
-    }
     var lo: i64 = readKeyInt(col, 0);
     var hi: i64 = lo;
     switch (dt) {
@@ -286,10 +212,6 @@ noinline fn singleIntKeySpanMasked(col: *const DenseHeader, nrows: usize, max_sp
     const diff_ov = @subWithOverflow(hi, lo);
     if (diff_ov[1] != 0 or diff_ov[0] < 0 or @as(u64, @intCast(diff_ov[0])) >= max_span) return null;
     return .{ .min_v = lo, .span = @intCast(diff_ov[0] + 1) };
-}
-
-noinline fn singleIntKeySpan(col: *const DenseHeader, nrows: usize, max_span: usize) ?IntKeySpan {
-    return singleIntKeySpanMasked(col, nrows, max_span, null);
 }
 
 inline fn canPack32Key(col: *const DenseHeader) bool {
@@ -776,7 +698,7 @@ fn buildRightHash(
             const cur = tbl[slot].first_row;
             if (cur < 0) {
                 tbl[slot] = .{ .hash = h, .first_row = @intCast(r) };
-                if (has_dups) tail_row[slot] = @intCast(r);
+                if (track_dups and has_dups) tail_row[slot] = @intCast(r);
                 break;
             }
             if (tbl[slot].hash == h and rowKeysEqual(r_keys, r_keys, classes, @intCast(cur), r)) {
@@ -2127,12 +2049,9 @@ const WindowAggKind = enum(u8) {
     max,
     avg,
     count,
-    count_unique,
     first,
     last,
     wavg,
-    argmax,
-    argmin,
     list,
     custom,
 };
@@ -2143,7 +2062,6 @@ const WindowAggSpec = struct {
     fn_val: Value,
     col_indices: [4]usize,
     n_cols: u8,
-    mask_col: ?usize = null,
 };
 
 fn classifyAggSym(name: []const u8) ?WindowAggKind {
@@ -2155,8 +2073,6 @@ fn classifyAggSym(name: []const u8) ?WindowAggKind {
     if (std.mem.eql(u8, name, "first")) return .first;
     if (std.mem.eql(u8, name, "last")) return .last;
     if (std.mem.eql(u8, name, "wavg")) return .wavg;
-    if (std.mem.eql(u8, name, "argmax")) return .argmax;
-    if (std.mem.eql(u8, name, "argmin")) return .argmin;
     if (std.mem.eql(u8, name, "list")) return .list;
     return null;
 }
@@ -2173,7 +2089,7 @@ fn simpleVerb(val: Value) ?value_mod.BuiltinId {
 
 // Recognize the actual train, including a stored value or forced monads.
 // Other compositions retain their ordinary callable semantics.
-fn isCountUnique(val: Value) bool {
+pub fn isCountUnique(val: Value) bool {
     if (val.tag() != .closure) return false;
     const cl: *const heap_mod.ClosureObj = @fieldParentPtr("header", val.asHeapHeader());
     if (cl.payload != .composition) return false;
@@ -2812,7 +2728,6 @@ noinline fn parseWindowAggSpec(
     session: *Session,
     right: *const TableView,
     entry: Value,
-    grouped: bool,
 ) KError!WindowAggSpec {
     const heap = &session.heap;
     if (!table_mod.isArray(entry)) return error.Type;
@@ -2841,7 +2756,7 @@ noinline fn parseWindowAggSpec(
             fn_idx = 1;
         } else if (raw_vals[1].isSym() and classifyAggSym(session.symbols.nameOf(raw_vals[1].asSym())) != null) {
             const k0 = classifyAggSym(session.symbols.nameOf(raw_vals[0].asSym()));
-            const first_is_2arg = (k0 == .wavg or k0 == .argmax or k0 == .argmin) and right.findCol(raw_vals[1].asSym()) != null;
+            const first_is_2arg = k0 == .wavg and right.findCol(raw_vals[1].asSym()) != null;
             if (!first_is_2arg) {
                 out_sym = raw_vals[0].asSym();
                 fn_idx = 1;
@@ -2850,22 +2765,15 @@ noinline fn parseWindowAggSpec(
     }
 
     const fn_val = raw_vals[fn_idx];
-    const kind: WindowAggKind = if (grouped and isCountUnique(fn_val)) .count_unique else if (fn_val.isSym())
+    const kind: WindowAggKind = if (fn_val.isSym())
         classifyAggSym(session.symbols.nameOf(fn_val.asSym())) orelse return error.Domain
     else
         classifyAggCallable(fn_val) orelse return error.Type;
 
     const col_slice = raw_vals[fn_idx + 1 .. len];
     if (col_slice.len == 0 or col_slice.len > 4) return error.Domain;
-    const is_two_col = (kind == .wavg or kind == .argmax or kind == .argmin);
-    const inputs: usize = if (is_two_col) 2 else 1;
-    // The mask follows all native operands. Never consume a value or
-    // weight as a predicate, or change the arity of window callbacks.
-    const masked = grouped and col_slice.len == inputs + 1 and switch (kind) {
-        .count, .count_unique, .sum, .min, .max, .avg, .wavg => true,
-        else => false,
-    };
-    if (!masked and kind != .custom and col_slice.len != inputs) return error.Arity;
+    const inputs: usize = if (kind == .wavg) 2 else 1;
+    if (kind != .custom and col_slice.len != inputs) return error.Arity;
 
     var col_indices: [4]usize = .{ 0, 0, 0, 0 };
     var last_col_sym: u32 = 0;
@@ -2877,7 +2785,7 @@ noinline fn parseWindowAggSpec(
             break :blk session.symbols.lookup(sd.payloadConst(.u8)) orelse return error.Domain;
         } else return error.Type;
         col_indices[ci] = right.findCol(sid) orelse return error.Domain;
-        if (!masked or ci < inputs) last_col_sym = sid;
+        last_col_sym = sid;
     }
 
     return .{
@@ -2885,8 +2793,7 @@ noinline fn parseWindowAggSpec(
         .kind = kind,
         .fn_val = fn_val,
         .col_indices = col_indices,
-        .n_cols = @intCast(col_slice.len - @intFromBool(masked)),
-        .mask_col = if (masked) col_indices[inputs] else null,
+        .n_cols = @intCast(col_slice.len),
     };
 }
 
@@ -3256,7 +3163,6 @@ noinline fn evalSingleWindowAgg(
     const heap = &session.heap;
     const pool = session.vm.pool;
     switch (agg.kind) {
-        .count_unique => return error.Domain,
         .count => {
             const out = try heap.allocDense(.i64, left_nrows, null);
             const dst = out.payloadMut(.i64);
@@ -3420,7 +3326,6 @@ noinline fn evalSingleWindowAgg(
             }
             return Value.obj(&out.header);
         },
-        .argmax, .argmin => return error.Unsupported,
         .list, .custom => {
             var perm_cols: [4]*ObjHeader = undefined;
             var perm_owned: [4]bool = .{ false, false, false, false };
@@ -3508,7 +3413,7 @@ noinline fn evalWindowJoinInner(
 
     const aggs = try arena.alloc(WindowAggSpec, raw_aggs.len);
     for (raw_aggs, 0..) |rv, ai| {
-        aggs[ai] = try parseWindowAggSpec(session, right, rv, false);
+        aggs[ai] = try parseWindowAggSpec(session, right, rv);
     }
 
     const wb = try parseWindowBounds(arena, heap, w_val, lt_col, rt_col, left.nrows, right.nrows);
@@ -3648,7 +3553,7 @@ noinline fn evalWindowJoinInner(
 }
 
 // ---------------------------------------------------------------------------
-// Multi-Agg Table Group-By (`gb[keys; tbl; aggs]`) — Single-Pass GID + Parallel Aggs
+// Stable row classification for tables
 // ---------------------------------------------------------------------------
 
 noinline fn rehashGroupTable(
@@ -3706,300 +3611,190 @@ noinline fn insertGroupHash(
     }
 }
 
-noinline fn assignLutParallelOrSerial(
+inline fn keyOffset(c: *const DenseHeader, raw: ?[]const u32, low: i64, i: usize) usize {
+    // The checked span fits in u32 even when signed keys cross zero.
+    if (raw) |keys| return keys[i] -% @as(u32, @truncate(@as(u64, @bitCast(low))));
+    return @intCast(readKeyInt(c, i) - low);
+}
+
+noinline fn assignLut(
     arena: std.mem.Allocator,
-    pool: ?*MorselPool,
     k_cols: []const *DenseHeader,
     min0: i64,
     min1: i64,
     span1: usize,
     total_span: usize,
-    nrows: usize,
-    mask_words: ?[]const u64,
     gids: []u32,
 ) KError![]i32 {
-    const is_2k = (k_cols.len == 2);
+    const is_2k = k_cols.len == 2 and span1 != 1;
     const c0 = k_cols[0];
     const c1 = if (is_2k) k_cols[1] else c0;
-
-    if (canParallel(pool, nrows) and total_span <= 65_536) {
-        const nw: usize = 8;
-        const w_first = try arena.alloc(i32, nw * total_span);
-        @memset(w_first, std.math.maxInt(i32));
-        const Ctx = struct {
-            is_2k: bool,
-            c0: *const DenseHeader,
-            c1: *const DenseHeader,
-            m0: i64,
-            m1: i64,
-            s1: usize,
-            ts: usize,
-            mw: ?[]const u64,
-            gids: []u32,
-            wf: []i32,
-        };
-        const w = struct {
-            fn run(c: Ctx, wi: usize, r: morsel_mod.Range) void {
-                const mf = c.wf[wi * c.ts .. (wi + 1) * c.ts];
-                if (c.mw == null and !c.is_2k and (c.c0.header.dtype == .i32 or c.c0.header.dtype == .sym)) {
-                    const is_i32 = (c.c0.header.dtype == .i32);
-                    const raw = keyBits32(c.c0);
-                    for (r.start..r.end) |i| {
-                        const kv: i64 = if (is_i32) @as(i32, @bitCast(raw[i])) else raw[i];
-                        const off: usize = @intCast(kv - c.m0);
-                        c.gids[i] = @intCast(off);
-                        const ii: i32 = @intCast(i);
-                        if (ii < mf[off]) mf[off] = ii;
-                    }
-                    return;
-                }
-                if (c.mw == null and c.is_2k and c.c0.header.dtype == .i32 and c.c1.header.dtype == .i32) {
-                    const r0 = c.c0.payloadConst(.i32);
-                    const r1 = c.c1.payloadConst(.i32);
-                    for (r.start..r.end) |i| {
-                        const off: usize = @as(usize, @intCast(@as(i64, r0[i]) - c.m0)) * c.s1 + @as(usize, @intCast(@as(i64, r1[i]) - c.m1));
-                        c.gids[i] = @intCast(off);
-                        const ii: i32 = @intCast(i);
-                        if (ii < mf[off]) mf[off] = ii;
-                    }
-                    return;
-                }
-                const Sub = struct { c: Ctx, mf: []i32 };
-                forEachActiveRow(c.mw, r.start, r.end, Sub{ .c = c, .mf = mf }, struct {
-                    inline fn step(s: Sub, i: usize) void {
-                        const off: usize = if (!s.c.is_2k)
-                            @intCast(readKeyInt(s.c.c0, i) - s.c.m0)
-                        else
-                            @as(usize, @intCast(readKeyInt(s.c.c0, i) - s.c.m0)) * s.c.s1 + @as(usize, @intCast(readKeyInt(s.c.c1, i) - s.c.m1));
-                        s.c.gids[i] = @intCast(off);
-                        const ii: i32 = @intCast(i);
-                        if (ii < s.mf[off]) s.mf[off] = ii;
-                    }
-                }.step);
-            }
-        }.run;
-        const used = pool.?.run(nrows, 65_536, nw, Ctx{
-            .is_2k = is_2k,
-            .c0 = c0,
-            .c1 = c1,
-            .m0 = min0,
-            .m1 = min1,
-            .s1 = span1,
-            .ts = total_span,
-            .mw = mask_words,
-            .gids = gids,
-            .wf = w_first,
-        }, w);
-
-        const f0 = w_first[0..total_span];
-        for (1..used) |wi| {
-            const fw = w_first[wi * total_span .. (wi + 1) * total_span];
-            for (0..total_span) |off| {
-                if (fw[off] < f0[off]) f0[off] = fw[off];
-            }
-        }
-        // Collect active `(first_row << 16) | off` pairs and sort ascending by `first_row` to preserve exact K first-appearance order!
-        var pairs = try arena.alloc(u64, total_span);
-        var ng: usize = 0;
-        for (f0, 0..) |fr, off| {
-            if (fr != std.math.maxInt(i32)) {
-                pairs[ng] = (@as(u64, @as(u32, @intCast(fr))) << 32) | @as(u64, off);
-                ng += 1;
-            }
-        }
-        // Compact Ciura-gap Shell sort on `pairs[0..ng]` (~180 bytes of code vs ~28 KB `std.sort.pdq`!)
-        {
-            const gaps = [_]usize{ 16945, 7531, 3347, 1750, 701, 301, 132, 57, 23, 10, 4, 1 };
-            for (gaps) |gap| {
-                if (gap >= ng) continue;
-                var i = gap;
-                while (i < ng) : (i += 1) {
-                    const tmp = pairs[i];
-                    var j = i;
-                    while (j >= gap and pairs[j - gap] > tmp) : (j -= gap) {
-                        pairs[j] = pairs[j - gap];
-                    }
-                    pairs[j] = tmp;
-                }
-            }
-        }
-        const lut = try arena.alloc(u32, total_span);
-        const rep_rows = try arena.alloc(i32, ng);
-        for (pairs[0..ng], 0..) |p, g| {
-            const fr: i32 = @intCast(p >> 32);
-            const off: usize = @intCast(p & 0xffff_ffff);
-            lut[off] = @intCast(g);
-            rep_rows[g] = fr;
-        }
-        const MapCtx = struct { gids: []u32, lut: []const u32, mw: ?[]const u64 };
-        const map_w = struct {
-            fn run(mc: MapCtx, _: usize, r: morsel_mod.Range) void {
-                if (mc.mw) |mw| {
-                    forEachActiveRow(mw, r.start, r.end, mc, struct {
-                        inline fn step(m: MapCtx, idx: usize) void {
-                            m.gids[idx] = m.lut[m.gids[idx]];
-                        }
-                    }.step);
-                } else {
-                    for (mc.gids[r.start..r.end]) |*slot| slot.* = mc.lut[slot.*];
-                }
-            }
-        }.run;
-        _ = pool.?.run(nrows, 131_072, nw, MapCtx{ .gids = gids, .lut = lut, .mw = mask_words }, map_w);
-        return rep_rows;
-    }
 
     const lut = try arena.alloc(i32, total_span);
     @memset(lut, -1);
     const rep_buf = try arena.alloc(i32, total_span);
     var ng: usize = 0;
-    const SerCtx = struct {
-        is_2k: bool,
-        c0: *const DenseHeader,
-        c1: *const DenseHeader,
-        min0: i64,
-        min1: i64,
-        span1: usize,
-        lut: []i32,
-        rep_buf: []i32,
-        ng: *usize,
-        gids: []u32,
-    };
-    forEachActiveRow(mask_words, 0, nrows, SerCtx{
-        .is_2k = is_2k,
-        .c0 = c0,
-        .c1 = c1,
-        .min0 = min0,
-        .min1 = min1,
-        .span1 = span1,
-        .lut = lut,
-        .rep_buf = rep_buf,
-        .ng = &ng,
-        .gids = gids,
-    }, struct {
-        inline fn step(sc: SerCtx, i: usize) void {
-            const off: usize = if (!sc.is_2k)
-                @intCast(readKeyInt(sc.c0, i) - sc.min0)
-            else
-                @as(usize, @intCast(readKeyInt(sc.c0, i) - sc.min0)) * sc.span1 + @as(usize, @intCast(readKeyInt(sc.c1, i) - sc.min1));
-            var g = sc.lut[off];
-            if (g < 0) {
-                g = @intCast(sc.ng.*);
-                sc.lut[off] = g;
-                sc.rep_buf[sc.ng.*] = @intCast(i);
-                sc.ng.* += 1;
-            }
-            sc.gids[i] = @intCast(g);
+    const raw0 = if (c0.header.dtype == .i32 or c0.header.dtype == .sym) keyBits32(c0) else null;
+    const raw1 = if (c1.header.dtype == .i32 or c1.header.dtype == .sym) keyBits32(c1) else null;
+    for (gids, 0..) |*id, i| {
+        const x = keyOffset(c0, raw0, min0, i);
+        const off = if (is_2k) x * span1 + keyOffset(c1, raw1, min1, i) else x;
+        if (lut[off] < 0) {
+            lut[off] = @intCast(ng);
+            rep_buf[ng] = @intCast(i);
+            ng += 1;
         }
-    }.step);
+        id.* = @intCast(lut[off]);
+    }
     return rep_buf[0..ng];
+}
+
+// Two bit-packed columns or one precomputed mixed-radix offset per row.
+noinline fn assignPacked(arena: std.mem.Allocator, cols: []const *ObjHeader, gids: []u32) KError![]i32 {
+    const nrows = gids.len;
+    const compact = cols.len > 2;
+    const kd0 = asDense(cols[0]);
+    const kd1 = asDense(cols[1]);
+    var rep_list: std.ArrayListUnmanaged(i32) = .empty;
+    var p_cap: usize = 64;
+    const est = @min(nrows * 2, 1 << 20);
+    while (p_cap < est) p_cap <<= 1;
+    var ptbl = try arena.alloc(PackedKeyEntry, p_cap);
+    for (ptbl) |*e| e.* = .{ .key = 0, .val = -1 };
+    const both_32 = !compact and (kd0.header.dtype == .i32 or kd0.header.dtype == .sym) and
+        (kd1.header.dtype == .i32 or kd1.header.dtype == .sym);
+    const s0: []const u32 = if (both_32) keyBits32(kd0) else &[_]u32{};
+    const s1: []const u32 = if (both_32) keyBits32(kd1) else &[_]u32{};
+    for (0..nrows) |i| {
+        if (rep_list.items.len * 2 >= ptbl.len) {
+            const new_cap = ptbl.len * 2;
+            const new_tbl = try arena.alloc(PackedKeyEntry, new_cap);
+            for (new_tbl) |*e| e.* = .{ .key = 0, .val = -1 };
+            const nmask = new_cap - 1;
+            for (ptbl) |e| {
+                if (e.val >= 0) {
+                    var ns = @as(usize, @truncate(hashU64(e.key))) & nmask;
+                    while (new_tbl[ns].val >= 0) ns = (ns + 1) & nmask;
+                    new_tbl[ns] = e;
+                }
+            }
+            ptbl = new_tbl;
+        }
+        const pk: u64 = if (compact) gids[i] else if (both_32) ((@as(u64, s0[i]) << 32) | @as(u64, s1[i])) else pack2KeysAt(kd0, kd1, i);
+        const mask = ptbl.len - 1;
+        var slot = @as(usize, @truncate(hashU64(pk))) & mask;
+        while (true) {
+            const e = ptbl[slot];
+            if (e.val < 0) {
+                const g: i32 = @intCast(rep_list.items.len);
+                ptbl[slot] = .{ .key = pk, .val = g };
+                try rep_list.append(arena, @intCast(i));
+                gids[i] = @intCast(g);
+                break;
+            }
+            if (e.key == pk) {
+                gids[i] = @intCast(e.val);
+                break;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+    return rep_list.items;
+}
+
+// Accumulate mixed-radix offsets in the ID buffer itself. A failed
+// range check leaves no state for the generic classifier to consume.
+noinline fn boundedRowIds(arena: std.mem.Allocator, cols: []const *ObjHeader, classes: []const KeyClass, ids: []u32) KError!?[]i32 {
+    const limit = std.math.maxInt(u32);
+    var slots: usize = 1;
+    const spans = try arena.alloc(IntKeySpan, cols.len);
+    for (cols, classes, spans) |col, class, *sp| {
+        if (class != .int_like and class != .sym) return null;
+        const dense = asDense(col);
+        sp.* = singleIntKeySpan(dense, ids.len, limit / slots) orelse return null;
+        slots *= sp.span;
+    }
+    @memset(ids, 0);
+    for (cols, spans) |col, sp| {
+        if (sp.span == 1) continue;
+        const dense = asDense(col);
+        const radix: u32 = @intCast(sp.span);
+        switch (col.dtype) {
+            inline .i8, .i16, .i32, .i64, .sym => |dt| {
+                for (ids, dense.payloadConst(dt)[0..ids.len]) |*id, x| {
+                    id.* = id.* * radix + @as(u32, @intCast(@as(i64, x) - sp.min_v));
+                }
+            },
+            else => unreachable,
+        }
+    }
+    if (slots > std.math.clamp(ids.len, 65_536, 1 << 20))
+        return try assignPacked(arena, cols, ids);
+    const lut = try arena.alloc(u32, slots);
+    @memset(lut, std.math.maxInt(u32));
+    const reps = try arena.alloc(i32, @min(slots, ids.len));
+    var used: u32 = 0;
+    for (ids, 0..) |*id, i| {
+        const slot = &lut[id.*];
+        if (slot.* == std.math.maxInt(u32)) {
+            slot.* = used;
+            reps[used] = @intCast(i);
+            used += 1;
+        }
+        id.* = slot.*;
+    }
+    return reps[0..used];
 }
 
 noinline fn assignGroupIds(
     arena: std.mem.Allocator,
-    pool: ?*MorselPool,
+    id_allocator: std.mem.Allocator,
     k_cols: []const *ObjHeader,
     classes: []const KeyClass,
     nrows: usize,
-    mask_words: ?[]const u64,
 ) KError!struct {
     gids: []u32,
     rep_rows: []i32,
 } {
-    const gids = try arena.alloc(u32, nrows);
+    const gids = try id_allocator.alloc(u32, nrows);
+    errdefer id_allocator.free(gids);
     var rep_list: std.ArrayListUnmanaged(i32) = .empty;
     if (nrows == 0) return .{ .gids = gids, .rep_rows = &.{} };
-
-    // Global ungrouped aggregation (`keys = ()`)
-    if (k_cols.len == 0) {
-        @memset(gids, 0);
-        var first_r: i32 = 0;
-        if (mask_words) |mw| {
-            var it = BitRowIter.init(mw, 0, nrows);
-            if (it.next()) |r0| first_r = @intCast(r0) else return .{ .gids = gids, .rep_rows = &.{} };
-        }
-        try rep_list.append(arena, first_r);
-        return .{ .gids = gids, .rep_rows = rep_list.items };
-    }
 
     // Symbols from other columns can interleave with a compact key set.
     // Allow two slots per input row for symbols, still capped at 1M slots.
     if (k_cols.len == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
         const kd0 = @constCast(asDense(k_cols[0]));
         const limit = std.math.clamp(if (classes[0] == .sym) nrows *| 2 else nrows, 65_536, 1 << 20);
-        if (singleIntKeySpanMasked(kd0, nrows, limit, mask_words)) |sp| {
+        if (singleIntKeySpan(kd0, nrows, limit)) |sp| {
             const kd_arr = [_]*DenseHeader{kd0};
-            const reps = try assignLutParallelOrSerial(arena, pool, &kd_arr, sp.min_v, 0, 1, sp.span, nrows, mask_words, gids);
+            const reps = try assignLut(arena, &kd_arr, sp.min_v, 0, 1, sp.span, gids);
             return .{ .gids = gids, .rep_rows = reps };
         }
     }
 
-    // Fast Path 1b: 2-column integer/sym key fitting in 2D direct LUT (`span0 * span1 <= 65_536`, parallelized!)
-    // OR 64-bit inline packed-key hash table (zero `readKeyInt`/`rowKeysEqual` overhead!)
+    if (@import("builtin").mode != .small and k_cols.len > 2) {
+        if (try boundedRowIds(arena, k_cols, classes, gids)) |reps|
+            return .{ .gids = gids, .rep_rows = reps };
+    }
+
+    // Bound the two-key grid by the same budget as a single integer key.
     if (k_cols.len == 2 and (classes[0] == .int_like or classes[0] == .sym) and (classes[1] == .int_like or classes[1] == .sym)) {
         const kd0 = @constCast(asDense(k_cols[0]));
         const kd1 = @constCast(asDense(k_cols[1]));
-        if (singleIntKeySpanMasked(kd0, nrows, 65_536, mask_words)) |sp0| {
-            if (singleIntKeySpanMasked(kd1, nrows, 65_536 / @max(sp0.span, 1), mask_words)) |sp1| {
+        const limit = std.math.clamp(nrows, 65_536, 1 << 20);
+        if (singleIntKeySpan(kd0, nrows, limit)) |sp0| {
+            if (singleIntKeySpan(kd1, nrows, limit / @max(sp0.span, 1))) |sp1| {
                 const prod = sp0.span *| sp1.span;
-                if (prod > 0 and prod <= 65_536) {
+                if (prod > 0 and prod <= limit) {
                     const kd_arr = [_]*DenseHeader{ kd0, kd1 };
-                    const reps = try assignLutParallelOrSerial(arena, pool, &kd_arr, sp0.min_v, sp1.min_v, sp1.span, prod, nrows, mask_words, gids);
+                    const reps = try assignLut(arena, &kd_arr, sp0.min_v, sp1.min_v, sp1.span, prod, gids);
                     return .{ .gids = gids, .rep_rows = reps };
                 }
             }
         }
         if (canPack32Key(kd0) and canPack32Key(kd1)) {
-            var p_cap: usize = 64;
-            const est = @min(nrows * 2, 1 << 20);
-            while (p_cap < est) p_cap <<= 1;
-            var ptbl = try arena.alloc(PackedKeyEntry, p_cap);
-            for (ptbl) |*e| e.* = .{ .key = 0, .val = -1 };
-            const both_32 = (kd0.header.dtype == .i32 or kd0.header.dtype == .sym) and
-                (kd1.header.dtype == .i32 or kd1.header.dtype == .sym);
-            const s0: []const u32 = if (both_32) keyBits32(kd0) else &[_]u32{};
-            const s1: []const u32 = if (both_32) keyBits32(kd1) else &[_]u32{};
-            var it = if (mask_words) |mw| BitRowIter.init(mw, 0, nrows) else undefined;
-            var plain_i: usize = 0;
-            while (if (mask_words != null) it.next() else if (plain_i < nrows) blk: {
-                const cur = plain_i;
-                plain_i += 1;
-                break :blk cur;
-            } else null) |i| {
-                if (rep_list.items.len * 2 >= ptbl.len) {
-                    const new_cap = ptbl.len * 2;
-                    const new_tbl = try arena.alloc(PackedKeyEntry, new_cap);
-                    for (new_tbl) |*e| e.* = .{ .key = 0, .val = -1 };
-                    const nmask = new_cap - 1;
-                    for (ptbl) |e| {
-                        if (e.val >= 0) {
-                            var ns = @as(usize, @truncate(hashU64(e.key))) & nmask;
-                            while (new_tbl[ns].val >= 0) ns = (ns + 1) & nmask;
-                            new_tbl[ns] = e;
-                        }
-                    }
-                    ptbl = new_tbl;
-                }
-                const pk: u64 = if (both_32) ((@as(u64, s0[i]) << 32) | @as(u64, s1[i])) else pack2KeysAt(kd0, kd1, i);
-                const mask = ptbl.len - 1;
-                var slot = @as(usize, @truncate(hashU64(pk))) & mask;
-                while (true) {
-                    const e = ptbl[slot];
-                    if (e.val < 0) {
-                        const g: i32 = @intCast(rep_list.items.len);
-                        ptbl[slot] = .{ .key = pk, .val = g };
-                        try rep_list.append(arena, @intCast(i));
-                        gids[i] = @intCast(g);
-                        break;
-                    }
-                    if (e.key == pk) {
-                        gids[i] = @intCast(e.val);
-                        break;
-                    }
-                    slot = (slot + 1) & mask;
-                }
-            }
-            return .{ .gids = gids, .rep_rows = rep_list.items };
+            return .{ .gids = gids, .rep_rows = try assignPacked(arena, k_cols, gids) };
         }
     }
 
@@ -4016,13 +3811,7 @@ noinline fn assignGroupIds(
         var prev_s: []const u8 = &.{};
         var have_prev = false;
         var prev_gid: u32 = 0;
-        var it = if (mask_words) |mw| BitRowIter.init(mw, 0, nrows) else undefined;
-        var plain_i: usize = 0;
-        while (if (mask_words != null) it.next() else if (plain_i < nrows) blk: {
-            const cur = plain_i;
-            plain_i += 1;
-            break :blk cur;
-        } else null) |i| {
+        for (0..nrows) |i| {
             const s = sa.sliceAt(i);
             if (have_prev and std.mem.eql(u8, s, prev_s)) {
                 gids[i] = prev_gid;
@@ -4067,13 +3856,7 @@ noinline fn assignGroupIds(
             var prev_raw: u64 = 0;
             var prev_gid: u32 = 0;
             const str_items = asDense(k_cols[0]).payloadConst(.val)[0..nrows];
-            var it = if (mask_words) |mw| BitRowIter.init(mw, 0, nrows) else undefined;
-            var plain_i: usize = 0;
-            while (if (mask_words != null) it.next() else if (plain_i < nrows) blk: {
-                const cur = plain_i;
-                plain_i += 1;
-                break :blk cur;
-            } else null) |i| {
+            for (0..nrows) |i| {
                 const raw = str_items[i].raw;
                 if (raw == prev_raw) {
                     gids[i] = prev_gid;
@@ -4099,918 +3882,10 @@ noinline fn assignGroupIds(
     }
 
     // General Path 3: flat open-addressing hash table (multi-key, wide int, float, Wasm string)
-    if (mask_words) |mw| {
-        var it = BitRowIter.init(mw, 0, nrows);
-        while (it.next()) |i| {
-            gids[i] = try insertGroupHash(arena, k_cols, classes, i, &ht_tbl, &ht_gid, &rep_list);
-        }
-    } else {
-        for (0..nrows) |i| {
-            gids[i] = try insertGroupHash(arena, k_cols, classes, i, &ht_tbl, &ht_gid, &rep_list);
-        }
+    for (0..nrows) |i| {
+        gids[i] = try insertGroupHash(arena, k_cols, classes, i, &ht_tbl, &ht_gid, &rep_list);
     }
     return .{ .gids = gids, .rep_rows = rep_list.items };
-}
-
-noinline fn gbArgExtremeRange(
-    col: *const DenseHeader,
-    gs: []const u32,
-    mw: ?[]const u64,
-    is_mx: bool,
-    start: usize,
-    end: usize,
-    bv: []f64,
-    br: []i32,
-) void {
-    const is_f64 = (col.header.dtype == .f64);
-    const f64s = if (is_f64) col.payloadConst(.f64) else &[_]f64{};
-    if (mw == null) {
-        for (start..end) |i| {
-            const x = if (is_f64) f64s[i] else readAsF64(col, i);
-            if (x != x) continue;
-            const g = gs[i];
-            const cur_r = br[g];
-            if (cur_r < 0 or (if (is_mx) (x > bv[g]) else (x < bv[g]))) {
-                bv[g] = x;
-                br[g] = @intCast(i);
-            }
-        }
-        return;
-    }
-    const Ctx = struct { col: *const DenseHeader, is_f64: bool, f64s: []const f64, gs: []const u32, is_mx: bool, bv: []f64, br: []i32 };
-    forEachActiveRow(mw, start, end, Ctx{ .col = col, .is_f64 = is_f64, .f64s = f64s, .gs = gs, .is_mx = is_mx, .bv = bv, .br = br }, struct {
-        inline fn step(c: Ctx, i: usize) void {
-            const x = if (c.is_f64) c.f64s[i] else readAsF64(c.col, i);
-            if (x != x) return;
-            const g = c.gs[i];
-            const cur_r = c.br[g];
-            if (cur_r < 0 or (if (c.is_mx) (x > c.bv[g]) else (x < c.bv[g]))) {
-                c.bv[g] = x;
-                c.br[g] = @intCast(i);
-            }
-        }
-    }.step);
-}
-
-noinline fn gbArgExtremeRows(
-    arena: std.mem.Allocator,
-    pool: ?*MorselPool,
-    ord_col: *const DenseHeader,
-    gids: []const u32,
-    mask_words: ?[]const u64,
-    ng: usize,
-    is_max: bool,
-) KError![]i32 {
-    const nrows = gids.len;
-    const best_rows = try arena.alloc(i32, ng);
-    @memset(best_rows, -1);
-    if (nrows == 0 or ng == 0) return best_rows;
-
-    const use_par = canParallel(pool, nrows) and ng <= 65_536;
-    const nw: usize = if (comptime morsel_mod.supported) (if (use_par) (if (ng <= 8192) 8 else 4) else 1) else 1;
-    const w_val = try arena.alloc(f64, nw * ng);
-    const init_v: f64 = if (is_max) -std.math.inf(f64) else std.math.inf(f64);
-    @memset(w_val, init_v);
-
-    if (comptime morsel_mod.supported) {
-        if (use_par) {
-            const w_row = try arena.alloc(i32, nw * ng);
-            @memset(w_row, -1);
-            const Ctx = struct { col: *const DenseHeader, gs: []const u32, mw: ?[]const u64, ng: usize, mx: bool, wv: []f64, wr: []i32 };
-            const w = struct {
-                fn run(ctx: Ctx, wi: usize, r: morsel_mod.Range) void {
-                    const off = wi * ctx.ng;
-                    gbArgExtremeRange(ctx.col, ctx.gs, ctx.mw, ctx.mx, r.start, r.end, ctx.wv[off .. off + ctx.ng], ctx.wr[off .. off + ctx.ng]);
-                }
-            }.run;
-            const used = pool.?.run(nrows, 65_536, nw, Ctx{ .col = ord_col, .gs = gids, .mw = mask_words, .ng = ng, .mx = is_max, .wv = w_val, .wr = w_row }, w);
-            for (0..ng) |g| {
-                var bv = init_v;
-                var br: i32 = -1;
-                for (0..used) |wi| {
-                    const wr = w_row[wi * ng + g];
-                    if (wr < 0) continue;
-                    const wv = w_val[wi * ng + g];
-                    if (br < 0 or (if (is_max) (wv > bv) else (wv < bv)) or (wv == bv and wr < br)) {
-                        bv = wv;
-                        br = wr;
-                    }
-                }
-                best_rows[g] = br;
-            }
-            return best_rows;
-        }
-    }
-    gbArgExtremeRange(ord_col, gids, mask_words, is_max, 0, nrows, w_val[0..ng], best_rows);
-    return best_rows;
-}
-
-noinline fn gbWorkI64Range(
-    k: WindowAggKind,
-    c: *const DenseHeader,
-    gs: []const u32,
-    mw: ?[]const u64,
-    s: usize,
-    e: usize,
-    acc: []i64,
-    any: []u8,
-) void {
-    if (mw == null) {
-        if (c.header.dtype == .i64) {
-            const vs = c.payloadConst(.i64);
-            if (k == .sum) {
-                for (s..e) |i| {
-                    const x = vs[i];
-                    if (x != value_mod.int_null) acc[gs[i]] +%= x;
-                }
-            } else {
-                for (s..e) |i| {
-                    const x = vs[i];
-                    if (x == value_mod.int_null) continue;
-                    const g = gs[i];
-                    if (any[g] == 0 or (if (k == .min) (x < acc[g]) else (x > acc[g]))) {
-                        acc[g] = x;
-                        any[g] = 1;
-                    }
-                }
-            }
-            return;
-        }
-        if (c.header.dtype == .i32) {
-            const vs = c.payloadConst(.i32);
-            if (k == .sum) {
-                for (s..e) |i| acc[gs[i]] +%= vs[i];
-            } else {
-                for (s..e) |i| {
-                    const x: i64 = vs[i];
-                    const g = gs[i];
-                    if (any[g] == 0 or (if (k == .min) (x < acc[g]) else (x > acc[g]))) {
-                        acc[g] = x;
-                        any[g] = 1;
-                    }
-                }
-            }
-            return;
-        }
-        for (s..e) |i| {
-            const x = readKeyInt(c, i);
-            if (x == value_mod.int_null) continue;
-            const g = gs[i];
-            if (k == .sum) {
-                acc[g] +%= x;
-            } else if (any[g] == 0 or (if (k == .min) (x < acc[g]) else (x > acc[g]))) {
-                acc[g] = x;
-                any[g] = 1;
-            }
-        }
-        return;
-    }
-    if (c.header.dtype == .i32 and k == .sum) {
-        const Ctx32 = struct { vs: []const i32, gs: []const u32, acc: []i64 };
-        forEachActiveRow(mw, s, e, Ctx32{ .vs = c.payloadConst(.i32), .gs = gs, .acc = acc }, struct {
-            inline fn step(ctx: Ctx32, i: usize) void {
-                ctx.acc[ctx.gs[i]] +%= ctx.vs[i];
-            }
-        }.step);
-        return;
-    }
-    const Ctx = struct { k: WindowAggKind, c: *const DenseHeader, gs: []const u32, acc: []i64, any: []u8 };
-    forEachActiveRow(mw, s, e, Ctx{ .k = k, .c = c, .gs = gs, .acc = acc, .any = any }, struct {
-        inline fn step(ctx: Ctx, i: usize) void {
-            const x = readKeyInt(ctx.c, i);
-            if (x == value_mod.int_null) return;
-            const g = ctx.gs[i];
-            if (ctx.k == .sum) {
-                ctx.acc[g] +%= x;
-            } else if (ctx.any[g] == 0 or (if (ctx.k == .min) (x < ctx.acc[g]) else (x > ctx.acc[g]))) {
-                ctx.acc[g] = x;
-                ctx.any[g] = 1;
-            }
-        }
-    }.step);
-}
-
-noinline fn gbWorkF64Range(
-    k: WindowAggKind,
-    vc: *const DenseHeader,
-    wc: ?*const DenseHeader,
-    gs: []const u32,
-    mw: ?[]const u64,
-    s: usize,
-    e: usize,
-    a: []f64,
-    b: []f64,
-) void {
-    if (mw == null and vc.header.dtype == .f64 and k != .wavg) {
-        const vs = vc.payloadConst(.f64);
-        for (s..e) |i| {
-            const x = vs[i];
-            if (x != x) continue;
-            const g = gs[i];
-            switch (k) {
-                .sum => a[g] += x,
-                .avg => {
-                    a[g] += x;
-                    b[g] += 1.0;
-                },
-                .min, .max => if (b[g] == 0.0 or (if (k == .min) (x < a[g]) else (x > a[g]))) {
-                    a[g] = x;
-                    b[g] = 1.0;
-                },
-                else => unreachable,
-            }
-        }
-        return;
-    }
-    if (mw != null and vc.header.dtype == .f64 and k != .wavg) {
-        const CtxF = struct { k: WindowAggKind, vs: []const f64, gs: []const u32, a: []f64, b: []f64 };
-        forEachActiveRow(mw, s, e, CtxF{ .k = k, .vs = vc.payloadConst(.f64), .gs = gs, .a = a, .b = b }, struct {
-            inline fn step(ctx: CtxF, i: usize) void {
-                const x = ctx.vs[i];
-                if (x != x) return;
-                const g = ctx.gs[i];
-                switch (ctx.k) {
-                    .sum => ctx.a[g] += x,
-                    .avg => {
-                        ctx.a[g] += x;
-                        ctx.b[g] += 1.0;
-                    },
-                    .min, .max => if (ctx.b[g] == 0.0 or (if (ctx.k == .min) (x < ctx.a[g]) else (x > ctx.a[g]))) {
-                        ctx.a[g] = x;
-                        ctx.b[g] = 1.0;
-                    },
-                    else => unreachable,
-                }
-            }
-        }.step);
-        return;
-    }
-    const Ctx = struct { k: WindowAggKind, vc: *const DenseHeader, wc: ?*const DenseHeader, gs: []const u32, a: []f64, b: []f64 };
-    forEachActiveRow(mw, s, e, Ctx{ .k = k, .vc = vc, .wc = wc, .gs = gs, .a = a, .b = b }, struct {
-        inline fn step(ctx: Ctx, i: usize) void {
-            const x = readAsF64(ctx.vc, i);
-            if (x != x) return;
-            const g = ctx.gs[i];
-            if (ctx.k == .wavg) {
-                const wt = readAsF64(ctx.wc.?, i);
-                if (wt == wt) {
-                    ctx.a[g] += wt * x;
-                    ctx.b[g] += wt;
-                }
-            } else if (ctx.k == .sum) {
-                ctx.a[g] += x;
-            } else if (ctx.k == .avg) {
-                ctx.a[g] += x;
-                ctx.b[g] += 1.0;
-            } else if (ctx.b[g] == 0.0 or (if (ctx.k == .min) (x < ctx.a[g]) else (x > ctx.a[g]))) {
-                ctx.a[g] = x;
-                ctx.b[g] = 1.0;
-            }
-        }
-    }.step);
-}
-
-noinline fn gbMergeI64(k: WindowAggKind, ng: usize, used: usize, w_acc: []i64, w_any: []u8, dst: []i64) void {
-    const a0 = w_acc[0..ng];
-    const f0 = w_any[0..ng];
-    for (1..used) |wi| {
-        const aw = w_acc[wi * ng .. (wi + 1) * ng];
-        const fw = w_any[wi * ng .. (wi + 1) * ng];
-        for (0..ng) |g| {
-            if (k == .sum) {
-                a0[g] +%= aw[g];
-            } else if (fw[g] != 0 and (f0[g] == 0 or (if (k == .min) (aw[g] < a0[g]) else (aw[g] > a0[g])))) {
-                a0[g] = aw[g];
-                f0[g] = 1;
-            }
-        }
-    }
-    if (k == .sum) {
-        @memcpy(dst, a0);
-    } else {
-        for (0..ng) |g| dst[g] = if (f0[g] != 0) a0[g] else value_mod.int_null;
-    }
-}
-
-noinline fn gbMergeF64(k: WindowAggKind, ng: usize, used: usize, w_a: []f64, w_b: []f64, dst: []f64) void {
-    const a0 = w_a[0..ng];
-    const b0 = w_b[0..ng];
-    for (1..used) |wi| {
-        const aw = w_a[wi * ng .. (wi + 1) * ng];
-        const bw = w_b[wi * ng .. (wi + 1) * ng];
-        for (0..ng) |g| {
-            if (k == .min or k == .max) {
-                if (bw[g] != 0.0 and (b0[g] == 0.0 or (if (k == .min) (aw[g] < a0[g]) else (aw[g] > a0[g])))) {
-                    a0[g] = aw[g];
-                    b0[g] = 1.0;
-                }
-            } else {
-                a0[g] += aw[g];
-                b0[g] += bw[g];
-            }
-        }
-    }
-    const nan = std.math.nan(f64);
-    for (0..ng) |g| {
-        dst[g] = switch (k) {
-            .sum => a0[g],
-            .min, .max => if (b0[g] != 0.0) a0[g] else nan,
-            .avg, .wavg => if (b0[g] != 0.0) a0[g] / b0[g] else nan,
-            else => unreachable,
-        };
-    }
-}
-
-/// Single-pass L1-morsel-fused multi-agg `gb` for `ng <= 4096` and `aggs.len >= 2`:
-/// scans `gids` ONCE across `MorselPool` instead of launching `A` separate pool scans!
-noinline fn tryEvalFusedMultiGroupAgg(
-    session: *Session,
-    arena: std.mem.Allocator,
-    tbl: *const TableView,
-    aggs: []const WindowAggSpec,
-    gids: []const u32,
-    mask_words: ?[]const u64,
-    ng: usize,
-    out_slots: []Value,
-) KError!bool {
-    const nrows = gids.len;
-    if (ng == 0 or ng > 4096 or nrows < 4096 or aggs.len < 2 or aggs.len > 16) return false;
-    for (aggs) |agg| {
-        if (agg.mask_col != null) return false;
-        switch (agg.kind) {
-            .count => {},
-            .sum, .min, .max, .avg => {
-                if (!tbl.cols[agg.col_indices[0]].dtype.isNumeric()) return false;
-            },
-            .wavg => {
-                if (!tbl.cols[agg.col_indices[0]].dtype.isNumeric() or !tbl.cols[agg.col_indices[1]].dtype.isNumeric()) return false;
-            },
-            else => return false,
-        }
-    }
-
-    const heap = &session.heap;
-    const pool = session.vm.pool;
-    const use_par = canParallel(pool, nrows);
-    const nw: usize = if (comptime morsel_mod.supported) (if (use_par) 8 else 1) else 1;
-    const na = aggs.len;
-
-    const is_i64_agg = try arena.alloc(bool, na);
-    const w_cnt = try arena.alloc(u32, nw * ng);
-    @memset(w_cnt, 0);
-    const w_ia = try arena.alloc(i64, na * nw * ng);
-    const w_if = try arena.alloc(u8, na * nw * ng);
-    const w_fa = try arena.alloc(f64, na * nw * ng);
-    const w_fb = try arena.alloc(f64, na * nw * ng);
-
-    var need_count = false;
-    for (aggs, 0..) |agg, ai| {
-        if (agg.kind == .count) {
-            need_count = true;
-            is_i64_agg[ai] = true;
-            continue;
-        }
-        const v_ci = if (agg.kind == .wavg) agg.col_indices[1] else agg.col_indices[0];
-        const v_col = tbl.cols[v_ci];
-        const int_mode = (agg.kind == .sum or agg.kind == .min or agg.kind == .max) and !v_col.dtype.isFloat();
-        is_i64_agg[ai] = int_mode;
-        const base = ai * nw * ng;
-        if (int_mode) {
-            const init_i: i64 = switch (agg.kind) {
-                .sum => 0,
-                .min => std.math.maxInt(i64),
-                .max => std.math.minInt(i64),
-                else => unreachable,
-            };
-            @memset(w_ia[base .. base + nw * ng], init_i);
-            @memset(w_if[base .. base + nw * ng], 0);
-        } else {
-            const init_f: f64 = switch (agg.kind) {
-                .min => std.math.inf(f64),
-                .max => -std.math.inf(f64),
-                else => 0.0,
-            };
-            @memset(w_fa[base .. base + nw * ng], init_f);
-            @memset(w_fb[base .. base + nw * ng], 0.0);
-        }
-    }
-
-    const FusedCtx = struct {
-        tbl: *const TableView,
-        aggs: []const WindowAggSpec,
-        is_i64: []const bool,
-        gids: []const u32,
-        mw: ?[]const u64,
-        ng: usize,
-        nw: usize,
-        need_count: bool,
-        w_cnt: []u32,
-        w_ia: []i64,
-        w_if: []u8,
-        w_fa: []f64,
-        w_fb: []f64,
-
-        fn runRange(self: @This(), wi: usize, start: usize, end: usize) void {
-            const tile: usize = 512;
-            var pos = start;
-            while (pos < end) : (pos += tile) {
-                const te = @min(end, pos + tile);
-                if (self.need_count) {
-                    const my_c = self.w_cnt[wi * self.ng .. (wi + 1) * self.ng];
-                    if (self.mw) |mw| {
-                        const CntCtx = struct { gs: []const u32, my_c: []u32 };
-                        forEachActiveRow(mw, pos, te, CntCtx{ .gs = self.gids, .my_c = my_c }, struct {
-                            inline fn step(cc: CntCtx, r: usize) void {
-                                cc.my_c[cc.gs[r]] += 1;
-                            }
-                        }.step);
-                    } else {
-                        for (self.gids[pos..te]) |g| my_c[g] += 1;
-                    }
-                }
-                for (self.aggs, 0..) |agg, ai| {
-                    if (agg.kind == .count) continue;
-                    const off = (ai * self.nw + wi) * self.ng;
-                    if (self.is_i64[ai]) {
-                        gbWorkI64Range(agg.kind, asDense(self.tbl.cols[agg.col_indices[0]]), self.gids, self.mw, pos, te, self.w_ia[off .. off + self.ng], self.w_if[off .. off + self.ng]);
-                    } else {
-                        const v_ci = if (agg.kind == .wavg) agg.col_indices[1] else agg.col_indices[0];
-                        const wc_opt = if (agg.kind == .wavg) asDense(self.tbl.cols[agg.col_indices[0]]) else null;
-                        gbWorkF64Range(agg.kind, asDense(self.tbl.cols[v_ci]), wc_opt, self.gids, self.mw, pos, te, self.w_fa[off .. off + self.ng], self.w_fb[off .. off + self.ng]);
-                    }
-                }
-            }
-        }
-    };
-
-    const fctx = FusedCtx{
-        .tbl = tbl,
-        .aggs = aggs,
-        .is_i64 = is_i64_agg,
-        .gids = gids,
-        .mw = mask_words,
-        .ng = ng,
-        .nw = nw,
-        .need_count = need_count,
-        .w_cnt = w_cnt,
-        .w_ia = w_ia,
-        .w_if = w_if,
-        .w_fa = w_fa,
-        .w_fb = w_fb,
-    };
-
-    const used: usize = if (comptime morsel_mod.supported) blk: {
-        if (use_par) {
-            const w = struct {
-                fn run(c: FusedCtx, wi: usize, r: morsel_mod.Range) void {
-                    c.runRange(wi, r.start, r.end);
-                }
-            }.run;
-            break :blk pool.?.run(nrows, 65_536, nw, fctx, w);
-        }
-        fctx.runRange(0, 0, nrows);
-        break :blk 1;
-    } else blk: {
-        fctx.runRange(0, 0, nrows);
-        break :blk 1;
-    };
-
-    for (aggs, 0..) |agg, ai| {
-        if (agg.kind == .count) {
-            const out = try heap.allocDense(.i64, ng, null);
-            const dst = out.payloadMut(.i64);
-            @memset(dst, 0);
-            for (0..used) |wi| {
-                const my = w_cnt[wi * ng .. (wi + 1) * ng];
-                for (0..ng) |g| dst[g] += my[g];
-            }
-            out_slots[ai] = Value.obj(&out.header);
-        } else if (is_i64_agg[ai]) {
-            const out = try heap.allocDense(.i64, ng, null);
-            const base = ai * nw * ng;
-            gbMergeI64(agg.kind, ng, used, w_ia[base .. base + nw * ng], w_if[base .. base + nw * ng], out.payloadMut(.i64));
-            out_slots[ai] = Value.obj(&out.header);
-        } else {
-            const out = try heap.allocDense(.f64, ng, null);
-            const base = ai * nw * ng;
-            gbMergeF64(agg.kind, ng, used, w_fa[base .. base + nw * ng], w_fb[base .. base + nw * ng], out.payloadMut(.f64));
-            out_slots[ai] = Value.obj(&out.header);
-        }
-    }
-    return true;
-}
-
-// Count unique (group, value) pairs using the same equality as grouping.
-// Store only representative row offsets. The source outlives this call.
-fn distinctCounts(session: *Session, col: *ObjHeader, gids: []const u32, mask: ?[]const u64, ng: usize) KError!Value {
-    const cols = [_]*ObjHeader{col};
-    const classes = [_]KeyClass{try classifyKeyDType(col.dtype)};
-    const active = if (mask) |bits| kernels.popcountBits(bits, gids.len) else gids.len;
-    if (gids.len > std.math.maxInt(u32)) return error.Length;
-    const capacity = std.math.ceilPowerOfTwo(usize, active +| (active / 2) +| 1) catch return error.OutOfMemory;
-    const slots = try session.allocator.alloc(u32, capacity);
-    defer session.allocator.free(slots);
-    @memset(slots, 0);
-    const out = try session.heap.allocDense(.i64, ng, null);
-    const dst = out.payloadMut(.i64);
-    @memset(dst, 0);
-    var it = if (mask) |bits| BitRowIter.init(bits, 0, gids.len) else undefined;
-    var plain: usize = 0;
-    while (if (mask != null) it.next() else if (plain < gids.len) blk: {
-        const row = plain;
-        plain += 1;
-        break :blk row;
-    } else null) |row| {
-        const g = gids[row];
-        const hash = hashU64(hashRowKeys(&cols, &classes, row) ^ g);
-        var pos = @as(usize, @truncate(hash)) & (capacity - 1);
-        while (slots[pos] != 0) : (pos = (pos + 1) & (capacity - 1)) {
-            const prev = slots[pos] - 1;
-            if (gids[prev] == g and rowKeysEqual(&cols, &cols, &classes, prev, row)) break;
-        } else {
-            slots[pos] = @intCast(row + 1);
-            dst[g] += 1;
-        }
-    }
-    return Value.obj(&out.header);
-}
-
-noinline fn evalSingleGroupAgg(
-    session: *Session,
-    arena: std.mem.Allocator,
-    tbl: *const TableView,
-    agg: WindowAggSpec,
-    gids: []const u32,
-    mask_words: ?[]const u64,
-    rep_rows: []const i32,
-    argmax_cache: []?[]i32,
-    argmin_cache: []?[]i32,
-) KError!Value {
-    const heap = &session.heap;
-    const pool = session.vm.pool;
-    const nrows = gids.len;
-    const ng = rep_rows.len;
-    const use_par = canParallel(pool, nrows) and ng > 0 and ng <= 65_536;
-    const nw: usize = if (comptime morsel_mod.supported) (if (use_par) (if (ng <= 8192) 8 else 4) else 1) else 1;
-
-    switch (agg.kind) {
-        .count_unique => return distinctCounts(session, tbl.cols[agg.col_indices[0]], gids, mask_words, ng),
-        .first => return gatherColumn(heap, pool, tbl.cols[agg.col_indices[0]], rep_rows),
-        .last => {
-            const last_r = try arena.alloc(i32, ng);
-            @memset(last_r, -1);
-            if (mask_words) |mw| {
-                const LCtx = struct { gs: []const u32, last_r: []i32 };
-                forEachActiveRow(mw, 0, nrows, LCtx{ .gs = gids, .last_r = last_r }, struct {
-                    inline fn step(lc: LCtx, i: usize) void {
-                        lc.last_r[lc.gs[i]] = @intCast(i);
-                    }
-                }.step);
-            } else {
-                for (gids, 0..) |g, i| last_r[g] = @intCast(i);
-            }
-            return gatherColumn(heap, pool, tbl.cols[agg.col_indices[0]], last_r);
-        },
-        .count => {
-            const out = try heap.allocDense(.i64, ng, null);
-            errdefer heap.releaseHeader(&out.header);
-            const dst = out.payloadMut(.i64);
-            @memset(dst, 0);
-            if (nrows == 0 or ng == 0) return Value.obj(&out.header);
-            if (comptime morsel_mod.supported) {
-                if (use_par) {
-                    const w_cnt = try arena.alloc(u32, nw * ng);
-                    @memset(w_cnt, 0);
-                    const Ctx = struct { gs: []const u32, mw: ?[]const u64, ng: usize, wc: []u32 };
-                    const w = struct {
-                        fn run(ctx: Ctx, wi: usize, r: morsel_mod.Range) void {
-                            const my = ctx.wc[wi * ctx.ng .. (wi + 1) * ctx.ng];
-                            if (ctx.mw) |mw| {
-                                const Sub = struct { gs: []const u32, my: []u32 };
-                                forEachActiveRow(mw, r.start, r.end, Sub{ .gs = ctx.gs, .my = my }, struct {
-                                    inline fn step(s: Sub, idx: usize) void {
-                                        s.my[s.gs[idx]] += 1;
-                                    }
-                                }.step);
-                            } else {
-                                for (ctx.gs[r.start..r.end]) |g| my[g] += 1;
-                            }
-                        }
-                    }.run;
-                    const used = pool.?.run(nrows, 65_536, nw, Ctx{ .gs = gids, .mw = mask_words, .ng = ng, .wc = w_cnt }, w);
-                    for (0..used) |wi| {
-                        const my = w_cnt[wi * ng .. (wi + 1) * ng];
-                        for (0..ng) |g| dst[g] += my[g];
-                    }
-                    return Value.obj(&out.header);
-                }
-            }
-            if (mask_words) |mw| {
-                const Sub = struct { gs: []const u32, dst: []i64 };
-                forEachActiveRow(mw, 0, nrows, Sub{ .gs = gids, .dst = dst }, struct {
-                    inline fn step(s: Sub, idx: usize) void {
-                        s.dst[s.gs[idx]] += 1;
-                    }
-                }.step);
-            } else {
-                for (gids) |g| dst[g] += 1;
-            }
-            return Value.obj(&out.header);
-        },
-        .argmax, .argmin => {
-            const val_col = tbl.cols[agg.col_indices[0]];
-            const ord_ci = agg.col_indices[1];
-            const ord_hdr = tbl.cols[ord_ci];
-            if (!ord_hdr.dtype.isNumeric()) return error.Type;
-            const ord_col = asDense(ord_hdr);
-            const is_max = (agg.kind == .argmax);
-            const cache = if (is_max) argmax_cache else argmin_cache;
-            const best_rows = cache[ord_ci] orelse blk: {
-                const r = try gbArgExtremeRows(arena, pool, ord_col, gids, mask_words, ng, is_max);
-                cache[ord_ci] = r;
-                break :blk r;
-            };
-            return gatherColumn(heap, pool, val_col, best_rows);
-        },
-        .sum, .min, .max, .avg, .wavg => {
-            const v_ci = if (agg.kind == .wavg) agg.col_indices[1] else agg.col_indices[0];
-            const col_hdr = tbl.cols[v_ci];
-            if (!col_hdr.dtype.isNumeric()) return error.Type;
-            const col = asDense(col_hdr);
-            if ((agg.kind == .sum or agg.kind == .min or agg.kind == .max) and !col.header.dtype.isFloat()) {
-                const out = try heap.allocDense(.i64, ng, null);
-                errdefer heap.releaseHeader(&out.header);
-                const dst = out.payloadMut(.i64);
-                // A sum of flags counts set bits. Accumulate in the final
-                // column and never read group IDs for excluded rows.
-                if (agg.kind == .sum and col.header.dtype == .bit) {
-                    @memset(dst, 0);
-                    var it = BitRowIter.init(col.payloadConst(.bit), 0, nrows);
-                    while (it.next()) |i| {
-                        if (mask_words == null or array_mod.bitGet(mask_words.?, i)) dst[gids[i]] += 1;
-                    }
-                    return Value.obj(&out.header);
-                }
-                const init_v: i64 = switch (agg.kind) {
-                    .sum => 0,
-                    .min => std.math.maxInt(i64),
-                    .max => std.math.minInt(i64),
-                    else => unreachable,
-                };
-                if (nrows == 0 or ng == 0) {
-                    @memset(dst, if (agg.kind == .sum) 0 else value_mod.int_null);
-                    return Value.obj(&out.header);
-                }
-                // Serial sums require neither a merge buffer nor presence flags.
-                if (agg.kind == .sum and !use_par) {
-                    @memset(dst, 0);
-                    gbWorkI64Range(.sum, col, gids, mask_words, 0, nrows, dst, &.{});
-                    return Value.obj(&out.header);
-                }
-                const w_acc = try arena.alloc(i64, nw * ng);
-                const w_any = try arena.alloc(u8, nw * ng);
-                @memset(w_acc, init_v);
-                @memset(w_any, 0);
-                const used: usize = if (comptime morsel_mod.supported) blk: {
-                    if (use_par) {
-                        const Ctx = struct { k: WindowAggKind, c: *const DenseHeader, gs: []const u32, mw: ?[]const u64, ng: usize, wa: []i64, wf: []u8 };
-                        const w = struct {
-                            fn run(ctx: Ctx, wi: usize, r: morsel_mod.Range) void {
-                                const off = wi * ctx.ng;
-                                gbWorkI64Range(ctx.k, ctx.c, ctx.gs, ctx.mw, r.start, r.end, ctx.wa[off .. off + ctx.ng], ctx.wf[off .. off + ctx.ng]);
-                            }
-                        }.run;
-                        break :blk pool.?.run(nrows, 65_536, nw, Ctx{ .k = agg.kind, .c = col, .gs = gids, .mw = mask_words, .ng = ng, .wa = w_acc, .wf = w_any }, w);
-                    }
-                    gbWorkI64Range(agg.kind, col, gids, mask_words, 0, nrows, w_acc[0..ng], w_any[0..ng]);
-                    break :blk 1;
-                } else blk: {
-                    gbWorkI64Range(agg.kind, col, gids, mask_words, 0, nrows, w_acc[0..ng], w_any[0..ng]);
-                    break :blk 1;
-                };
-                gbMergeI64(agg.kind, ng, used, w_acc, w_any, dst);
-                return Value.obj(&out.header);
-            }
-
-            const w_col_opt: ?*const DenseHeader = if (agg.kind == .wavg) blk: {
-                const wh = tbl.cols[agg.col_indices[0]];
-                if (!wh.dtype.isNumeric()) return error.Type;
-                break :blk asDense(wh);
-            } else null;
-            const out = try heap.allocDense(.f64, ng, null);
-            errdefer heap.releaseHeader(&out.header);
-            const dst = out.payloadMut(.f64);
-            const init_a: f64 = switch (agg.kind) {
-                .min => std.math.inf(f64),
-                .max => -std.math.inf(f64),
-                else => 0.0,
-            };
-            if (nrows == 0 or ng == 0) {
-                @memset(dst, if (agg.kind == .sum) 0.0 else std.math.nan(f64));
-                return Value.obj(&out.header);
-            }
-            const w_a = try arena.alloc(f64, nw * ng);
-            const w_b = try arena.alloc(f64, nw * ng);
-            @memset(w_a, init_a);
-            @memset(w_b, 0.0);
-            const used: usize = if (comptime morsel_mod.supported) blk: {
-                if (use_par) {
-                    const Ctx = struct { k: WindowAggKind, vc: *const DenseHeader, wc: ?*const DenseHeader, gs: []const u32, mw: ?[]const u64, ng: usize, wa: []f64, wb: []f64 };
-                    const w = struct {
-                        fn run(ctx: Ctx, wi: usize, r: morsel_mod.Range) void {
-                            const off = wi * ctx.ng;
-                            gbWorkF64Range(ctx.k, ctx.vc, ctx.wc, ctx.gs, ctx.mw, r.start, r.end, ctx.wa[off .. off + ctx.ng], ctx.wb[off .. off + ctx.ng]);
-                        }
-                    }.run;
-                    break :blk pool.?.run(nrows, 65_536, nw, Ctx{ .k = agg.kind, .vc = col, .wc = w_col_opt, .gs = gids, .mw = mask_words, .ng = ng, .wa = w_a, .wb = w_b }, w);
-                }
-                gbWorkF64Range(agg.kind, col, w_col_opt, gids, mask_words, 0, nrows, w_a[0..ng], w_b[0..ng]);
-                break :blk 1;
-            } else blk: {
-                gbWorkF64Range(agg.kind, col, w_col_opt, gids, mask_words, 0, nrows, w_a[0..ng], w_b[0..ng]);
-                break :blk 1;
-            };
-            gbMergeF64(agg.kind, ng, used, w_a, w_b, dst);
-            return Value.obj(&out.header);
-        },
-        .list, .custom => return error.Unsupported,
-    }
-}
-
-/// Multi-agg table group-by: `gb[keys; tbl; aggs]` (and zero-materialization masked `gb[keys; tbl; aggs; mask]`).
-pub noinline fn evalGroupBy(
-    session: *Session,
-    key_names: []const []const u8,
-    tbl_val: Value,
-    aggs_val: Value,
-) KError!Value {
-    return evalGroupByMasked(session, key_names, tbl_val, aggs_val, null);
-}
-
-pub noinline fn evalGroupByMasked(
-    session: *Session,
-    key_names: []const []const u8,
-    tbl_val: Value,
-    aggs_val: Value,
-    mask_opt: ?Value,
-) KError!Value {
-    const heap = &session.heap;
-    const pool = session.vm.pool;
-    var arena_state = std.heap.ArenaAllocator.init(session.allocator);
-    defer arena_state.deinit();
-    const arena = arena_state.allocator();
-
-    if (!table_mod.isTable(tbl_val)) return error.Type;
-    const tbl_obj: *const TableObj = @fieldParentPtr("header", tbl_val.asObj());
-
-    // Validate optional mask (`gb[keys; tbl[&mask]; aggs]`). Non-`.bit` masks (e.g. `& 0 2 1`) fall back cleanly to `&mask` + table slice.
-    var mask_words: ?[]const u64 = null;
-    const full_nrows = table_mod.tableRowCount(tbl_obj);
-    var active_rows = full_nrows;
-    if (mask_opt) |mv| {
-        if (mv.isObj() and mv.asObj().kind == .dense_array and mv.asObj().dtype == .bit and mv.asObj().rank == 1) {
-            const md: *const DenseHeader = @fieldParentPtr("header", mv.asObj());
-            const mw = md.payloadConst(.bit);
-            if (kernels.hasBitSetFrom(mw, full_nrows, md.len)) return error.Index;
-            active_rows = @min(full_nrows, md.len);
-            const active_cnt = kernels.popcountBits(mw, active_rows);
-            if (active_cnt == 0) {
-                active_rows = 0;
-            } else if (active_cnt < active_rows) {
-                mask_words = mw;
-            }
-        } else {
-            const w = try session.vm.evalMonad(.amp, mv);
-            defer heap.release(w);
-            const sub_tbl = try table_mod.tableLookupWithPool(heap, pool, tbl_obj, w);
-            defer heap.release(sub_tbl);
-            return evalGroupByMasked(session, key_names, sub_tbl, aggs_val, null);
-        }
-    }
-
-    if (active_rows > std.math.maxInt(i32)) return error.Unsupported;
-    const syms = array_mod.contiguousSlice(.sym, tbl_obj.columns.asObj()) orelse return error.Internal;
-    const ncols = syms.len;
-    const vals_d: *const DenseHeader = @fieldParentPtr("header", tbl_obj.values.asObj());
-    const src_vslots = vals_d.payloadConst(.val);
-    const cols = try arena.alloc(*ObjHeader, ncols);
-    for (0..ncols) |c| {
-        if (!table_mod.isArray(src_vslots[c])) return error.Type;
-        cols[c] = @constCast(src_vslots[c].asObj());
-    }
-    var tbl = TableView{ .syms = syms, .cols = cols, .nrows = active_rows };
-
-    // Parse keys and agg specs BEFORE materializing columns so unreferenced columns stay 100% untouched!
-    const needed = try arena.alloc(bool, ncols);
-    @memset(needed, false);
-
-    const klen = key_names.len;
-    const key_syms = try arena.alloc(u32, klen);
-    const key_cis = try arena.alloc(usize, klen);
-    const k_classes = try arena.alloc(KeyClass, klen);
-    for (key_names, 0..) |kn, ki| {
-        const sid = session.symbols.lookup(kn) orelse return error.Domain;
-        const ci = tbl.findCol(sid) orelse return error.Domain;
-        key_syms[ki] = sid;
-        key_cis[ki] = ci;
-        k_classes[ki] = try classifyKeyDType(cols[ci].dtype);
-        needed[ci] = true;
-    }
-
-    if (!table_mod.isArray(aggs_val)) return error.Type;
-    const ad = try array_mod.ensureDense(heap, @constCast(aggs_val.asObj()));
-    defer heap.releaseHeader(&ad.header);
-    var single_buf = [_]Value{aggs_val};
-    const raw_aggs: []const Value = if (ad.header.dtype == .val and ad.len > 0 and table_mod.isArray(ad.payloadConst(.val)[0]))
-        ad.payloadConst(.val)
-    else if (ad.len == 0)
-        &.{}
-    else
-        single_buf[0..1];
-
-    const aggs = try arena.alloc(WindowAggSpec, raw_aggs.len);
-    for (raw_aggs, 0..) |rv, ai| {
-        aggs[ai] = try parseWindowAggSpec(session, &tbl, rv, true);
-        if (aggs[ai].mask_col) |ci| needed[ci] = true;
-        if (aggs[ai].kind != .count) {
-            for (0..aggs[ai].n_cols) |ci_pos| {
-                needed[aggs[ai].col_indices[ci_pos]] = true;
-            }
-        }
-    }
-
-    // Selectively materialize ONLY referenced columns (`needed[c] == true`)!
-    const materialized = try arena.alloc(bool, ncols);
-    @memset(materialized, false);
-    defer {
-        for (0..ncols) |c| {
-            if (materialized[c]) heap.releaseHeader(cols[c]);
-        }
-    }
-    for (0..ncols) |c| {
-        if (!needed[c]) continue;
-        const ch = cols[c];
-        if (ch.kind == .string_array) {
-            heap.retainHeader(ch);
-            cols[c] = ch;
-        } else {
-            const d = try array_mod.ensureDense(heap, ch);
-            cols[c] = &d.header;
-        }
-        materialized[c] = true;
-    }
-
-    const k_cols = try arena.alloc(*ObjHeader, klen);
-    for (0..klen) |ki| k_cols[ki] = cols[key_cis[ki]];
-
-    const grp = try assignGroupIds(arena, pool, k_cols, k_classes, active_rows, mask_words);
-
-    const argmax_cache = try arena.alloc(?[]i32, ncols);
-    @memset(argmax_cache, null);
-    const argmin_cache = try arena.alloc(?[]i32, ncols);
-    @memset(argmin_cache, null);
-
-    const out_n = klen + aggs.len;
-    const keys_arr = try array_mod.initDense(heap, .sym, out_n);
-    defer heap.release(keys_arr);
-    const kslots = @as(*DenseHeader, @fieldParentPtr("header", keys_arr.asObj())).payloadMut(.sym);
-    for (0..klen) |ki| kslots[ki] = key_syms[ki];
-    for (aggs, 0..) |agg, ai| kslots[klen + ai] = agg.out_sym;
-
-    const vals_arr = try array_mod.initDense(heap, .val, out_n);
-    defer heap.release(vals_arr);
-    const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals_arr.asObj())).payloadMut(.val);
-    @memset(vslots, Value.nil());
-
-    for (0..klen) |ki| {
-        vslots[ki] = try gatherColumn(heap, pool, k_cols[ki], grp.rep_rows);
-    }
-    if (!(try tryEvalFusedMultiGroupAgg(session, arena, &tbl, aggs, grp.gids, mask_words, grp.rep_rows.len, vslots[klen .. klen + aggs.len]))) {
-        // Each reduction finishes before the next, so a table filter and
-        // any number of per-column filters need just one intersection.
-        var intersection: ?[]u64 = null;
-        for (aggs, 0..) |agg, ai| {
-            var filter = mask_words;
-            if (agg.mask_col) |ci| {
-                // Assign groups before applying the aggregate predicate so
-                // groups without matches retain the empty reduction.
-                const pred = cols[ci];
-                if (pred.dtype != .bit) return error.Type;
-                const bits = asDense(pred).payloadConst(.bit);
-                filter = bits;
-                if (mask_words) |mw| {
-                    const both = intersection orelse try arena.alloc(u64, (active_rows + 63) / 64);
-                    intersection = both;
-                    for (both, 0..) |*word, i| word.* = bits[i] & mw[i];
-                    filter = both;
-                }
-            }
-            vslots[klen + ai] = try evalSingleGroupAgg(session, arena, &tbl, agg, grp.gids, filter, grp.rep_rows, argmax_cache, argmin_cache);
-        }
-    }
-
-    const out_tbl = try heap.allocTable(keys_arr, vals_arr);
-    return Value.obj(&out_tbl.header);
 }
 
 // ---------------------------------------------------------------------------
@@ -5031,7 +3906,7 @@ test "lj, ij, aj, wj, and wj1 cover single/multi-key, collisions, nulls, duplica
             "L:+`k`a`b!(0n -0.0 2.5 9.0;!4;|10 20 30 40);R:+`k`v!(0.0 0n 0n 2.5;|!4);J:lj[`k;L;R];(J[`v]~2 3 0 0N)&(J[`a]~!4)&(J[`b]~40 30 20 10)",
             // Sparse signed i32 keys exercise both hash probes and i32 overlays.
             "L:+`k`s`v!(-1000000 1000000 500000;`a`b`c;100000 200000 300000); R:+`k`s`v!(1000000 -1000000;`b`a;800000 900000); (lj[`k;L;R][`v]~900000 800000 300000) & (lj[`k`s;L;R][`v]~900000 800000 300000)",
-            "T:+`k`s`v!(-1000000 1000000 -1000000;`a`b`a;10 20 30); G:gb[`k`s;T;(`sums;+/;`v)]; (G[`k]~-1000000 1000000) & (G[`sums]~40 20)",
+            "T:+`k`s`v!(-1000000 1000000 -1000000;`a`b`a;10 20 30); k:T[`k`s];v:T[`v];G:+/'v@=k; ((.G)~40 20)&((!G)~?k)",
             "L:+`t`v!(100000 100002 100004;100000 200000 300000); R:+`t`v!(100001 100003;800000 900000); aj[`t;L;R][`v]~100000 800000 900000",
             // 2. ij: inner join with 1:N duplicates on right, colliding col overwritten by right, plus 1:1 LUT fast path
             "L:+`k`v`c!(1 2 3; 10 20 30; 1.0 2.0 3.0); R:+`k`c`w!(2 1 2; 22.0 11.0 23.0; 200 100 201); J:ij[`k; L; R]; (3=#J) & (J[`k]~1 2 2) & (J[`v]~10 20 20) & (J[`w]~100 200 201) & (J[`c]~11.0 22.0 23.0)",
@@ -5053,16 +3928,11 @@ test "lj, ij, aj, wj, and wj1 cover single/multi-key, collisions, nulls, duplica
             // 10. wj1 unpartitioned (`t) with float timestamps + `::` list agg + string-key wj
             "L:+`t`x!(1.5 3.0; 1 2); R:+`t`v!(1.0 2.0 3.0; 10 20 30); W:wj1[-0.5 0.5; `t; L; (R; (`s; `sum; `v); (`vs; ::; `v))]; (W[`s]~30 30) & (W[`vs][0]~10 20) & (W[`vs][1]~(,30))",
             "L:+`s`t!((\"aa\";\"bb\";\"aa\"); 10 20 30); R:+`s`t`q!((\"aa\";\"aa\";\"aa\"); 5 12 25; 50 120 250); W:wj[-5 5; `s`t; L; (R; (`qsum; +/; `q); (`qfirst; *; `q))]; (W[`qsum]~170 0 250) & (W[`qfirst]~50 0N 250)",
-            // 11. gb multi-agg table group-by: LUT int, string keys, multi-key, null-skipping avg/min/max/sum/count/wavg/argmax/argmin + global ()
-            "T:+`c`st`d`tx`tn`pr!((\"US\";\"US\";\"FR\";\"US\";\"FR\"); (\"S1\";\"S2\";\"S3\";\"S4\";\"S5\"); 1 2 3 4 5; 10.0 30.0 25.0 0n 40.0; 1.0 5.0 2.0 0n 10.0; 2.0 3.0 1.0 5.0 4.0); G:gb[`c; T; ((`n; #; `pr); (`am; `avg; `tx); (`mx; |/; `tx); (`mn; &/; `tn); (`sp; +/; `pr); (`bst; `argmax; `st; `tx); (`bdt; `argmax; `d; `tx); (`wst; `argmin; `st; `tn))]; (2=#G) & (G[`n]~3 2) & (20.0=G[`am][0]) & (32.5=G[`am][1]) & (30.0=G[`mx][0]) & (40.0=G[`mx][1]) & (1.0=G[`mn][0]) & (2.0=G[`mn][1]) & (10.0=G[`sp][0]) & (5.0=G[`sp][1]) & (G[`bst][0]~\"S2\") & (G[`bst][1]~\"S5\") & (G[`bdt]~2 5) & (G[`wst][0]~\"S1\") & (G[`wst][1]~\"S3\")",
-            "T:+`k1`k2`v!(1 1 2 1; 10 20 10 10; 5 7 9 11); G:gb[`k1`k2; T; ((`s; +/; `v); (`c; #; `v))]; (3=#G) & (G[`s]~16 7 9) & (G[`c]~2 1 1)",
-            "T:+(,`v)!,10.0 20.0 0n 30.0; G:gb[(); T; ((`s; +/; `v); (`a; `avg; `v))]; (1=#G) & (60.0=G[`s][0]) & (20.0=G[`a][0])",
-            // 12. fused zero-alloc `op/'v@g` (G1) + fast pointer-cached `` `$ `` cast (S2)
+            // 12. reductions over saved groups `op/'v@g` + fast pointer-cached `` `$ `` cast (S2)
             "k:1 2 1 2 1; v:10.0 20.0 30.0 0n 50.0; g:=k; ((+/'(0^v)@g)~1 2!90.0 20.0) & ((|/'v@g)~1 2!50.0 20.0) & ((&/'v@.g)~10.0 20.0) & ((+/'(~^v)@.g)~3 1) & ((`$(\"aa\";\"bb\";\"aa\"))~`aa`bb`aa)",
-            // 13. zero-materialization masked `gb[keys; T[&m]; aggs]`, `(T[&m])[col]`, `+/(T[&m])[col]`, `x[&m]`
-            "T:+`k`s`px`qty`unused!(`a`b`a`b`a`c; `x`y`x`y`z`x; 10.0 20.0 30.0 40.0 50.0 60.0; 1 2 3 4 5 6; 100 200 300 400 500 600); m:T[`qty]>2; sub:T[&m]; (gb[`k; T[&m]; ((`n; #; `px); (`sp; +/; `px); (`lst; `last; `qty); (`amx; `argmax; `s; `px))] ~ gb[`k; sub; ((`n; #; `px); (`sp; +/; `px); (`lst; `last; `qty); (`amx; `argmax; `s; `px))]) & (gb[`k`s; T[&m]; ((`sp; +/; `px); (`sq; +/; `qty))] ~ gb[`k`s; sub; ((`sp; +/; `px); (`sq; +/; `qty))]) & (gb[(); T[&m]; ((`f; *; `px); (`s; +/; `px))] ~ gb[(); sub; ((`f; *; `px); (`s; +/; `px))]) & (((T[&m])[`px]) ~ 30.0 40.0 50.0 60.0) & (((T[&m])[`k`px]) ~ (sub[`k`px])) & ((+/(T[&m])[`px]) = 180.0)",
-            // 14. masked `gb` & `T[&m]` edge cases: all-zero mask, all-one mask, short mask, non-boolean count mask `& 0 2 1`, StringArray key
-            "S:fromcsv \"u,v\\naa,10\\nbb,20\\naa,30\\ncc,40\\n\"; m0:4#0b; m1:4#1b; ms:101b; mc:0 2 1 0; (gb[`u; S[&m0]; (`s; +/; `v)] ~ gb[`u; S[!0]; (`s; +/; `v)]) & (gb[`u; S[&m1]; (`s; +/; `v)] ~ gb[`u; S; (`s; +/; `v)]) & (gb[`u; S[&ms]; (`s; +/; `v)] ~ gb[`u; S[0 2]; (`s; +/; `v)]) & (gb[`u; S[&mc]; (`s; +/; `v)] ~ gb[`u; S[1 1 2]; (`s; +/; `v)]) & (((S[`u])[&ms]) ~ ((S[0 2])[`u]))",
+            // Masked project and sum, including short masks.
+            "T:+`k`px!(1 2 3 4;10 20 30 40);m:1010b;sub:T[&m];(((T[&m])[`px])~10 30)&(((T[&m])[`k`px])~sub)&(40=+/(T[&m])[`px])",
+            "S:fromcsv \"u,v\\naa,10\\nbb,20\\naa,30\\ncc,40\\n\";ms:101b;((S[`u])[&ms])~((S[0 2])[`u])",
         };
         for (checks) |expr| {
             const r = try s.eval(expr);
@@ -5073,77 +3943,55 @@ test "lj, ij, aj, wj, and wj1 cover single/multi-key, collisions, nulls, duplica
     try acct.expectZeroLeaks();
 }
 
-test "grouped flag sums preserve first occurrence, masks, and partial words" {
-    const s = try Session.create(std.testing.allocator, .{ .gpu_mode = .off });
-    defer s.destroy();
-    // 65,537 keys cross the small lookup limit. The second pass contributes
-    // one more row per key. A short mask deliberately omits its final row.
-    const checks = [_][]const u8{
-        "n:65537;i:!2*n;k:(n!i)-50000;t:+`k`a`b!(k;i<n;i>n-1);g:gb[`k;t;((`x;+/;`a);(`y;+/;`b))];(g[`k]~n#k)&(g[`x]~g[`y])&(n=+/g[`x])",
-        "m:0<(!131073);g:gb[`k;t[&m];(`x;+/;`a)];(n=#g)&(g[`k]~n#1_k)&((n-1)=+/g[`x])&(0=*|g[`x])",
-        "t:+`k`a!(`b`a`c`a`c;11011b);g:gb[`k;t[&01110b];(`x;+/;`a)];(g[`k]~`a`c)&(g[`x]~2 0)",
-        "g:gb[`k;t[&00000b];(`x;+/;`a)];0=#g",
-        "t:+`k`a!(10000000 -10000000 10000000;101b);g:gb[`k;t;(`x;+/;`a)];(g[`k]~10000000 -10000000)&(g[`x]~2 0)",
-    };
-    for (checks) |expr| {
-        const got = try s.eval(expr);
-        defer s.heap.release(got);
-        if (!got.isBool() or !got.asBool()) {
-            std.debug.print("failed grouped flag check: {s}\n", .{expr});
-            return error.TestUnexpectedResult;
+// Reject nested cells instead of hashing their object addresses.
+fn rowClasses(arena: std.mem.Allocator, heap: *Heap, t: *TableView) KError![]KeyClass {
+    if (t.nrows > std.math.maxInt(i32)) return error.Length;
+    const classes = try arena.alloc(KeyClass, t.cols.len);
+    for (classes, 0..) |*cls, i| {
+        const col = try t.column(heap, i);
+        if (col.rank != 1) return error.Type;
+        cls.* = if (col.dtype == .u8) .int_like else try classifyKeyDType(col.dtype);
+        if (col.kind == .string_array) continue;
+        if (col.kind != .dense_array) return error.Type;
+        asDense(col).syncToHost();
+        if (col.dtype == .val) {
+            for (0..t.nrows) |r| if (readKeyStr(col, r) == null) return error.Type;
         }
     }
+    return classes;
 }
 
-test "gb recognizes count after unique, and reduction masks intersect the input mask" {
-    const s = try Session.create(std.testing.allocator, .{ .gpu_mode = .off });
-    defer s.destroy();
-    const cases = [_][]const u8{
-        "q:+`k`v`w`ok`other!(`b`a`a`b`a;1 2 2 3 4;1 1 1 2 2;01101b;10010b);5=#q",
-        "f:#?;r:gb[`k;q;((`d;f;`v);(`s;#:?:;`v;`ok);(`direct;#?;`v;`ok))];(r[`d]~2 2)&(r[`s]~0 2)&(r[`s]~r[`direct])",
-        "r:gb[`k;q;(#?;`v;`ok)];r[`v]~0 2",
-        "r:gb[`k;q;((`n;#;`v;`ok);(`s;+/;`v;`ok);(`lo;&/;`v;`ok);(`hi;|/;`v;`ok);(`a;`avg;`v;`ok);(`w;`wavg;`w;`v;`ok))];(r[`n]~0 3)&(r[`s]~0 8)&(r[`lo]~0N 2)&(r[`hi]~0N 4)&(r[`a]~0n 2.6666666666666665)&(r[`w]~0n 3.0)",
-        "r:gb[`k;q[&1110b];((`s;+/;`v;`ok);(`o;+/;`v;`other);(`d;#?;`v;`ok))];(r[`s]~0 4)&(r[`o]~1 0)&(r[`d]~0 1)",
-        "r:gb[`k;q[&00000b];(#?;`v;`ok)];0=#r",
-        "i:!140003;q:+`k`v`ok!(2!i;i;0=2!i);r:gb[`k;q;((`n;#;`v;`ok);(`s;+/;`v;`ok))];(r[`n]~70002 0)&(r[`s]~4900210002 0)",
-    };
-    for (cases) |expr| {
-        const got = try s.eval(expr);
-        defer s.heap.release(got);
-        if (!got.isBool() or !got.asBool()) {
-            std.debug.print("failed grouped mask check: {s}\n", .{expr});
-            return error.TestUnexpectedResult;
-        }
-    }
-    try std.testing.expectError(error.Type, s.eval("gb[`k;q;(#?;`v;`v)]"));
-    try std.testing.expectError(error.Domain, s.eval("gb[`k;q;(#?;`v;`missing)]"));
-    try std.testing.expectError(error.Arity, s.eval("gb[`k;q;(#?;`v;`ok;`ok)]"));
-    try std.testing.expectError(error.Unsupported, s.eval("gb[`k;q;(#|;`v)]"));
-    try std.testing.expectError(error.Domain, s.eval("gb[`k;q;(`n;`countdistinct;`v)]"));
-    try std.testing.expectError(error.Domain, s.eval("gb[`k;q;(`n;`countif;`ok)]"));
-    try std.testing.expectError(error.Domain, s.eval("gb[`k;q;(`n;`countdistinctif;`v;`ok)]"));
+pub const RowGroups = struct { ids: []u32, reps: []i32 };
+
+pub fn classifyRows(arena: std.mem.Allocator, id_allocator: std.mem.Allocator, heap: *Heap, val: Value) KError!RowGroups {
+    var t = try openTable(arena, heap, val);
+    defer releaseTableCols(heap, t.cols);
+    const classes = try rowClasses(arena, heap, &t);
+    const groups = try assignGroupIds(arena, id_allocator, t.cols, classes, t.nrows);
+    return .{ .ids = groups.gids, .reps = groups.rep_rows };
 }
 
-test "grouped #? follows key equality and skips masked rows" {
-    const s = try Session.create(std.testing.allocator, .{ .gpu_mode = .off });
-    defer s.destroy();
-    const cases = [_][]const u8{
-        "t:+`k`v!(`b`a`a`b`a;`a`a`a`b`b);g:gb[`k;t;((`hits;#;`v);(`runs;#?;`v))];(g[`runs]~2 2)&(g[`hits]~2 3)",
-        "q:+`k`v`ok!(`b`a`a`b`a;1 2 2 3 4;01101b);r:gb[`k;q;((`hits;+/;`ok);(`runs;#?;`v;`ok);(`base;#;`v))];(r[`hits]~0 3)&(r[`runs]~0 2)&(r[`base]~2 3)",
-        "r:gb[`k;q[&1110b];((`hits;+/;`ok);(`runs;#?;`v;`ok))];(r[`hits]~0 2)&(r[`runs]~0 1)",
-        "g:gb[`k;t[&0111b];(`n;#?;`v)];(g[`k]~`a`b)&(g[`n]~1 1)",
-        "g:gb[`k;t[&00000b];(`n;#?;`v)];0=#g",
-        "t:+`k`v!(0 0 1 1 1;0N 0N 0N 3 3);g:gb[`k;t;(`n;#?;`v)];g[`n]~1 2",
-        "t:+`k`v!(0 0 0 1 1;0n 0n 1.0 0.0 -0.0);g:gb[`k;t;(`n;#?;`v)];g[`n]~2 1",
-        "i:!140003;t:+`k`v`ok!(2!i;70000!i;0=2!i);g:gb[`k;t;((`hits;+/;`ok);(`runs;#?;`v;`ok))];(g[`hits]~70002 0)&(g[`runs]~35000 0)",
-        "i:!140003;t:+`k`v!(2!i;70000!i);g:gb[`k;t;(`n;#?;`v)];g[`n]~35000 35000",
-    };
-    for (cases) |expr| {
-        const got = try s.eval(expr);
-        defer s.heap.release(got);
-        if (!got.isBool() or !got.asBool()) {
-            std.debug.print("failed #? check: {s}\n", .{expr});
-            return error.TestUnexpectedResult;
-        }
+pub fn findRows(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
+    var scratch = std.heap.ArenaAllocator.init(heap.backing);
+    defer scratch.deinit();
+    const arena = scratch.allocator();
+    var hay = try openTable(arena, heap, lhs);
+    defer releaseTableCols(heap, hay.cols);
+    var queries = try openTable(arena, heap, rhs);
+    defer releaseTableCols(heap, queries.cols);
+    if (hay.cols.len != queries.cols.len) return error.Length;
+    const classes = try rowClasses(arena, heap, &hay);
+    const other = try rowClasses(arena, heap, &queries);
+    const ordered = try arena.alloc(*ObjHeader, hay.cols.len);
+    for (hay.syms, 0..) |sym, i| {
+        const j = queries.findCol(sym) orelse return error.Domain;
+        if (classes[i] != other[j] or (hay.cols[i].dtype == .u8) != (queries.cols[j].dtype == .u8)) return error.Type;
+        ordered[i] = queries.cols[j];
     }
+    const index = try buildRightHash(arena, hay.cols, classes, hay.nrows, false);
+    const matches = try arena.alloc(i32, queries.nrows);
+    probeHashRange(ordered, hay.cols, classes, index.table, index.mask, 0, queries.nrows, matches);
+    const out = try heap.allocDense(.i64, queries.nrows, null);
+    for (matches, out.payloadMut(.i64)) |m, *dst| dst.* = if (m < 0) value_mod.int_null else m;
+    return Value.obj(&out.header);
 }

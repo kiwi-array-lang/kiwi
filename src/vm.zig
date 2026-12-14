@@ -14,6 +14,7 @@ const blas_mod = @import("blas.zig");
 const gpu_mod = @import("gpu.zig");
 const morsel_mod = @import("morsel.zig");
 const accounting = @import("accounting_allocator.zig");
+const join = @import("join.zig");
 
 const Value = value_mod.Value;
 const KError = value_mod.KError;
@@ -60,7 +61,6 @@ pub const Vm = struct {
     gpu_mode: gpu_mod.GpuMode = .off,
     gpu_tried_init: bool = false,
     default_math_fns: [6]?*const anyopaque = @splat(null),
-    default_gb_fn: ?*const anyopaque = null,
     globals: std.ArrayListUnmanaged(Value) = .empty,
     cancelled: std.atomic.Value(bool) = .init(false),
     max_steps: u64 = 0, // 0 = unlimited
@@ -228,6 +228,8 @@ pub const Vm = struct {
             return Value.nil();
         }
 
+        var groups: verbs_mod.TableGroups = .{};
+        defer groups.clear(self.heap);
         var pc: usize = 0;
         // Resolve only the innermost failing instruction, before releasing frames.
         errdefer if (ast_mod.locations) self.recordFailure(code, pc);
@@ -376,23 +378,28 @@ pub const Vm = struct {
                 try self.tick();
                 continue :dispatch insts[pc].op;
             },
-            .fast_group_count => {
+            .fast_cardinality, .fast_classify => {
                 const inst = insts[pc];
-                const res = try self.evalFastGroupCount(frame[inst.a]);
+                const res = if (@import("builtin").mode != .small and inst.op == .fast_cardinality)
+                    try verbs_mod.cardinality(self.heap, frame[inst.a])
+                else
+                    try verbs_mod.classify(self.heap, frame[inst.a]);
                 self.writeReg(frame, inst.dst, res);
                 pc += 1;
                 try self.tick();
                 continue :dispatch insts[pc].op;
             },
-            .fast_group_sum, .fast_group_min, .fast_group_max => {
+            .fast_index_distinct => {
                 const inst = insts[pc];
-                const op: verbs_mod.GroupAggOp = switch (inst.op) {
-                    .fast_group_sum => .sum,
-                    .fast_group_min => .min,
-                    .fast_group_max => .max,
-                    else => unreachable,
-                };
-                const res = try self.evalFastGroupAgg(op, frame[inst.a], frame[inst.b]);
+                const res = if (comptime @import("builtin").mode == .small) unreachable else try self.evalIndexedDistinct(frame[inst.a], frame[inst.b]);
+                self.writeReg(frame, inst.dst, res);
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
+            .fast_group_count, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_index_sum, .fast_index_min, .fast_index_max => {
+                const inst = insts[pc];
+                const res = try self.evalGroup(inst, frame, &groups, code.move_flags[pc]);
                 self.writeReg(frame, inst.dst, res);
                 pc += 1;
                 try self.tick();
@@ -450,15 +457,6 @@ pub const Vm = struct {
                 const inst = insts[pc];
                 const inputs = frame[inst.a .. inst.a + 3];
                 const res = try self.evalFastWhereProjectSum(inputs[0], inputs[1], inputs[2]);
-                self.finishInputs(frame, inst.dst, inputs, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .fast_masked_gb => {
-                const inst = insts[pc];
-                const inputs = frame[inst.a .. inst.a + 5];
-                const res = try self.evalFastMaskedGb(inputs[0], inputs[1..5]);
                 self.finishInputs(frame, inst.dst, inputs, res);
                 pc += 1;
                 try self.tick();
@@ -991,6 +989,8 @@ pub const Vm = struct {
                         return self.evalMonad(verb, args[0]);
                     },
                     .composition => |comp| {
+                        if (@import("builtin").mode != .small and args.len == 1 and !args[0].isNil() and self.max_steps == 0 and join.isCountUnique(callee))
+                            return verbs_mod.cardinality(self.heap, args[0]);
                         const mid = try self.callValue(comp.g, args);
                         defer self.heap.release(mid);
                         return self.callValue(comp.f, &.{mid});
@@ -1169,18 +1169,46 @@ pub const Vm = struct {
         return adverbs_mod.evalAdverb(self, base_val, adv, &.{arg});
     }
 
-    fn evalFastGroupCount(self: *Vm, k_val: Value) KError!Value {
-        if (try verbs_mod.tryGroupedCount(self, k_val)) |res| return res;
-        const grouped = try verbs_mod.evalMonad(self, .eq, k_val);
-        defer self.heap.release(grouped);
-        return adverbs_mod.evalAdverb(self, Value.builtin(.count), .each, &.{grouped});
+    noinline fn evalIndexedDistinct(self: *Vm, v: Value, g: Value) KError!Value {
+        if (try verbs_mod.tryIndexReduce(self, null, v, g)) |res| return res;
+        const indexed = try self.evalDyad(.at, v, g);
+        defer self.heap.release(indexed);
+        const train = try self.heap.allocClosureComposition(Value.builtin(.take), Value.builtin(.find));
+        const f = Value.closurePtr(&train.header);
+        defer self.heap.release(f);
+        return adverbs_mod.evalAdverb(self, f, .each, &.{indexed});
     }
 
-    noinline fn evalFastGroupAgg(self: *Vm, op: verbs_mod.GroupAggOp, v_val: Value, k_val: Value) KError!Value {
-        if (try verbs_mod.tryGroupedAgg(self, op, v_val, k_val)) |res| return res;
-        const grouped = try verbs_mod.evalMonad(self, .eq, k_val);
-        defer self.heap.release(grouped);
-        const indexed = try verbs_mod.evalIndex(self, v_val, &.{grouped});
+    noinline fn evalGroup(self: *Vm, inst: compile_mod.Inst, frame: []const Value, cache: *verbs_mod.TableGroups, flags: u8) KError!Value {
+        const keep = @import("builtin").mode != .small and flags & MoveFlags.keep_groups != 0;
+        defer if (!keep) cache.clear(self.heap);
+        if (inst.op == .fast_group_count) {
+            const k = frame[inst.a];
+            if (try verbs_mod.tryGroupedCount(self, k, cache, keep)) |res| return res;
+            const grouped = try verbs_mod.evalMonad(self, .eq, k);
+            defer self.heap.release(grouped);
+            return adverbs_mod.evalAdverb(self, Value.builtin(.count), .each, &.{grouped});
+        }
+        const op: verbs_mod.GroupAggOp = switch (inst.op) {
+            .fast_group_sum, .fast_index_sum => .sum,
+            .fast_group_min, .fast_index_min => .min,
+            .fast_group_max, .fast_index_max => .max,
+            else => unreachable,
+        };
+        const saved = inst.op == .fast_index_sum or inst.op == .fast_index_min or inst.op == .fast_index_max;
+        const v_val = frame[inst.a];
+        const k_val = frame[inst.b];
+        const indexed = if (saved) blk: {
+            if (comptime @import("builtin").mode != .small) {
+                if (try verbs_mod.tryIndexReduce(self, op, v_val, k_val)) |res| return res;
+            }
+            break :blk try self.evalDyad(.at, v_val, k_val);
+        } else blk: {
+            if (try verbs_mod.tryGroupedAgg(self, op, v_val, k_val, cache, keep)) |res| return res;
+            const grouped = try verbs_mod.evalMonad(self, .eq, k_val);
+            defer self.heap.release(grouped);
+            break :blk try verbs_mod.evalIndex(self, v_val, &.{grouped});
+        };
         defer self.heap.release(indexed);
         const base_b: BuiltinId = switch (op) {
             .sum => .add,
@@ -1309,19 +1337,6 @@ pub const Vm = struct {
         const proj = try self.evalFastWhereProject(arr_val, m_val, col_val);
         defer self.heap.release(proj);
         return self.evalFastAdverb1(.sum_over, proj);
-    }
-
-    noinline fn evalFastMaskedGb(self: *Vm, callee: Value, args4: []const Value) KError!Value {
-        if ((callee.raw & Value.tag_mask) == Value.closure_tag) {
-            const clos: *ClosureObj = @fieldParentPtr("header", callee.asHeapHeader());
-            if (clos.payload == .native and self.default_gb_fn != null and clos.payload.native.fn_ptr == self.default_gb_fn.?) {
-                const fn_ptr: NativeFn = @ptrCast(@alignCast(clos.payload.native.fn_ptr));
-                return fn_ptr(clos.payload.native.user_ctx, self, args4);
-            }
-        }
-        const sub = try self.evalFastWhereIndex(args4[1], args4[3]);
-        defer self.heap.release(sub);
-        return self.callValue(callee, &.{ args4[0], sub, args4[2] });
     }
 
     fn isDefaultMathGlobal(self: *const Vm, sym_id: u32, math_idx: usize) bool {

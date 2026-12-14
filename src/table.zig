@@ -106,6 +106,7 @@ pub inline fn reduceTableColumns(
 /// Appends a single row dictionary `row` to table `t` (`t , row`).
 pub noinline fn tableAppendRow(heap: *Heap, t: *const TableObj, row: *const DictObj) KError!Value {
     const ncols = array_mod.arrayLen(t.columns.asObj());
+    if (!isArray(row.keys)) return error.Type;
     if (ncols != array_mod.arrayLen(row.keys.asObj())) return error.Domain;
     const new_vals = try array_mod.initDense(heap, .val, ncols);
     errdefer heap.release(new_vals);
@@ -126,11 +127,11 @@ pub noinline fn tableAppendRow(heap: *Heap, t: *const TableObj, row: *const Dict
 }
 
 /// Constructs a K dictionary `keys!values`.
-/// Both `keys` and `values` must be 1D arrays of equal length (or scalar promoted if 1-element key).
+/// Keys may also be a table of compound keys, one row per value.
 pub fn makeDict(heap: *Heap, keys: Value, values: Value) KError!Value {
     var k_owned = false;
     var v_owned = false;
-    const k_arr = if (isArray(keys)) keys else blk: {
+    const k_arr = if (isArray(keys) or isTable(keys)) keys else blk: {
         k_owned = true;
         break :blk try enlistScalar(heap, keys);
     };
@@ -142,7 +143,7 @@ pub fn makeDict(heap: *Heap, keys: Value, values: Value) KError!Value {
     };
     defer if (v_owned) heap.release(v_arr);
 
-    const klen = array_mod.axis0Len(k_arr.asObj());
+    const klen = if (isTable(k_arr)) tableRowCount(@fieldParentPtr("header", k_arr.asObj())) else array_mod.axis0Len(k_arr.asObj());
     const vlen = array_mod.axis0Len(v_arr.asObj());
     if (klen != vlen) return error.Length;
 
@@ -207,6 +208,7 @@ pub fn tableRowCount(t: *const TableObj) usize {
 }
 
 pub fn dictFindKey(heap: *Heap, d: *const DictObj, key: Value) KError!?usize {
+    if (isTable(d.keys)) return findRow(heap, @fieldParentPtr("header", d.keys.asObj()), key);
     const khdr = d.keys.asObj();
     const len = array_mod.arrayLen(khdr);
     if (khdr.dtype == .sym and key.isSym()) {
@@ -226,8 +228,42 @@ pub fn dictFindKey(heap: *Heap, d: *const DictObj, key: Value) KError!?usize {
     return null;
 }
 
+pub fn findRow(heap: *Heap, t: *const TableObj, row: Value) KError!?usize {
+    const n = array_mod.arrayLen(t.columns.asObj());
+    const dict: ?*const DictObj = if (isDict(row)) @fieldParentPtr("header", row.asObj()) else null;
+    const cells = if (dict) |d| d.values else row;
+    if (!isArray(cells)) return error.Type;
+    if (array_mod.axis0Len(cells.asObj()) != n) return error.Length;
+    const order = try heap.backing.alloc(usize, n);
+    defer heap.backing.free(order);
+    for (order, 0..) |*slot, i| {
+        slot.* = if (dict) |d| blk: {
+            if (!isArray(d.keys) or d.keys.asObj().dtype != .sym) return error.Type;
+            const sym = try array_mod.getElement(heap, t.columns.asObj(), i);
+            break :blk try dictFindKey(heap, d, sym) orelse return error.Domain;
+        } else i;
+    }
+    const cols = array_mod.contiguousSlice(.val, t.values.asObj()).?;
+    rows: for (0..tableRowCount(t)) |i| {
+        for (cols, 0..) |col, j| {
+            const a = try array_mod.getAxis0Item(heap, col.asObj(), i);
+            defer heap.release(a);
+            const b = try array_mod.getAxis0Item(heap, cells.asObj(), order[j]);
+            defer heap.release(b);
+            if (!try verbs.deepMatch(heap, a, b)) continue :rows;
+        }
+        return i;
+    }
+    return null;
+}
+
 pub fn dictLookup(heap: *Heap, d: *const DictObj, key: Value) KError!Value {
-    if (isArray(key)) {
+    if (isTable(d.keys) and isTable(key)) {
+        const rows = try @import("join.zig").findRows(heap, d.keys, key);
+        defer heap.release(rows);
+        return verbs.indexArrayByArrayNoWrap(heap, null, d.values.asObj(), rows.asObj());
+    }
+    if (isArray(key) and !isTable(d.keys)) {
         const klen = array_mod.arrayLen(key.asObj());
         const out = try array_mod.initDense(heap, .val, klen);
         errdefer heap.release(out);
@@ -462,20 +498,24 @@ pub fn tableLookupWithPool(heap: *Heap, pool: ?*morsel_mod.MorselPool, t: *const
         if (r < 0 or @as(usize, @intCast(r)) >= nrows) return error.Index;
         const ru: usize = @intCast(r);
         const ncols = array_mod.arrayLen(t.columns.asObj());
-        const row_vals = try array_mod.initDense(heap, .val, ncols);
-        errdefer heap.release(row_vals);
-        const dense: *DenseHeader = @fieldParentPtr("header", row_vals.asObj());
-        const slots = dense.payloadMut(.val);
-        @memset(slots, Value.nil());
-        for (0..ncols) |c| {
-            const col = try array_mod.getElement(heap, t.values.asObj(), c);
-            defer heap.release(col);
-            slots[c] = try array_mod.getElement(heap, col.asObj(), ru);
-        }
-        const tight = try tightenList(heap, row_vals);
-        errdefer heap.release(tight);
+        const tight = blk: {
+            const row_vals = try array_mod.initDense(heap, .val, ncols);
+            errdefer heap.release(row_vals);
+            const dense: *DenseHeader = @fieldParentPtr("header", row_vals.asObj());
+            const slots = dense.payloadMut(.val);
+            @memset(slots, Value.nil());
+            var homogeneous = true;
+            for (0..ncols) |c| {
+                const col = try array_mod.getElement(heap, t.values.asObj(), c);
+                defer heap.release(col);
+                slots[c] = try array_mod.getElement(heap, col.asObj(), ru);
+                if (slots[c].tag() != slots[0].tag()) homogeneous = false;
+            }
+            // Mixed numeric fields must round-trip without converting integers to floats.
+            break :blk if (homogeneous) try tightenList(heap, row_vals) else row_vals;
+        };
+        defer heap.release(tight);
         const d = try heap.allocDict(t.columns, tight);
-        heap.release(tight);
         return Value.obj(&d.header);
     }
 
@@ -542,6 +582,7 @@ pub fn tableLookupWithPool(heap: *Heap, pool: ?*morsel_mod.MorselPool, t: *const
 
 /// Inserts or updates `key -> val` in a dict, returning a new DictObj (preserving COW).
 pub fn dictSetEntry(heap: *Heap, d: *const DictObj, key: Value, val: Value) KError!Value {
+    if (isTable(d.keys)) return error.Type;
     const klen = array_mod.arrayLen(d.keys.asObj());
     const found = try dictFindKey(heap, d, key);
 

@@ -674,8 +674,9 @@ noinline fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
             }
         }
 
-        // Zero-allocation string lengths `#'sa` / `#:'sa` on `StringArray` (`offsets[i + 1] - offsets[i]`)
-        if (hdr.kind == .string_array) {
+        // Count each directly on string offsets or borrowed list elements.
+        const boxed = @import("builtin").mode != .small and hdr.dtype == .val and hdr.rank == 1 and hdr.kind == .dense_array;
+        if (hdr.kind == .string_array or boxed) {
             const is_count = (base.tag() == .builtin and (base.asBuiltin() == .take or base.asBuiltin() == .count)) or blk: {
                 if (base.tag() == .closure) {
                     const c: *const heap_mod.ClosureObj = @fieldParentPtr("header", base.asHeapHeader());
@@ -683,7 +684,20 @@ noinline fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
                 }
                 break :blk false;
             };
-            if (is_count) {
+            if (is_count and boxed and vm.max_steps == 0) {
+                const dense: *const DenseHeader = @fieldParentPtr("header", hdr);
+                const out = try table_mod.ValListBuilder.init(heap, dense.len);
+                errdefer out.deinit();
+                for (dense.payloadConst(.val), out.slots) |item, *slot| {
+                    try vm.checkCancelled();
+                    slot.* = if (isArray(item))
+                        try heap.intValue(@intCast(array_mod.axis0Len(item.asObj())))
+                    else
+                        try vm.callValue(base, &.{item});
+                }
+                return out.finishTighten();
+            }
+            if (is_count and !boxed) {
                 const sa: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
                 if (sa.len == 0) return array_mod.initDense(heap, .val, 0);
                 if (sa.bytes.len <= std.math.maxInt(i32)) {

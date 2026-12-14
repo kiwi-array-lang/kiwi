@@ -21,7 +21,6 @@ SYMBOL_DOCS = {
     "fromjson": "fromjson[s] parses a JSON string into Kiwi dicts, arrays, and scalars.",
     "fromparquet": "fromparquet[bytes] or fromparquet[cols;bytes;preds;syms;rgs] decodes an Apache Parquet buffer with column projection, RG pruning, .sym interning, and RG windowing.",
     "fromsafetensors": "fromsafetensors[bytes] or fromsafetensors[names;bytes] decodes a HuggingFace .safetensors buffer into a dict of tensors.",
-    "gb": "gb[keys;tbl;aggs] or gb[keys;tbl;aggs;mask] runs single-pass parallel multi-aggregate group-by (sum, min, max, avg, wavg, count, first, last, argmax, argmin).",
     "ij": "ij[keys;left;right] performs an inner equi-join (1:1 and 1:N right duplicates).",
     "lj": "lj[keys;left;right] performs a left equi-join, overlaying non-null values from right onto colliding non-key columns.",
     "log": "log[x] applies the elementwise natural logarithm.",

@@ -437,7 +437,7 @@ fn writeDict(
     symbols: *const SymbolTable,
     d: *const DictObj,
 ) KError!void {
-    const needs_key_parens = d.keys.isObj() and array_mod.arrayLen(d.keys.asObj()) <= 1 and
+    const needs_key_parens = d.keys.asObj().kind == .table or d.keys.isObj() and array_mod.arrayLen(d.keys.asObj()) <= 1 and
         !(array_mod.arrayLen(d.keys.asObj()) == 0 and (d.keys.asObj().dtype == .u8 or (d.keys.asObj().dtype == .val and !d.keys.asObj().flags.has_prototype)));
     if (needs_key_parens) try out.append(allocator, '(');
     try writeValue(allocator, out, heap, symbols, d.keys, true);
