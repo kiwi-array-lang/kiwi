@@ -454,6 +454,18 @@ fn monadSqrt(vm: *Vm, rhs: Value) KError!Value {
                     break :blk @fieldParentPtr("header", hdr);
                 } else try heap.allocDense(.f32, len, out_dims);
                 errdefer heap.releaseHeader(&out.header);
+                // Keep resident f32 inputs on the device for standalone unary percent.
+                if (comptime gpu_mod.is_gpu_host) {
+                    if (hdr.kind == .dense_array and hdr.dtype == .f32 and
+                        (hdr.flags.gpu_cached or (len >= 65_536 and (vm.gpu_mode == .metal or len >= gpu_mod.default_unary_min_len))))
+                    {
+                        if (vm.ensureGpu()) |g| {
+                            const src: *const DenseHeader = @fieldParentPtr("header", hdr);
+                            if ((hdr.flags.gpu_cached or len >= g.unary_min_len) and g.unaryF32Resident(.sqrt, src, out, len))
+                                return Value.obj(&out.header);
+                        }
+                    }
+                }
                 const dst = out.payloadMut(.f32);
                 if (array_mod.contiguousSlice(.f32, hdr)) |src| {
                     if ((comptime morsel_mod.supported) and vm.pool != null and len >= kernels.parallel_min_len) {
@@ -1170,6 +1182,20 @@ fn groupedResult(heap: *Heap, arena: std.mem.Allocator, keys: Value, ids: []cons
             }
         }
         if (@import("builtin").mode != .small and ids.len <= std.math.maxInt(i32)) {
+            // Partial counts from earlier reductions are typically packed
+            // to bytes or shorts. Their sums also fit i64 at this row bound.
+            if (op.reduce.op == .sum) {
+                inline for (.{ DType.i8, DType.i16 }) |dtype| {
+                    if (array_mod.contiguousSlice(dtype, v)) |src| {
+                        const acc = try arena.alloc(i64, n);
+                        @memset(acc, 0);
+                        for (ids, src) |id, x| acc[id] += x;
+                        const values = try packTightInts(heap, acc);
+                        defer heap.release(values);
+                        return table_mod.makeDict(heap, keys, values);
+                    }
+                }
+            }
             if (array_mod.contiguousSlice(.i32, v)) |src| {
                 // Split long dependency chains on hot groups across four lanes.
                 const striped = n <= 8192 and ids.len >= 16 * n;
@@ -1386,7 +1412,19 @@ fn reduceIndices(vm: *Vm, op: ?GroupAggOp, h: *const ObjHeader, vals: Value) KEr
     return result;
 }
 
-noinline fn packTightInts(heap: *Heap, vals: []const i64) KError!Value {
+/// Preserve ordinary null propagation and the order and packing of a Kiwi list.
+pub noinline fn packStats(heap: *Heap, fields: @import("compile.zig").Fields, stats: kernels.IntStats, rows: usize) KError!Value {
+    const all = [_]i64{ stats.sum, stats.min, stats.max, @intCast(rows) };
+    var out: [4]i64 = undefined;
+    for (out[0..fields.len], 0..) |*x, i| {
+        const j = fields.index(i);
+        x.* = if (j != 3 and stats.valid != rows) value_mod.int_null else all[j];
+    }
+    if (fields.len == 1) return heap.intValue(out[0]);
+    return packTightInts(heap, out[0..fields.len]);
+}
+
+pub noinline fn packTightInts(heap: *Heap, vals: []const i64) KError!Value {
     if (vals.len == 0) return array_mod.initDense(heap, .val, 0);
     var min_v: i64 = vals[0];
     var max_v: i64 = vals[0];
@@ -1757,6 +1795,58 @@ test "group sampling handles duplicate runs and wide sparse keys" {
     try std.testing.expect(!preferDirectGroups(&keys, 0, 65536));
 }
 
+test "ordered group labels preserve first occurrences across bitmap words" {
+    var keys: [100]i32 = @splat(-1);
+    keys[31] = 1;
+    keys[32] = 2;
+    keys[99] = 0;
+    const rows = [_]u32{ 0, 99, 31, 32 };
+    var scratch: [4]u32 = undefined;
+    var out: [4]i32 = undefined;
+    const bits = firstHitBits(&rows, &scratch);
+    try std.testing.expectEqualSlices(u32, &.{ 0x80000001, 1, 0, 8 }, bits);
+    orderedLabels(i32, &keys, bits, &out);
+    try std.testing.expectEqualSlices(i32, &.{ -1, 1, 2, 0 }, &out);
+    try std.testing.expect(firstHitBits(&rows, scratch[0..3]).len == 0);
+    try std.testing.expect(firstHitBits(&.{ 3, 2, 1, 0 }, &scratch).len == 0);
+}
+
+// All slots are populated. For a short prefix the linear scan costs less.
+noinline fn firstHitBits(rows: []const u32, scratch: []u32) []const u32 {
+    const last = std.mem.max(u32, rows);
+    const words = @as(usize, last) / 32 + 1;
+    if (last / 2 < rows.len or words > scratch.len) return &.{};
+    const bits = scratch[0..words];
+    @memset(bits, 0);
+    for (rows) |pos| bits[pos >> 5] |= @as(u32, 1) << @truncate(pos);
+    return bits;
+}
+
+noinline fn orderedLabels(comptime T: type, keys: []const T, bits: []const u32, key_out: []T) void {
+    var seen: usize = 0;
+    for (bits, 0..) |word, i| {
+        var mask = word;
+        while (mask != 0) : (mask &= mask - 1) {
+            key_out[seen] = keys[32 * i + @ctz(mask)];
+            seen += 1;
+        }
+    }
+    std.debug.assert(seen == key_out.len);
+}
+
+noinline fn mergeGroups(comptime Acc: type, totals: []Acc, first: []u32, span: usize, used: usize) usize {
+    // Merge in worker order, reusing the first worker's storage.
+    for (1..used) |w| {
+        for (0..span) |k| {
+            totals[k] += totals[w * span + k];
+            first[k] = @min(first[k], first[w * span + k]);
+        }
+    }
+    var n: usize = 0;
+    for (first[0..span]) |pos| n += @intFromBool(pos != std.math.maxInt(u32));
+    return n;
+}
+
 fn groupNumeric(
     comptime Acc: type,
     comptime dt: DType,
@@ -1797,17 +1887,7 @@ fn groupNumeric(
         break :blk 1;
     };
 
-    // Merge in worker order, reusing the first worker's storage.
-    for (1..used) |w| {
-        for (0..span) |k| {
-            totals[k] += totals[w * span + k];
-            first[k] = @min(first[k], first[w * span + k]);
-        }
-    }
-    // Reading the key prefix through the last new group is linear even
-    // when the first occurrences are in reverse or shuffled order.
-    var n: usize = 0;
-    for (first[0..span]) |pos| n += @intFromBool(pos != std.math.maxInt(u32));
+    const n = mergeGroups(Acc, totals, first, span, used);
     const labels = try array_mod.initDense(heap, dt, n);
     defer heap.release(labels);
     const key_out = @as(*DenseHeader, @fieldParentPtr("header", labels.asObj())).payloadMut(dt);
@@ -1827,18 +1907,31 @@ fn groupNumeric(
     };
     const result = try array_mod.initDense(heap, out_dt, n);
     const dst: *DenseHeader = @fieldParentPtr("header", result.asObj());
+    // The merge freed all worker slots after the first span. Reuse those
+    // words only when every position is known and the prefix is long.
+    const bits = if (first.len > span and n == span) firstHitBits(first[0..span], first[span..]) else &.{};
+    if (bits.len != 0) {
+        orderedLabels(dt.ElemType(), keys, bits, key_out);
+    }
     switch (out_dt) {
         inline .i8, .i16, .i32, .i64, .f64 => |t| {
             if ((t == .f64) != (Acc == f64)) unreachable;
             const out = dst.payloadMut(t);
-            var seen: usize = 0;
-            for (keys, 0..) |key, row| {
-                const off: usize = @intCast(@as(i64, key) - low);
-                if (first[off] == row) {
-                    key_out[seen] = key;
-                    out[seen] = if (Acc == u32) @intCast(totals[off]) else totals[off];
-                    seen += 1;
-                    if (seen == n) break;
+            if (bits.len != 0) {
+                for (key_out, out) |key, *item| {
+                    const off: usize = @intCast(@as(i64, key) - low);
+                    item.* = if (Acc == u32) @intCast(totals[off]) else totals[off];
+                }
+            } else {
+                var seen: usize = 0;
+                for (keys, 0..) |key, row| {
+                    const off: usize = @intCast(@as(i64, key) - low);
+                    if (first[off] == row) {
+                        key_out[seen] = key;
+                        out[seen] = if (Acc == u32) @intCast(totals[off]) else totals[off];
+                        seen += 1;
+                        if (seen == n) break;
+                    }
                 }
             }
         },
@@ -4024,6 +4117,11 @@ fn reshapeDims(vm: *Vm, rhs: Value, dims: []const usize) KError!Value {
         var cursor: usize = 0;
         return emptyShape(vm, rhs, dims, &cursor);
     }
+    if (dims.len > 1 and isArray(rhs)) {
+        const h = rhs.asObj();
+        if (h.rank == 1 and h.dtype.isNumeric() and array_mod.arrayLen(h) == total and (h.kind == .dense_array or h.kind == .strided_view))
+            return array_mod.reshape(heap, @constCast(h), dims);
+    }
     const count = try heap.intValue(std.math.cast(i64, total) orelse return error.OutOfMemory);
     defer heap.release(count);
     const flat = try dyadTakeReshape(vm, count, rhs);
@@ -6065,50 +6163,48 @@ fn writeJsonEscapedStr(allocator: std.mem.Allocator, out: *std.ArrayListUnmanage
     var start: usize = 0;
     for (bytes, 0..) |b, i| {
         if (b < 0x20 or b == '"' or b == '\\') {
-            if (i > start) try out.appendSlice(allocator, bytes[start..i]);
+            if (i > start) try render_mod.putBytes(out, allocator, bytes[start..i]);
             switch (b) {
-                '"' => try out.appendSlice(allocator, "\\\""),
-                '\\' => try out.appendSlice(allocator, "\\\\"),
-                '\n' => try out.appendSlice(allocator, "\\n"),
-                '\r' => try out.appendSlice(allocator, "\\r"),
-                '\t' => try out.appendSlice(allocator, "\\t"),
+                '"' => try render_mod.putBytes(out, allocator, "\\\""),
+                '\\' => try render_mod.putBytes(out, allocator, "\\\\"),
+                '\n' => try render_mod.putBytes(out, allocator, "\\n"),
+                '\r' => try render_mod.putBytes(out, allocator, "\\r"),
+                '\t' => try render_mod.putBytes(out, allocator, "\\t"),
                 else => {
                     var buf: [6]u8 = undefined;
                     const s = std.fmt.bufPrint(&buf, "\\u{x:0>4}", .{b}) catch unreachable;
-                    try out.appendSlice(allocator, s);
+                    try render_mod.putBytes(out, allocator, s);
                 },
             }
             start = i + 1;
         }
     }
-    if (start < bytes.len) try out.appendSlice(allocator, bytes[start..]);
-    try out.append(allocator, '"');
+    if (start < bytes.len) try render_mod.putBytes(out, allocator, bytes[start..]);
+    try render_mod.putByte(out, allocator, '"');
 }
 
 inline fn writeJsonInt(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: i64) KError!void {
     if (v == value_mod.int_null) {
-        try out.appendSlice(alloc, "null");
+        try render_mod.putBytes(out, alloc, "null");
     } else {
-        var buf: [32]u8 = undefined;
-        const s = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable;
-        try out.appendSlice(alloc, s);
+        try render_mod.putDecimal(out, alloc, v);
     }
 }
 
-inline fn writeJsonFloat(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), f: f64) KError!void {
+noinline fn writeJsonFloat(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), f: f64) KError!void {
     if (!std.math.isFinite(f)) {
-        try out.appendSlice(alloc, "null");
+        try render_mod.putBytes(out, alloc, "null");
     } else {
         var buf: [64]u8 = undefined;
         const s = std.fmt.bufPrint(&buf, "{d}", .{f}) catch unreachable;
-        try out.appendSlice(alloc, s);
+        try render_mod.putBytes(out, alloc, s);
     }
 }
 
 fn writeJsonDenseCell(vm: *Vm, out: *std.ArrayListUnmanaged(u8), col: *const DenseHeader, idx: usize) KError!void {
     const alloc = vm.allocator;
     switch (col.header.dtype) {
-        .bit => try out.appendSlice(alloc, if (array_mod.bitGet(col.payloadConst(.bit), idx)) "true" else "false"),
+        .bit => try render_mod.putBytes(out, alloc, if (array_mod.bitGet(col.payloadConst(.bit), idx)) "true" else "false"),
         .i8 => try writeJsonInt(alloc, out, col.payloadConst(.i8)[idx]),
         .i16 => try writeJsonInt(alloc, out, col.payloadConst(.i16)[idx]),
         .i32 => try writeJsonInt(alloc, out, col.payloadConst(.i32)[idx]),
@@ -6128,30 +6224,12 @@ noinline fn writeJsonRec(vm: *Vm, out: *std.ArrayListUnmanaged(u8), val: Value) 
     const alloc = vm.allocator;
     const heap = vm.heap;
     switch (val.tag()) {
-        .nil => try out.appendSlice(alloc, "null"),
-        .bool => try out.appendSlice(alloc, if (val.asBool()) "true" else "false"),
+        .nil => try render_mod.putBytes(out, alloc, "null"),
+        .bool => try render_mod.putBytes(out, alloc, if (val.asBool()) "true" else "false"),
         .char => try writeJsonEscapedStr(alloc, out, &.{val.asChar()}),
         .sym => try writeJsonEscapedStr(alloc, out, vm.symbols.nameOf(val.asSym())),
-        .int => {
-            const v = val.asInt();
-            if (v == value_mod.int_null) {
-                try out.appendSlice(alloc, "null");
-            } else {
-                var buf: [32]u8 = undefined;
-                const s = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable;
-                try out.appendSlice(alloc, s);
-            }
-        },
-        .float, .float32 => {
-            const f = val.asFloat();
-            if (!std.math.isFinite(f)) {
-                try out.appendSlice(alloc, "null");
-            } else {
-                var buf: [64]u8 = undefined;
-                const s = std.fmt.bufPrint(&buf, "{d}", .{f}) catch unreachable;
-                try out.appendSlice(alloc, s);
-            }
-        },
+        .int => try writeJsonInt(alloc, out, val.asInt()),
+        .float, .float32 => try writeJsonFloat(alloc, out, val.asFloat()),
         .obj => {
             const hdr = val.asObj();
             if (hdr.kind == .dict) {
@@ -6160,9 +6238,9 @@ noinline fn writeJsonRec(vm: *Vm, out: *std.ArrayListUnmanaged(u8), val: Value) 
                 const kh = d.keys.asObj();
                 const vh = d.values.asObj();
                 const n = array_mod.arrayLen(kh);
-                try out.append(alloc, '{');
+                try render_mod.putByte(out, alloc, '{');
                 for (0..n) |i| {
-                    if (i > 0) try out.append(alloc, ',');
+                    if (i > 0) try render_mod.putByte(out, alloc, ',');
                     const k = try array_mod.getElement(heap, kh, i);
                     defer heap.release(k);
                     if (k.isSym()) {
@@ -6176,27 +6254,27 @@ noinline fn writeJsonRec(vm: *Vm, out: *std.ArrayListUnmanaged(u8), val: Value) 
                         defer alloc.free(ks);
                         try writeJsonEscapedStr(alloc, out, ks);
                     }
-                    try out.append(alloc, ':');
+                    try render_mod.putByte(out, alloc, ':');
                     const v = try array_mod.getElement(heap, vh, i);
                     defer heap.release(v);
                     try writeJsonRec(vm, out, v);
                 }
-                try out.append(alloc, '}');
+                try render_mod.putByte(out, alloc, '}');
                 return;
             }
             if (hdr.kind == .table) {
                 const t: *const TableObj = @fieldParentPtr("header", hdr);
                 const ncols = array_mod.arrayLen(t.columns.asObj());
                 const nrows = table_mod.tableRowCount(t);
-                try out.append(alloc, '[');
+                try render_mod.putByte(out, alloc, '[');
                 if (nrows == 0 or ncols == 0) {
                     if (ncols == 0) {
                         for (0..nrows) |r| {
-                            if (r > 0) try out.append(alloc, ',');
-                            try out.appendSlice(alloc, "{}");
+                            if (r > 0) try render_mod.putByte(out, alloc, ',');
+                            try render_mod.putBytes(out, alloc, "{}");
                         }
                     }
-                    try out.append(alloc, ']');
+                    try render_mod.putByte(out, alloc, ']');
                     return;
                 }
 
@@ -6237,10 +6315,10 @@ noinline fn writeJsonRec(vm: *Vm, out: *std.ArrayListUnmanaged(u8), val: Value) 
                 try out.ensureUnusedCapacity(alloc, nrows * (prefix_buf.items.len + ncols * 8 + 2));
                 const pbytes = prefix_buf.items;
                 for (0..nrows) |r| {
-                    if (r > 0) try out.append(alloc, ',');
+                    if (r > 0) try render_mod.putByte(out, alloc, ',');
                     for (0..ncols) |c| {
                         const sp = spans[c];
-                        try out.appendSlice(alloc, pbytes[sp.off .. sp.off + sp.len]);
+                        try render_mod.putBytes(out, alloc, pbytes[sp.off .. sp.off + sp.len]);
                         const ch = cols[c];
                         if (ch.kind == .string_array) {
                             const sa: *const heap_mod.StringArray = @fieldParentPtr("header", ch);
@@ -6249,19 +6327,19 @@ noinline fn writeJsonRec(vm: *Vm, out: *std.ArrayListUnmanaged(u8), val: Value) 
                             try writeJsonDenseCell(vm, out, @fieldParentPtr("header", ch), r);
                         }
                     }
-                    try out.append(alloc, '}');
+                    try render_mod.putByte(out, alloc, '}');
                 }
-                try out.append(alloc, ']');
+                try render_mod.putByte(out, alloc, ']');
                 return;
             }
             if (hdr.kind == .string_array) {
                 const sa: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
-                try out.append(alloc, '[');
+                try render_mod.putByte(out, alloc, '[');
                 for (0..sa.len) |i| {
-                    if (i > 0) try out.append(alloc, ',');
+                    if (i > 0) try render_mod.putByte(out, alloc, ',');
                     try writeJsonEscapedStr(alloc, out, sa.sliceAt(i));
                 }
-                try out.append(alloc, ']');
+                try render_mod.putByte(out, alloc, ']');
                 return;
             }
             if (hdr.dtype == .u8 and hdr.rank == 1) {
@@ -6273,25 +6351,25 @@ noinline fn writeJsonRec(vm: *Vm, out: *std.ArrayListUnmanaged(u8), val: Value) 
             if (hdr.rank == 1 and hdr.dtype != .val) {
                 const dense = try array_mod.ensureDense(heap, @constCast(hdr));
                 defer heap.releaseHeader(&dense.header);
-                try out.append(alloc, '[');
+                try render_mod.putByte(out, alloc, '[');
                 for (0..dense.len) |i| {
                     if (i > 0) try out.append(alloc, ',');
                     try writeJsonDenseCell(vm, out, dense, i);
                 }
-                try out.append(alloc, ']');
+                try render_mod.putByte(out, alloc, ']');
                 return;
             }
             const n = array_mod.axis0Len(hdr);
-            try out.append(alloc, '[');
+            try render_mod.putByte(out, alloc, '[');
             for (0..n) |i| {
-                if (i > 0) try out.append(alloc, ',');
+                if (i > 0) try render_mod.putByte(out, alloc, ',');
                 const elem = try array_mod.getAxis0Item(heap, hdr, i);
                 defer heap.release(elem);
                 try writeJsonRec(vm, out, elem);
             }
-            try out.append(alloc, ']');
+            try render_mod.putByte(out, alloc, ']');
         },
-        else => try out.appendSlice(alloc, "null"),
+        else => try render_mod.putBytes(out, alloc, "null"),
     }
 }
 

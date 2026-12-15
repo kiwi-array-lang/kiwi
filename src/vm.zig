@@ -60,7 +60,10 @@ pub const Vm = struct {
     gpu: ?*gpu_mod.GpuContext = null,
     gpu_mode: gpu_mod.GpuMode = .off,
     gpu_tried_init: bool = false,
-    default_math_fns: [6]?*const anyopaque = @splat(null),
+    // A session can stream an immediate file projection. A null result
+    // means the name was rebound and must be called normally.
+    projected_reduction: ?*const fn (*Vm, Value, []const Value, compile_mod.ReductionOp, ?Value, ?Value) KError!?Value = null,
+    default_math_fns: [5]?*const anyopaque = @splat(null),
     globals: std.ArrayListUnmanaged(Value) = .empty,
     cancelled: std.atomic.Value(bool) = .init(false),
     max_steps: u64 = 0, // 0 = unlimited
@@ -178,7 +181,7 @@ pub const Vm = struct {
 
     fn runCodeOpts(self: *Vm, init_code: *const Code, init_args: []const Value, init_upvalues: []const Value, move_arg0: bool) KError!Value {
         var moved0 = false;
-        errdefer if (move_arg0 and !moved0 and init_args.len > 0 and init_args[0].isHeap()) self.heap.release(init_args[0]);
+        errdefer if (move_arg0 and !moved0 and init_args.len > 0) self.heap.release(init_args[0]);
         if (self.call_depth >= max_call_frames) return error.Domain;
         const init_needed: usize = @max(@as(usize, init_code.num_regs), @max(@as(usize, init_code.arity), init_args.len));
         if (self.reg_top + init_needed > self.regs.len) return error.Domain;
@@ -197,10 +200,7 @@ pub const Vm = struct {
         self.call_depth = entry_call_depth + 1;
 
         errdefer {
-            for (self.regs[entry_reg_top..self.reg_top]) |*slot| {
-                if (slot.isHeap()) self.heap.release(slot.*);
-                slot.* = Value.nil();
-            }
+            self.clearRegs(self.regs[entry_reg_top..self.reg_top]);
             self.reg_top = entry_reg_top;
             self.call_depth = entry_call_depth;
         }
@@ -212,17 +212,14 @@ pub const Vm = struct {
                     frame[0] = arg;
                     moved0 = true;
                 } else {
-                    frame[i] = if (arg.isHeap()) self.heap.retain(arg) else arg;
+                    frame[i] = self.heap.retain(arg);
                 }
             }
         }
 
         var insts = code.instructions.items(.inst);
         if (insts.len == 0) {
-            for (frame) |*slot| {
-                if (slot.isHeap()) self.heap.release(slot.*);
-                slot.* = Value.nil();
-            }
+            self.clearRegs(frame);
             self.reg_top = entry_reg_top;
             self.call_depth = entry_call_depth;
             return Value.nil();
@@ -252,7 +249,7 @@ pub const Vm = struct {
             .load_const => {
                 const inst = insts[pc];
                 const c = code.consts[inst.uimm16()];
-                const val = if (c.isHeap()) self.heap.retain(c) else c;
+                const val = self.heap.retain(c);
                 self.writeReg(frame, inst.dst, val);
                 pc += 1;
                 continue :dispatch insts[pc].op;
@@ -284,7 +281,7 @@ pub const Vm = struct {
                 const inst = insts[pc];
                 const id = if (inst.op == .load_global) inst.uimm16() else code.consts[inst.uimm16()].asSym();
                 const g = self.getGlobal(id) orelse return error.Name;
-                self.writeReg(frame, inst.dst, if (g.isHeap()) self.heap.retain(g) else g);
+                self.writeReg(frame, inst.dst, self.heap.retain(g));
                 pc += 1;
                 continue :dispatch insts[pc].op;
             },
@@ -299,7 +296,7 @@ pub const Vm = struct {
                 const inst = insts[pc];
                 if (inst.a >= upvalues.len) return error.Internal;
                 const uv = upvalues[inst.a];
-                self.writeReg(frame, inst.dst, if (uv.isHeap()) self.heap.retain(uv) else uv);
+                self.writeReg(frame, inst.dst, self.heap.retain(uv));
                 pc += 1;
                 continue :dispatch insts[pc].op;
             },
@@ -397,7 +394,7 @@ pub const Vm = struct {
                 try self.tick();
                 continue :dispatch insts[pc].op;
             },
-            .fast_group_count, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_index_sum, .fast_index_min, .fast_index_max => {
+            .fast_reduce, .fast_group_count, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_index_sum, .fast_index_min, .fast_index_max => {
                 const inst = insts[pc];
                 const res = try self.evalGroup(inst, frame, &groups, code.move_flags[pc]);
                 self.writeReg(frame, inst.dst, res);
@@ -432,14 +429,9 @@ pub const Vm = struct {
             .fast_where_index => {
                 const inst = insts[pc];
                 const res = try self.evalFastWhereIndex(frame[inst.a], frame[inst.b]);
-                const old_dst = frame[inst.dst];
-                frame[inst.dst] = Value.nil();
-                if (frame[inst.a].isHeap()) self.heap.release(frame[inst.a]);
-                frame[inst.a] = Value.nil();
-                if (frame[inst.b].isHeap()) self.heap.release(frame[inst.b]);
-                frame[inst.b] = Value.nil();
-                if (old_dst.isHeap()) self.heap.release(old_dst);
-                frame[inst.dst] = res;
+                self.writeReg(frame, inst.a, Value.nil());
+                self.writeReg(frame, inst.b, Value.nil());
+                self.writeReg(frame, inst.dst, res);
                 pc += 1;
                 try self.tick();
                 continue :dispatch insts[pc].op;
@@ -531,7 +523,7 @@ pub const Vm = struct {
                                 self.call_depth += 1;
                                 const new_frame = self.regs[new_base .. new_base + new_needed];
                                 for (call_args, 0..) |ca, ci| {
-                                    new_frame[ci] = if (ca.isHeap()) self.heap.retain(ca) else ca;
+                                    new_frame[ci] = self.heap.retain(ca);
                                 }
                                 code = target;
                                 upvalues = bc.upvalues;
@@ -565,10 +557,7 @@ pub const Vm = struct {
                 const inst = insts[pc];
                 const is_move = (code.move_flags[pc] & MoveFlags.move_a) != 0;
                 const ret_val = self.readReg(frame, inst.dst, is_move);
-                for (frame) |*slot| {
-                    if (slot.isHeap()) self.heap.release(slot.*);
-                    slot.* = Value.nil();
-                }
+                self.clearRegs(frame);
                 self.reg_top = base;
                 self.call_depth -= 1;
                 if (local_depth == 0) return ret_val;
@@ -853,18 +842,22 @@ pub const Vm = struct {
         return self.heap.retain(frame[idx]);
     }
 
+    fn clearRegs(self: *Vm, regs: []Value) void {
+        for (regs) |*slot| {
+            self.heap.release(slot.*);
+            slot.* = Value.nil();
+        }
+    }
+
     // A fused operation consumes the entire input window. Clear it before
     // writing the result because the destination can alias an input.
     fn finishInputs(self: *Vm, frame: []Value, dst: u8, inputs: []Value, res: Value) void {
-        for (inputs) |*slot| {
-            if (slot.isHeap()) self.heap.release(slot.*);
-            slot.* = Value.nil();
-        }
+        self.clearRegs(inputs);
         self.writeReg(frame, dst, res);
     }
 
     inline fn writeReg(self: *Vm, frame: []Value, idx: u8, val: Value) void {
-        if (frame[idx].isHeap()) self.heap.release(frame[idx]);
+        self.heap.release(frame[idx]);
         frame[idx] = val;
     }
 
@@ -889,14 +882,14 @@ pub const Vm = struct {
                 const target: *const Code = bc.code;
                 if (target.arity == 1) {
                     self.tick() catch |err| {
-                        if (owned_arg.isHeap()) self.heap.release(owned_arg);
+                        self.heap.release(owned_arg);
                         return err;
                     };
                     return self.runCodeOpts(target, &.{owned_arg}, bc.upvalues, true);
                 }
             }
         }
-        defer if (owned_arg.isHeap()) self.heap.release(owned_arg);
+        defer self.heap.release(owned_arg);
         return self.callValue(callee, &.{owned_arg});
     }
 
@@ -1179,16 +1172,89 @@ pub const Vm = struct {
         return adverbs_mod.evalAdverb(self, f, .each, &.{indexed});
     }
 
+    fn countGroups(self: *Vm, k: Value, cache: *verbs_mod.TableGroups, keep: bool) KError!Value {
+        if (try verbs_mod.tryGroupedCount(self, k, cache, keep)) |res| return res;
+        const grouped = try verbs_mod.evalMonad(self, .eq, k);
+        defer self.heap.release(grouped);
+        return adverbs_mod.evalAdverb(self, Value.builtin(.count), .each, &.{grouped});
+    }
+
+    fn reduceVector(self: *Vm, input: Value, op: compile_mod.ReductionOp, param: ?Value, threshold: ?Value) KError!?Value {
+        const h = array_mod.asArrayHeader(input) orelse return null;
+        if (h.rank != 1 or array_mod.arrayLen(h) == 0) return null;
+        if (op.selected()) {
+            const x = array_mod.contiguousSlice(.i64, h) orelse return null;
+            const fields = compile_mod.Fields.fromParam(param.?);
+            if (fields.len == 1 and fields.needsSum()) return try self.heap.intValue(kernels.sumAbove(x, if (threshold) |v| v.asInt() else value_mod.int_null));
+            if (threshold != null) return null;
+            const stats = kernels.IntStats.scan(x);
+            return try verbs_mod.packStats(self.heap, fields, stats, @intCast(stats.valid));
+        }
+        const limit = if (param) |v| v.asInt() else value_mod.int_null;
+        if (h.kind == .range_array and op != .stats)
+            return try self.heap.intValue(kernels.rangeAbove(@fieldParentPtr("header", h), limit) orelse return null);
+        const stats = if (h.kind == .range_array)
+            kernels.IntStats.fromRange(@fieldParentPtr("header", h)) orelse return null
+        else blk: {
+            if (h.dtype != .i64) return null;
+            const x = array_mod.contiguousSlice(.i64, h) orelse return null;
+            if (op == .valid or op == .filtered) return try self.heap.intValue(kernels.sumAbove(x, limit));
+            break :blk kernels.IntStats.reduce(x, self.pool);
+        };
+        return try verbs_mod.packStats(self.heap, compile_mod.Fields.fromParam(param.?), stats, array_mod.arrayLen(h));
+    }
+
     noinline fn evalGroup(self: *Vm, inst: compile_mod.Inst, frame: []const Value, cache: *verbs_mod.TableGroups, flags: u8) KError!Value {
         const keep = @import("builtin").mode != .small and flags & MoveFlags.keep_groups != 0;
         defer if (!keep) cache.clear(self.heap);
-        if (inst.op == .fast_group_count) {
-            const k = frame[inst.a];
-            if (try verbs_mod.tryGroupedCount(self, k, cache, keep)) |res| return res;
-            const grouped = try verbs_mod.evalMonad(self, .eq, k);
-            defer self.heap.release(grouped);
-            return adverbs_mod.evalAdverb(self, Value.builtin(.count), .each, &.{grouped});
+        if (inst.op == .fast_reduce) {
+            const call: compile_mod.ReductionCall = @bitCast(inst.b);
+            const op = call.op;
+            const regs = frame[inst.a..][0..call.registers()];
+            const callee = regs[0];
+            const args = regs[1..][0..call.argc];
+            const param = if (op.hasParameter()) regs[1 + @as(u8, call.argc)] else null;
+            const sel = 2 + @as(usize, call.argc);
+            const threshold = if (op.selected() and !regs[sel].isNil()) regs[sel] else null;
+            const scanned = if (call.argc == 0) try self.reduceVector(callee, op, param, threshold) else if (self.projected_reduction) |scan| try scan(self, callee, args, op, param, threshold) else null;
+            // A reader can return a table when the footer rules out streaming.
+            if (scanned) |v| if (!v.isObj() or v.asObj().kind != .table) {
+                if (!call.named) return v;
+                defer self.heap.release(v);
+                return self.evalDyad(.bang, regs[regs.len - 2], v);
+            };
+            const original = regs[regs.len - 1];
+            const column = if (call.argc == 0) self.heap.retain(callee) else blk: {
+                const table = scanned orelse try self.callValue(callee, args);
+                defer self.heap.release(table);
+                if (op == .paired) return self.callValue(original, &.{table});
+                break :blk try self.callValue(table, args[1..2]);
+            };
+            defer self.heap.release(column);
+            if (op.selected()) {
+                const subset = try self.callValue(regs[sel + 1], &.{column});
+                defer self.heap.release(subset);
+                if (op.hasLambda()) return self.callValue(original, &.{subset});
+                return self.evalFastAdverb1(switch (compile_mod.Fields.fromParam(param.?).order) {
+                    0 => .sum_over,
+                    1 => .min_over,
+                    else => .max_over,
+                }, subset);
+            }
+            if (op.hasLambda()) return self.callValue(original, &.{column});
+            if (op == .counts) return self.countGroups(column, cache, false);
+            if (op == .above) {
+                const mask = try self.evalDyad(.gt, column, param.?);
+                defer self.heap.release(mask);
+                return self.evalFastAdverb1(.sum_over, mask);
+            }
+            return self.evalFastAdverb1(switch (op) {
+                .min => .min_over,
+                .max => .max_over,
+                else => .sum_over,
+            }, column);
         }
+        if (inst.op == .fast_group_count) return self.countGroups(frame[inst.a], cache, keep);
         const op: verbs_mod.GroupAggOp = switch (inst.op) {
             .fast_group_sum, .fast_index_sum => .sum,
             .fast_group_min, .fast_index_min => .min,
@@ -1355,7 +1421,7 @@ pub const Vm = struct {
             return self.evalFusedFallback(plan, inputs);
         }
         if (plan.math_mask != 0) {
-            for (0..6) |mi| {
+            for (0..plan.math_syms.len) |mi| {
                 if ((plan.math_mask & fusion_mod.mathBit(@intCast(mi))) != 0) {
                     if (!self.isDefaultMathGlobal(plan.math_syms[mi], mi)) {
                         return self.evalFusedFallback(plan, inputs);
@@ -1457,9 +1523,7 @@ pub const Vm = struct {
             .sqrt => {
                 const rhs = try self.evalFusedFallbackNode(plan, inputs, node.a);
                 defer self.heap.release(rhs);
-                if (node.b == 0) return self.evalMonad(.percent, rhs);
-                const fn_val = self.getGlobal(plan.math_syms[5]) orelse return error.Name;
-                return self.callValue(fn_val, &.{rhs});
+                return self.evalMonad(.percent, rhs);
             },
             .exp, .log, .sin, .cos, .tanh => {
                 const rhs = try self.evalFusedFallbackNode(plan, inputs, node.a);

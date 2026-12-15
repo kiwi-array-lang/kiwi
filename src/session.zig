@@ -117,18 +117,15 @@ pub const Session = struct {
         try self.registerNative("sin", nativeSin, null, 1);
         try self.registerNative("cos", nativeCos, null, 1);
         try self.registerNative("tanh", nativeTanh, null, 1);
-        try self.registerNative("sqrt", nativeSqrt, null, 1);
         self.vm.default_math_fns = .{
             @ptrCast(&nativeExp),
             @ptrCast(&nativeLog),
             @ptrCast(&nativeSin),
             @ptrCast(&nativeCos),
             @ptrCast(&nativeTanh),
-            @ptrCast(&nativeSqrt),
         };
         try self.registerNative("matmul", nativeMatmul, null, 2);
         try self.registerNative("ema", nativeEma, null, 2);
-        try self.registerNative("reshape", nativeReshape, null, 2);
         try self.registerNative("date", nativeCivilDate, null, 3);
         try self.registerNative("fromcsv", nativeFromCsv, null, 1);
         try self.registerNative("tocsv", nativeToCsv, null, 1);
@@ -146,6 +143,7 @@ pub const Session = struct {
         if (comptime builtin.os.tag != .freestanding) {
             try self.registerNative("read", nativeRead, null, 1);
             try self.registerNative("write", nativeWrite, null, 2);
+            self.vm.projected_reduction = projectedReduction;
             try self.registerNative("readparquet", nativeReadParquet, @ptrCast(self), 1);
             try self.registerNative("pqmeta", nativePqMeta, @ptrCast(self), 1);
             try self.registerNative("readsafetensors", nativeReadSafetensors, @ptrCast(self), 1);
@@ -313,10 +311,6 @@ fn fnCos(x: f64) f64 {
 fn fnTanh(x: f64) f64 {
     return std.math.tanh(x);
 }
-fn fnSqrt(x: f64) f64 {
-    return if (x < 0) value_mod.floatNull() else @sqrt(x);
-}
-
 fn nativeExp(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     return unaryFloatNative(fnExp, .exp, vm, args);
 }
@@ -332,10 +326,6 @@ fn nativeCos(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
 fn nativeTanh(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     return unaryFloatNative(fnTanh, .tanh, vm, args);
 }
-fn nativeSqrt(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
-    return unaryFloatNative(fnSqrt, .sqrt, vm, args);
-}
-
 fn isObjGpuCached(hdr: *const heap_mod.ObjHeader) bool {
     if (hdr.flags.gpu_cached) return true;
     if (hdr.kind == .strided_view) {
@@ -355,37 +345,6 @@ fn nativeMatmul(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     const gpu = if (any_cached or array_mod.arrayLen(lh) >= min_dim or (lh.rank >= 2 and array_mod.arrayLen(lh) >= min_dim * min_dim)) vm.ensureGpu() else vm.gpu;
     if (try kernels.tryMatmulRowLists(vm.heap, gpu, vm.pool, lh, rh)) |mat_val| return mat_val;
     return kernels.matmul2DWithGpu(vm.heap, gpu, vm.pool, lh, rh);
-}
-
-/// Zero-copy N-D tensor reshape: `reshape[8 128 64; x]` -> flat rank-N view/array with identical element count.
-fn nativeReshape(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
-    if (args.len != 2) return error.Arity;
-    if (!table_mod.isArray(args[1])) return error.Type;
-    var dims: [heap_mod.max_rank]usize = undefined;
-    var ndims: usize = 0;
-    if (args[0].isInt()) {
-        const d = args[0].asInt();
-        if (d < 0) return error.Domain;
-        dims[0] = @intCast(d);
-        ndims = 1;
-    } else if (table_mod.isArray(args[0])) {
-        const sh = args[0].asObj();
-        if (!sh.dtype.isSignedInt() and sh.dtype != .bit) return error.Type;
-        const n = array_mod.arrayLen(sh);
-        if (n == 0 or n > heap_mod.max_rank) return error.Rank;
-        ndims = n;
-        for (0..n) |i| {
-            const elem = try array_mod.getElement(vm.heap, sh, i);
-            defer vm.heap.release(elem);
-            if (!elem.isInt()) return error.Type;
-            const d = elem.asInt();
-            if (d < 0) return error.Domain;
-            dims[i] = @intCast(d);
-        }
-    } else {
-        return error.Type;
-    }
-    return array_mod.reshape(vm.heap, @constCast(args[1].asObj()), dims[0..ndims]);
 }
 
 /// Howard Hinnant proleptic Gregorian civil date -> days since 2000-01-01 (K epoch).
@@ -892,7 +851,7 @@ fn nativeToIpc(ctx: ?*anyopaque, _: *Vm, args: []const Value) KError!Value {
 }
 
 /// Extracts a list of column-name slices from a K symbol, symbol vector, string, or list of strings/symbols.
-fn extractColNames(
+noinline fn extractColNames(
     alloc: std.mem.Allocator,
     vm: *Vm,
     val: Value,
@@ -1094,7 +1053,7 @@ const ExtractedSymSpec = struct {
     owned_slice: ?[]const []const u8 = null,
 };
 
-fn extractSymSpec(
+noinline fn extractSymSpec(
     alloc: std.mem.Allocator,
     vm: *Vm,
     v: Value,
@@ -1195,6 +1154,22 @@ fn nativeFromParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
     return error.Arity;
 }
 
+fn projectedReduction(vm: *Vm, callee: Value, args: []const Value, op: compile_mod.ReductionOp, param: ?Value, threshold: ?Value) KError!?Value {
+    if (comptime builtin.os.tag == .freestanding) return null;
+    if (callee.tag() != .closure) return null;
+    const c: *heap_mod.ClosureObj = @fieldParentPtr("header", callee.asHeapHeader());
+    if (c.payload != .native or c.payload.native.fn_ptr != @as(*const anyopaque, @ptrCast(&nativeReadParquet))) return null;
+    const mode: parquet_mod.ScanMode = switch (op) {
+        .counts => .auto_counts,
+        .sum => .auto_sum,
+        .min, .max => .{ .extreme = op == .max },
+        .stats, .selected_stats, .selected_scalar => .{ .fields = .{ .list = compile_mod.Fields.fromParam(param.?), .selected = op.selected(), .above = if (threshold) |v| v.asInt() else null } },
+        .paired => .{ .paired = if (param.?.isInt()) @floatFromInt(param.?.asInt()) else param.?.asFloat() },
+        else => .{ .predicate = .{ .op = op, .limit = if (param) |v| v.asInt() else 0 } },
+    };
+    return try parquetFileCall(c.payload.native.user_ctx, vm, args, mode);
+}
+
 /// Direct `pread` Apache Parquet file reader (single file, glob pattern, or list of file paths):
 /// - `readparquet["path"]` / `readparquet["dir/*.parquet"]` / `readparquet[("a.pq";"b.pq")]` -> all columns
 /// - `readparquet[path; cols]` -> projected columns only (`cols` = `()` for all)
@@ -1202,9 +1177,13 @@ fn nativeFromParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
 /// - `readparquet[path; cols; preds; sym_cols]` -> opt-in `.sym` interning for string columns (`1b`/`\`all` or col names). Mode 2 adds a packed <name>_is_null column per symbol column.
 /// - `readparquet[path; cols; preds; sym_cols; rgs]` -> global surviving row-group window (scalar int or int vector/range)
 fn nativeReadParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    return parquetFileCall(ctx, vm, args, .table);
+}
+
+noinline fn parquetFileCall(ctx: ?*anyopaque, vm: *Vm, args: []const Value, mode: parquet_mod.ScanMode) KError!Value {
     if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
     const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
-    if (args.len < 1 or args.len > 5) return error.Arity;
+    if (args.len == 0 or args.len > 5) return error.Arity;
 
     var owned_bufs: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
@@ -1226,6 +1205,8 @@ fn nativeReadParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
         null;
     defer if (cols_opt) |c| vm.allocator.free(c);
 
+    if (mode == .paired) return parquet_mod.scanFiles(sess, paths, cols_opt, &.{}, .{}, null, mode);
+    if (mode != .table and (cols_opt == null or cols_opt.?.len != 1)) return error.Domain;
     const preds = if (args.len >= 3 and !(args[2].isNil() or (table_mod.isArray(args[2]) and args[2].asObj().dtype == .val and array_mod.arrayLen(args[2].asObj()) == 0)))
         try extractPredicates(vm.allocator, vm, args[2], &owned_bufs, &owned_vals)
     else
@@ -1239,11 +1220,12 @@ fn nativeReadParquet(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
     defer if (sym_res.owned_slice) |s| vm.allocator.free(s);
 
     const rgs_opt: ?[]usize = if (args.len == 5)
-        try extractRgFilter(vm.allocator, vm.heap, args[4])
+        try extractRgFilter(vm.allocator, vm.heap, args[args.len - 1])
     else
         null;
     defer if (rgs_opt) |r| vm.allocator.free(r);
 
+    if (mode != .table) return parquet_mod.scanFiles(sess, paths, cols_opt, preds, sym_res.spec, rgs_opt, mode);
     return @call(.never_inline, parquet_mod.decodeParquetFiles, .{ sess, paths, cols_opt, preds, sym_res.spec, rgs_opt });
 }
 
@@ -2783,6 +2765,23 @@ test "distinct counts match explicit unique across key layouts and masks" {
     }
 }
 
+test "compact group probes resolve fingerprint collisions and grow without reordering" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        // Both i32 keys hash to 0xb02db807 in the low word of hashU64.
+        "k:+(,`key)!,791553839 521886439 791553839;((?k)?k)~0 1 0",
+        "v:1 2 3;(.+/'v@=k)~4 2",
+        "i:!524300;k:+(,`key)!,((1009*i),0 1009);d:(?k)?k;((524300#d)~i)&((-2#d)~0 1)",
+        "k:+(,`key)!,1 2 1 2;v:127 -128 127 -128;(.+/'v@=k)~254 -256",
+        "v:32767 -32768 32767 -32768;(.+/'v@=k)~65534 -65536",
+    }) |expr| {
+        const result = try s.eval(expr);
+        defer s.heap.release(result);
+        try std.testing.expect(result.isBool() and result.asBool());
+    }
+}
+
 test "grouped flag sums preserve empty matches and ignore bits past the slice" {
     const s = try Session.create(std.testing.allocator, .{});
     defer s.destroy();
@@ -2914,4 +2913,35 @@ test "first occurrence, lookup and classification of compound keys" {
             return error.TestUnexpectedResult;
         }
     }
+}
+
+test "exact numeric take shares storage and mutations stay independent" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{ .pool_budget_bytes = 0 });
+    defer s.destroy();
+    const matrix = try s.eval("x:1 2 3 4;r:2 2#x;r");
+    defer s.heap.release(matrix);
+    try std.testing.expectEqual(.strided_view, matrix.asObj().kind);
+    const out = try s.evalRender(alloc, "x[0]:9;r[0;1]:8;(r[0;0];x[1];r[0;1];x[0])");
+    defer alloc.free(out);
+    try std.testing.expectEqualStrings("1 2 8 9", out);
+    const cycled = try s.evalRender(alloc, "r:2 2#1 2 3;r[1;1]");
+    defer alloc.free(cycled);
+    try std.testing.expectEqualStrings("1", cycled);
+    const flat = try s.eval("v:3 2#,/2 3#1 2 3 4 5 6;v");
+    defer s.heap.release(flat);
+    try std.testing.expectEqual(.strided_view, flat.asObj().kind);
+    const check = try s.evalRender(alloc, "v[2;1]");
+    defer alloc.free(check);
+    try std.testing.expectEqualStrings("6", check);
+}
+
+test "removed names are free for ordinary functions" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    try std.testing.expectError(error.Name, s.eval("sqrt[4]"));
+    try std.testing.expectError(error.Name, s.eval("reshape[2 2;!4]"));
+    const out = try s.evalRender(std.testing.allocator, "sqrt:{x+1};reshape:{x-y};(sqrt[4];reshape[8;1])");
+    defer std.testing.allocator.free(out);
+    try std.testing.expectEqualStrings("5 7", out);
 }

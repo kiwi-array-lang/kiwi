@@ -40,6 +40,14 @@ pub const AccountingAllocator = struct {
         };
     }
 
+    /// Unknown allocators and unrestricted sessions have no known ceiling.
+    pub fn remaining(a: std.mem.Allocator) usize {
+        if (a.vtable != &vtable) return std.math.maxInt(usize);
+        const self: *const AccountingAllocator = @ptrCast(@alignCast(a.ptr));
+        const limit = self.max_live_bytes orelse return std.math.maxInt(usize);
+        return limit -| self.stats.live_bytes;
+    }
+
     pub fn snapshot(self: *const AccountingAllocator) Stats {
         return self.stats;
     }

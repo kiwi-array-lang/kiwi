@@ -1691,6 +1691,93 @@ fn scanIntWithPromotion(
 // Reductions (`+/`, `&/`, `|/`) — O(1) range, @popCount bit, SIMD + MorselPool
 // ---------------------------------------------------------------------------
 
+pub const IntStats = struct {
+    sum: i64 = 0,
+    min: i64 = std.math.maxInt(i64),
+    max: i64 = std.math.minInt(i64),
+    valid: i64 = 0,
+
+    pub noinline fn scan(values: []align(1) const i64) IntStats {
+        var out = IntStats{};
+        for (values) |x| {
+            if (x == value_mod.int_null) continue;
+            out.sum +%= x;
+            out.min = @min(out.min, x);
+            out.max = @max(out.max, x);
+            out.valid += 1;
+        }
+        return out;
+    }
+
+    // A missing value poisons all ordinary reductions except count.
+    // Check once per block so the inner loop can reduce several lanes.
+    pub noinline fn dense(values: []const i64) IntStats {
+        var out = IntStats{};
+        var at: usize = 0;
+        while (at < values.len) {
+            const end = @min(values.len, at + 1024);
+            for (values[at..end]) |x| {
+                out.sum +%= x;
+                out.min = @min(out.min, x);
+                out.max = @max(out.max, x);
+            }
+            if (out.min == value_mod.int_null) return out;
+            at = end;
+        }
+        out.valid = @intCast(values.len);
+        return out;
+    }
+
+    fn merge(self: *IntStats, other: IntStats) void {
+        self.sum +%= other.sum;
+        self.min = @min(self.min, other.min);
+        self.max = @max(self.max, other.max);
+        self.valid += other.valid;
+    }
+
+    pub fn reduce(values: []const i64, pool: ?*MorselPool) IntStats {
+        if (!morsel_mod.supported or pool == null or values.len < parallel_min_len) return dense(values);
+        // Keep the early exit for common nulls before waking workers.
+        var out = dense(values[0..1024]);
+        if (out.valid == 0) return out;
+        var partials: [morsel_mod.max_workers]IntStats = @splat(.{});
+        const Ctx = struct {
+            src: []const i64,
+            parts: []IntStats,
+            fn run(ctx: @This(), w: usize, r: morsel_mod.Range) void {
+                const part = &ctx.parts[w];
+                if (part.min != value_mod.int_null) part.merge(dense(ctx.src[r.start..r.end]));
+            }
+        };
+        const rest = values[1024..];
+        const used = pool.?.run(rest.len, morsel_mod.default_grain, 8, Ctx{ .src = rest, .parts = &partials }, Ctx.run);
+        for (partials[0..used]) |part| out.merge(part);
+        return out;
+    }
+
+    pub fn fromRange(r: *const RangeArray) ?IntStats {
+        if (r.len == 0 or r.hasIntNull()) return null;
+        const last = std.math.cast(i64, @as(i128, r.start) + @as(i128, @intCast(r.len - 1)) * r.step) orelse return null;
+        return .{ .min = @min(r.start, last), .max = @max(r.start, last), .sum = std.math.cast(i64, rangeSum(r)) orelse return null, .valid = @intCast(r.len) };
+    }
+};
+
+// Trim a unit-stride range to its values above the literal threshold.
+pub fn rangeAbove(r: *const RangeArray, limit: i64) ?i64 {
+    if (r.len > std.math.maxInt(u32) or r.hasIntNull() or (r.step != 1 and r.step != -1)) return null;
+    const last = @as(i128, r.start) + (@as(i128, r.len) - 1) * r.step;
+    const hi = @max(r.start, last);
+    const lo = @max(@min(r.start, last), @as(i128, limit) + 1);
+    if (lo > hi) return 0;
+    return std.math.cast(i64, @divExact((lo + hi) * (hi - lo + 1), 2));
+}
+
+pub noinline fn sumAbove(values: []align(1) const i64, limit: i64) i64 {
+    var total: i64 = 0;
+    for (values) |x| total +%= if (x > limit) x else 0;
+    return total;
+}
+
 fn rangeSum(r: *const RangeArray) i128 {
     const n: i128 = r.len;
     const ends = 2 * @as(i128, r.start) + (n - 1) * r.step;
@@ -2098,7 +2185,7 @@ noinline fn expandWhereBitWords(words: []const u64, w_base: usize, dst: []i32) v
         }
 
         const w_pop = @popCount(raw_word);
-        if (w_pop <= 2) {
+        if (w_pop <= 2 or pos + 64 > dst.len) {
             var w = raw_word;
             while (w != 0) {
                 dst[pos] = word_base + @as(i32, @intCast(@ctz(w)));
@@ -2108,23 +2195,14 @@ noinline fn expandWhereBitWords(words: []const u64, w_base: usize, dst: []i32) v
             continue;
         }
 
-        inline for (0..8) |bi| {
-            const b: u8 = @truncate(raw_word >> (bi * 8));
-            if (b != 0) {
-                const byte_base: i32 = word_base + @as(i32, bi * 8);
-                const pop: usize = @popCount(b);
-                if (pos + 8 <= dst.len) {
-                    const offs: V8 = @intCast(where_byte_lut[b]);
-                    dst[pos..][0..8].* = @as(V8, @splat(byte_base)) + offs;
-                    pos += pop;
-                } else {
-                    const lut_row: [8]u8 = where_byte_lut[b];
-                    for (0..pop) |k| {
-                        dst[pos] = byte_base + @as(i32, lut_row[k]);
-                        pos += 1;
-                    }
-                }
-            }
+        // A complete store for every byte avoids an unpredictable empty-byte
+        // branch. Keep speculative lanes inside this worker's output slice.
+        for (0..8) |bi| {
+            const b: u8 = @truncate(raw_word >> @intCast(bi * 8));
+            const byte_base = word_base + @as(i32, @intCast(bi * 8));
+            const offs: V8 = @intCast(where_byte_lut[b]);
+            dst[pos..][0..8].* = @as(V8, @splat(byte_base)) + offs;
+            pos += @popCount(b);
         }
     }
 }
@@ -2542,11 +2620,35 @@ pub noinline fn topKIndices(
     }
 }
 
-noinline fn maskedFloatSumRange(comptime T: type, src: []const T, words: []const u64, w_start: usize, w_end: usize, total_len: usize) T {
+// A page boundary must not change the sparse-word decision or the
+// addition order. Both in-memory and streaming masks use this reducer.
+pub fn MaskedSumState(comptime T: type) type {
     const V4 = @Vector(4, T);
-    const zero_v: V4 = @splat(0);
-    var acc_v: V4 = @splat(0);
-    var acc_s: T = 0;
+    return struct {
+        lanes: V4 = @splat(0),
+        scalar: T = 0,
+
+        pub inline fn word(self: *@This(), src: []const T, mask: u64) void {
+            var w = mask;
+            if (w == 0) return;
+            if (T == f64 and src.len >= 64 and @popCount(w) >= 16) {
+                var k: usize = 0;
+                while (k < 64) : (k += 4) {
+                    const bits: @Vector(4, bool) = @bitCast(@as(u4, @truncate(w)));
+                    const v: V4 = src[k..][0..4].*;
+                    self.lanes += @select(T, bits, v, @as(V4, @splat(0)));
+                    w >>= 4;
+                }
+            } else while (w != 0) : (w &= w - 1) self.scalar += src[@ctz(w)];
+        }
+        pub fn finish(self: *const @This()) T {
+            return self.scalar + @reduce(.Add, self.lanes);
+        }
+    };
+}
+
+noinline fn maskedFloatSumRange(comptime T: type, src: []const T, words: []const u64, w_start: usize, w_end: usize, total_len: usize) T {
+    var state = MaskedSumState(T){};
     const last_word = (total_len - 1) >> 6;
     const rem = total_len & 63;
     const tail_mask: u64 = if (rem == 0) std.math.maxInt(u64) else (@as(u64, 1) << @intCast(rem)) - 1;
@@ -2555,32 +2657,9 @@ noinline fn maskedFloatSumRange(comptime T: type, src: []const T, words: []const
     while (wi < w_end) : (wi += 1) {
         var w = words[wi];
         if (wi == last_word) w &= tail_mask;
-        if (w == 0) continue;
-        const base = wi << 6;
-        if (comptime T == f64) {
-            if (@popCount(w) < 16 or base + 64 > total_len) {
-                while (w != 0) {
-                    const bit: usize = @ctz(w);
-                    acc_s += src[base + bit];
-                    w &= w - 1;
-                }
-            } else {
-                var k: usize = 0;
-                while (k < 64) : (k += 4) {
-                    const bits: @Vector(4, bool) = @bitCast(@as(u4, @truncate(w >> @intCast(k))));
-                    const v: V4 = src[base + k ..][0..4].*;
-                    acc_v += @select(T, bits, v, zero_v);
-                }
-            }
-        } else {
-            while (w != 0) {
-                const bit: usize = @ctz(w);
-                acc_s += src[base + bit];
-                w &= w - 1;
-            }
-        }
+        state.word(src[wi << 6 ..], w);
     }
-    return acc_s + @reduce(.Add, acc_v);
+    return state.finish();
 }
 
 noinline fn maskedFloatDotRange(comptime T: type, a: []const T, b: []const T, words: []const u64, w_start: usize, w_end: usize, total_len: usize) T {
@@ -3654,11 +3733,61 @@ pub fn findVector(heap: *Heap, haystack_hdr: *const ObjHeader, queries_hdr: *con
     return Value.obj(&out.header);
 }
 
+// Merge ordered probes without a hash table. Leave the cursor at the first
+// equal key so duplicates on either side retain first-match semantics.
+fn orderedFind(comptime T: type, hay: []const T, queries: []const T, dst: []i32, missing: i32) bool {
+    if (hay.len < 1024 or queries.len == 0 or hay[0] > hay[hay.len - 1]) return false;
+    const span = hay[hay.len - 1] -% hay[0];
+    // A sample can rule out a merge but never proves ordering.
+    const few = queries.len < hay.len / 64;
+    var consecutive = span == hay.len - 1;
+    if (!consecutive and !few) {
+        for (1..@min(queries.len, 16)) |i| if (queries[i] < queries[i - 1]) return false;
+    }
+    if (hay[hay.len - 2] > hay[hay.len - 1]) return false;
+    for (hay[1..], hay[0 .. hay.len - 1]) |key, prev| {
+        if (key < prev) return false;
+        if (key == prev) consecutive = false;
+    }
+    if (consecutive) {
+        for (queries, dst) |q, *d| {
+            const i = q -% hay[0];
+            d.* = if (i >= 0 and i <= span) @intCast(i) else missing;
+        }
+        return true;
+    }
+    if (few) {
+        for (queries, dst) |q, *d| {
+            var lo: usize = 0;
+            var hi: usize = hay.len;
+            while (lo < hi) {
+                const m = lo + (hi - lo) / 2;
+                if (hay[m] < q) lo = m + 1 else hi = m;
+            }
+            d.* = if (lo < hay.len and hay[lo] == q) @intCast(lo) else missing;
+        }
+        return true;
+    }
+    var i: usize = 0;
+    var last = queries[0];
+    for (queries, dst) |q, *d| {
+        if (q < last) return false;
+        last = q;
+        while (i < hay.len and hay[i] < q) i += 1;
+        d.* = if (i < hay.len and hay[i] == q) @intCast(i) else missing;
+    }
+    return true;
+}
+
 /// Homogeneous vector find and single-key left joins share first-match
 /// semantics. The caller chooses its own sentinel for unmatched rows.
 pub noinline fn findFirstRows(alloc: std.mem.Allocator, hay_dense: *const DenseHeader, qry_dense: *const DenseHeader, dst: []i32, not_found: i32) KError!void {
     std.debug.assert(hay_dense.header.dtype == qry_dense.header.dtype);
     std.debug.assert(dst.len == qry_dense.len and hay_dense.len <= std.math.maxInt(i32));
+    switch (hay_dense.header.dtype) {
+        inline .i32, .i64 => |dt| if (orderedFind(dt.ElemType(), hay_dense.payloadConst(dt), qry_dense.payloadConst(dt), dst, not_found)) return,
+        else => {},
+    }
     const map = try KeyIndex.init(alloc, hay_dense, .rows);
     defer map.deinit(alloc);
     for (0..hay_dense.len) |i| _ = map.firstRow(i);
@@ -5111,4 +5240,43 @@ test "scalar i32 products fit exactly when both extrema fit" {
             }
         }
     }
+}
+
+test "where expands byte masks without touching the next worker's slice" {
+    for (0..256) |mask| {
+        const words = [_]u64{ 0, 1, @as(u64, mask) * 0x0101010101010101, ~@as(u64, 0), @as(u64, mask) << 56 };
+        var dst: [words.len * 64 + 1]i32 = @splat(-1);
+        var n: usize = 0;
+        for (words) |w| n += @popCount(w);
+        expandWhereBitWords(&words, 3, dst[0..n]);
+        var at: usize = 0;
+        for (words, 3..) |word, wi| {
+            var w = word;
+            while (w != 0) : (w &= w - 1) {
+                try std.testing.expectEqual(@as(i32, @intCast(wi * 64 + @ctz(w))), dst[at]);
+                at += 1;
+            }
+        }
+        try std.testing.expectEqual(@as(i32, -1), dst[n]);
+    }
+}
+
+test "ordered first match covers gaps, duplicate queries, misses and late inversions" {
+    var hay: [2048]i64 = undefined;
+    for (&hay, 0..) |*x, i| x.* = @as(i64, @intCast(i / 2)) * 2 - 512;
+    var few: [4]i32 = undefined;
+    try std.testing.expect(orderedFind(i64, &hay, &.{ -512, 1534, -511, 0 }, &few, -1));
+    try std.testing.expectEqualSlices(i32, &.{ 0, 2046, -1, 512 }, &few);
+    var queries: [128]i64 = undefined;
+    var out: [128]i32 = undefined;
+    for (&queries, 0..) |*q, i| q.* = @as(i64, @intCast(i / 2)) - 20;
+    try std.testing.expect(orderedFind(i64, &hay, &queries, &out, -1));
+    for (out, queries) |row, q| try std.testing.expectEqual(if (@mod(q, 2) == 0) q + 512 else -1, @as(i64, row));
+    queries[127] = -512;
+    try std.testing.expect(!orderedFind(i64, &hay, &queries, &out, -1));
+    hay[2044] = 4000;
+    try std.testing.expect(!orderedFind(i64, &hay, &.{0}, few[0..1], -1));
+    for (&hay, 0..) |*x, i| x.* = std.math.minInt(i64) + @as(i64, @intCast(i));
+    try std.testing.expect(orderedFind(i64, &hay, &.{ std.math.maxInt(i64), hay[3], hay[3], hay[0] }, &few, 2048));
+    try std.testing.expectEqualSlices(i32, &.{ 2048, 3, 3, 0 }, &few);
 }

@@ -118,23 +118,30 @@ noinline fn evalOver(vm: *Vm, base: Value, args: []const Value) KError!Value {
                 cur = next;
             }
         }
-        // Fast O(1) / single-memcpy raze `,/ M` on a contiguous rank >= 2 dense array
-        if (base.tag() == .builtin and base.asBuiltin() == .concat and isArray(x) and x.asObj().kind == .dense_array and x.asObj().rank >= 2) {
-            const d: *const DenseHeader = @fieldParentPtr("header", x.asObj());
-            var s_buf: [1]usize = undefined;
-            const dims = d.dimsSlice(&s_buf);
-            if (d.len > 0 and d.header.dtype != .bit) {
-                var new_dims: [heap_mod.max_rank]usize = undefined;
-                new_dims[0] = dims[0] * dims[1];
-                for (2..dims.len) |ax| new_dims[ax - 1] = dims[ax];
-                const out_d = try heap.allocDense(d.header.dtype, d.len, if (dims.len > 2) new_dims[0 .. dims.len - 1] else null);
-                d.syncToHost();
-                const nbytes = d.len * d.header.dtype.elemBytes();
-                @memcpy((out_d.rawBytes() + heap_mod.dense_payload_offset)[0..nbytes], (d.rawBytesConst() + heap_mod.dense_payload_offset)[0..nbytes]);
-                if (d.header.dtype == .val) {
-                    for (out_d.payloadMut(.val)) |v| _ = heap.retain(v);
+        // Raze merges the first two axes. A contiguous numeric result can
+        // share storage even when the input is itself a view.
+        if (base.tag() == .builtin and base.asBuiltin() == .concat and isArray(x)) {
+            const h = x.asObj();
+            if (h.rank >= 2 and array_mod.arrayLen(h) > 0 and
+                (h.kind == .dense_array or h.kind == .strided_view))
+            {
+                var scratch: [1]usize = undefined;
+                const dims = array_mod.arrayDims(h, &scratch);
+                var shape: [heap_mod.max_rank]usize = undefined;
+                shape[0] = dims[0] * dims[1];
+                @memcpy(shape[1 .. dims.len - 1], dims[2..]);
+                if (h.dtype.isNumeric()) return array_mod.reshape(heap, @constCast(h), shape[0 .. dims.len - 1]);
+                if (h.kind == .dense_array) {
+                    const d: *const DenseHeader = @fieldParentPtr("header", h);
+                    const out_d = try heap.allocDense(h.dtype, d.len, if (dims.len > 2) shape[0 .. dims.len - 1] else null);
+                    d.syncToHost();
+                    const nbytes = d.len * h.dtype.elemBytes();
+                    @memcpy((out_d.rawBytes() + heap_mod.dense_payload_offset)[0..nbytes], (d.rawBytesConst() + heap_mod.dense_payload_offset)[0..nbytes]);
+                    if (h.dtype == .val) for (out_d.payloadMut(.val)) |v| {
+                        _ = heap.retain(v);
+                    };
+                    return Value.obj(&out_d.header);
                 }
-                return Value.obj(&out_d.header);
             }
         }
         // General left fold over array elements (along axis 0)

@@ -175,7 +175,7 @@ pub fn contiguousSlice(comptime dt: DType, hdr: *const ObjHeader) ?[]const dt.El
     }
 }
 
-pub fn initDense(heap: *Heap, dt: DType, elem_len: usize) KError!Value {
+pub noinline fn initDense(heap: *Heap, dt: DType, elem_len: usize) KError!Value {
     const dense = try heap.allocDense(dt, elem_len, null);
     return Value.obj(&dense.header);
 }

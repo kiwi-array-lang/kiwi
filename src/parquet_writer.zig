@@ -16,28 +16,30 @@ const Field = extern struct {
 };
 
 // Compact Thrift. Field headers consist of the ID delta and wire type.
+// Share the small metadata encoders across the schema, pages and footer
+// to keep the bridge within its binary size budget.
 const Compact = struct {
     buf: Bytes = .empty,
 
-    fn byte(c: *Compact, b: u8) !void {
+    noinline fn byte(c: *Compact, b: u8) !void {
         try c.buf.append(alloc, b);
     }
-    fn uint(c: *Compact, value: u64) !void {
+    noinline fn uint(c: *Compact, value: u64) !void {
         var n = value;
         while (n >= 128) : (n >>= 7) try c.byte(@as(u8, @truncate(n)) | 128);
         try c.byte(@intCast(n));
     }
-    fn number(c: *Compact, header: u8, n: u64) !void {
+    noinline fn number(c: *Compact, header: u8, n: u64) !void {
         if (n > std.math.maxInt(i64) or (header & 15 == 5 and n > std.math.maxInt(i32))) return error.Overflow;
         try c.byte(header);
         try c.uint(n << 1);
     }
-    fn binary(c: *Compact, header: u8, data: []const u8) !void {
+    noinline fn binary(c: *Compact, header: u8, data: []const u8) !void {
         try c.byte(header);
         try c.uint(data.len);
         try c.buf.appendSlice(alloc, data);
     }
-    fn list(c: *Compact, header: u8, wire: u8, len: usize) !void {
+    noinline fn list(c: *Compact, header: u8, wire: u8, len: usize) !void {
         try c.byte(header);
         try c.byte(@as(u8, @intCast(@min(len, 15))) << 4 | wire);
         if (len >= 15) try c.uint(len);
@@ -233,15 +235,21 @@ const Writer = struct {
         }
         var data: []const u8 = raw;
         var encoding: u8 = 0;
-        if ((f.kind == 6 or (f.kind == 5 and valid >= 1024) or f.kind == 10) and valid >= 32 and
+        const trend = typ == 2 and valid >= 32 and pages.trend(raw[raw.len - 8 * valid ..]);
+        if ((typ == 6 or (typ == 5 and valid >= 1024) or (typ == 2 and !trend)) and valid >= 32 and
             // A large Arrow dictionary usually indicates a high-cardinality
             // column. Avoid building a second dictionary just to discard it.
             (a.dictionary == null or a.dictionary.?.length <= @as(i64, @intCast(@min(valid / 2, 65536)))))
         {
-            try w.dict.resize(alloc, raw.len + 2 * valid + 24);
+            // Compressed doubles may need a full byte-stream split after
+            // a failed dictionary probe. Reserve once and touch only the
+            // compact prefix if the dictionary succeeds.
+            const scratch = pages.dictionaryCapacity(raw.len, valid, typ);
+            const split_size = if (typ == 5 and w.compress != null) raw.len else 0;
+            try w.dict.resize(alloc, @max(scratch, split_size));
             const dst = w.dict.items;
             var parts: [2]usize = undefined;
-            const used = pages.dictionary(raw.ptr, raw.len, valid, typ, dst.ptr, dst.len, &parts);
+            const used = pages.dictionary(raw.ptr, raw.len, valid, typ, dst.ptr, dst.len, w.codec == 6, &parts);
             if (used != 0) {
                 info.raw = try w.page(dst[0..parts[1]], parts[0], true, 0);
                 info.prefix = w.offset - info.start;
@@ -250,14 +258,17 @@ const Writer = struct {
                 info.encodings |= 1 << 8;
             }
         }
-        if (encoding == 0 and valid >= 32 and (f.kind == 2 or (f.kind == 5 and w.compress != null)) and
-            (w.compress == null or pages.diverse(raw[raw.len - 8 * valid ..])))
+        if (encoding == 0 and valid >= 32 and
+            (trend or (typ == 5 and w.compress != null and pages.diverse(raw[raw.len - 8 * valid ..]))))
         {
-            try w.dict.resize(alloc, raw.len);
-            const dst = w.dict.items;
             const levels = raw.len - 8 * valid;
+            // Budget roughly 16 bits per delta across the page, including
+            // room for a ten-byte minimum and four widths per block.
+            const capacity = if (typ == 2) @min(raw.len, levels + 16 + 270 * ((valid + 126) / 128)) else raw.len;
+            try w.dict.resize(alloc, capacity);
+            const dst = w.dict.items;
             @memcpy(dst[0..levels], raw[0..levels]);
-            if (f.kind == 2) {
+            if (typ == 2) {
                 if (pages.delta(raw[levels..], dst[levels..])) |size| {
                     encoding = 5;
                     data = dst[0 .. levels + size];
@@ -304,7 +315,14 @@ const Writer = struct {
         const start = w.offset;
         try w.write(c.buf.items);
         try w.write(w.metadata.buf.items);
-        try w.write("\x28\x04Kiwi\x00");
+        // Modern min_value/max_value statistics require an explicit
+        // type-defined order for each leaf. The schema is flat.
+        c.buf.clearRetainingCapacity();
+        try c.binary(0x28, "Kiwi");
+        try c.list(0x19, 12, w.fields.len);
+        for (w.fields) |_| try c.buf.appendSlice(alloc, &.{ 0x1c, 0, 0 });
+        try c.byte(0);
+        try w.write(c.buf.items);
         var length: [4]u8 = undefined;
         std.mem.writeInt(u32, &length, std.math.cast(u32, w.offset - start) orelse return error.Overflow, .little);
         try w.write(&length);

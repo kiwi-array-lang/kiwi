@@ -13,6 +13,21 @@ const DictObj = heap_mod.DictObj;
 const TableObj = heap_mod.TableObj;
 const SymbolTable = compile_mod.SymbolTable;
 
+// Share buffer growth and copy code across rendering and JSON output.
+// Write decimal digits directly into the list on numeric hot paths.
+pub noinline fn putDecimal(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: i64) KError!void {
+    try out.ensureUnusedCapacity(a, 20);
+    const digits = std.fmt.bufPrint(out.unusedCapacitySlice(), "{d}", .{v}) catch unreachable;
+    out.items.len += digits.len;
+}
+
+pub noinline fn putByte(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, b: u8) KError!void {
+    try out.append(a, b);
+}
+pub noinline fn putBytes(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, b: []const u8) KError!void {
+    try out.appendSlice(a, b);
+}
+
 /// Formats `val` in canonical K / Growler syntax (no trailing newline).
 pub fn formatValue(
     allocator: std.mem.Allocator,
@@ -37,7 +52,7 @@ fn writeValue(
     switch (val.tag()) {
         .nil => {},
         .bool => {
-            try out.appendSlice(allocator, if (val.asBool()) "1b" else "0b");
+            try putBytes(out, allocator, if (val.asBool()) "1b" else "0b");
         },
         .int => try writeInt(allocator, out, val.asInt()),
         .float, .float32 => try writeFloat(allocator, out, val.asFloat(), true),
@@ -46,20 +61,20 @@ fn writeValue(
             if (c >= 0x80) {
                 var buf: [4]u8 = undefined;
                 const s = std.fmt.bufPrint(&buf, "0x{x:0>2}", .{c}) catch unreachable;
-                try out.appendSlice(allocator, s);
+                try putBytes(out, allocator, s);
             } else {
-                try out.append(allocator, '"');
+                try putByte(out, allocator, '"');
                 try writeEscapedByte(allocator, out, c);
-                try out.append(allocator, '"');
+                try putByte(out, allocator, '"');
             }
         },
         .sym => try writeSym(allocator, out, symbols.nameOf(val.asSym())),
         .builtin => {
             const ch = builtinSymbolChar(val.asBuiltin());
             if (ch) |b| {
-                try out.append(allocator, b);
+                try putByte(out, allocator, b);
             } else {
-                try out.appendSlice(allocator, @tagName(val.asBuiltin()));
+                try putBytes(out, allocator, @tagName(val.asBuiltin()));
             }
         },
         .closure => {
@@ -72,7 +87,7 @@ fn writeValue(
                 .dense_array, .strided_view, .range_array, .string_array => try writeArray(allocator, out, heap, symbols, hdr, in_parens),
                 .dict => try writeDict(allocator, out, heap, symbols, @fieldParentPtr("header", hdr)),
                 .table => try writeTable(allocator, out, heap, symbols, @fieldParentPtr("header", hdr)),
-                else => try out.appendSlice(allocator, "<obj>"),
+                else => try putBytes(out, allocator, "<obj>"),
             }
         },
     }
@@ -80,41 +95,39 @@ fn writeValue(
 
 fn writeInt(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: i64) KError!void {
     if (v == value_mod.int_null) {
-        try out.appendSlice(allocator, "0N");
+        try putBytes(out, allocator, "0N");
         return;
     }
     if (v == std.math.maxInt(i64)) {
-        try out.appendSlice(allocator, "0W");
+        try putBytes(out, allocator, "0W");
         return;
     }
     if (v == std.math.minInt(i64) + 1) {
-        try out.appendSlice(allocator, "-0W");
+        try putBytes(out, allocator, "-0W");
         return;
     }
-    var buf: [32]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable;
-    try out.appendSlice(allocator, s);
+    try putDecimal(out, allocator, v);
 }
 
 fn writeFloat(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: f64, ensure_dot: bool) KError!void {
     if (std.math.isNan(v)) {
-        try out.appendSlice(allocator, "0n");
+        try putBytes(out, allocator, "0n");
         return;
     }
     if (std.math.isPositiveInf(v)) {
-        try out.appendSlice(allocator, "0w");
+        try putBytes(out, allocator, "0w");
         return;
     }
     if (std.math.isNegativeInf(v)) {
-        try out.appendSlice(allocator, "-0w");
+        try putBytes(out, allocator, "-0w");
         return;
     }
     if (v == 0.0) {
         const neg = (@as(u64, @bitCast(v)) >> 63) != 0;
         if (neg) {
-            try out.appendSlice(allocator, if (ensure_dot) "-0.0" else "-0");
+            try putBytes(out, allocator, if (ensure_dot) "-0.0" else "-0");
         } else {
-            try out.appendSlice(allocator, if (ensure_dot) "0.0" else "0");
+            try putBytes(out, allocator, if (ensure_dot) "0.0" else "0");
         }
         return;
     }
@@ -124,34 +137,34 @@ fn writeFloat(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v:
         std.fmt.bufPrint(&buf, "{e}", .{v}) catch unreachable
     else
         std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable;
-    try out.appendSlice(allocator, s);
+    try putBytes(out, allocator, s);
     if (ensure_dot and std.mem.indexOfAny(u8, s, ".eE") == null) {
-        try out.appendSlice(allocator, ".0");
+        try putBytes(out, allocator, ".0");
     }
 }
 
 fn writeEscapedByte(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), b: u8) KError!void {
     switch (b) {
-        '\\' => try out.appendSlice(allocator, "\\\\"),
-        '"' => try out.appendSlice(allocator, "\\\""),
-        '\n' => try out.appendSlice(allocator, "\\n"),
-        '\t' => try out.appendSlice(allocator, "\\t"),
-        '\r' => try out.appendSlice(allocator, "\\r"),
-        0 => try out.appendSlice(allocator, "\\0"),
+        '\\' => try putBytes(out, allocator, "\\\\"),
+        '"' => try putBytes(out, allocator, "\\\""),
+        '\n' => try putBytes(out, allocator, "\\n"),
+        '\t' => try putBytes(out, allocator, "\\t"),
+        '\r' => try putBytes(out, allocator, "\\r"),
+        0 => try putBytes(out, allocator, "\\0"),
         else => {
             if (b >= 0x20 and b <= 0x7e) {
-                try out.append(allocator, b);
+                try putByte(out, allocator, b);
             } else {
                 var buf: [4]u8 = undefined;
                 const s = std.fmt.bufPrint(&buf, "\\x{x:0>2}", .{b}) catch unreachable;
-                try out.appendSlice(allocator, s);
+                try putBytes(out, allocator, s);
             }
         },
     }
 }
 
 fn writeSym(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), name: []const u8) KError!void {
-    try out.append(allocator, '`');
+    try putByte(out, allocator, '`');
     if (name.len == 0) return;
     var needs_quote = false;
     for (name) |c| {
@@ -162,11 +175,11 @@ fn writeSym(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), name
         }
     }
     if (!needs_quote) {
-        try out.appendSlice(allocator, name);
+        try putBytes(out, allocator, name);
     } else {
-        try out.append(allocator, '"');
+        try putByte(out, allocator, '"');
         for (name) |c| try writeEscapedByte(allocator, out, c);
-        try out.append(allocator, '"');
+        try putByte(out, allocator, '"');
     }
 }
 
@@ -187,30 +200,30 @@ fn writeArray(
         if (rows == 0) {
             const row = try @import("verbs.zig").itemFill(heap, hdr);
             defer heap.release(row);
-            try out.appendSlice(allocator, "0#,");
+            try putBytes(out, allocator, "0#,");
             return writeValue(allocator, out, heap, symbols, row, true);
         }
         if (rows == 1) {
-            try out.append(allocator, ',');
+            try putByte(out, allocator, ',');
             const row0 = try array_mod.getAxis0Item(heap, hdr, 0);
             defer heap.release(row0);
             try writeValue(allocator, out, heap, symbols, row0, true);
             return;
         }
-        try out.append(allocator, '(');
+        try putByte(out, allocator, '(');
         for (0..rows) |r| {
             if (r > 0) {
                 if (!in_parens) {
-                    try out.appendSlice(allocator, "\n ");
+                    try putBytes(out, allocator, "\n ");
                 } else {
-                    try out.append(allocator, ';');
+                    try putByte(out, allocator, ';');
                 }
             }
             const row = try array_mod.getAxis0Item(heap, hdr, r);
             defer heap.release(row);
             try writeValue(allocator, out, heap, symbols, row, true);
         }
-        try out.append(allocator, ')');
+        try putByte(out, allocator, ')');
         return;
     }
 
@@ -218,39 +231,39 @@ fn writeArray(
     switch (hdr.dtype) {
         .bit => {
             if (len == 0) {
-                try out.appendSlice(allocator, "!0");
+                try putBytes(out, allocator, "!0");
                 return;
             }
             if (len == 1) {
                 const elem = try array_mod.getElement(heap, hdr, 0);
-                try out.appendSlice(allocator, if (elem.asBool()) ",1b" else ",0b");
+                try putBytes(out, allocator, if (elem.asBool()) ",1b" else ",0b");
                 return;
             }
             for (0..len) |i| {
                 const elem = try array_mod.getElement(heap, hdr, i);
-                try out.append(allocator, if (elem.asBool()) '1' else '0');
+                try putByte(out, allocator, if (elem.asBool()) '1' else '0');
             }
-            try out.append(allocator, 'b');
+            try putByte(out, allocator, 'b');
         },
         .u8 => {
             if (len == 0) {
-                try out.appendSlice(allocator, "\"\"");
+                try putBytes(out, allocator, "\"\"");
                 return;
             }
-            if (len == 1) try out.append(allocator, ',');
-            try out.append(allocator, '"');
+            if (len == 1) try putByte(out, allocator, ',');
+            try putByte(out, allocator, '"');
             for (0..len) |i| {
                 const elem = try array_mod.getElement(heap, hdr, i);
                 try writeEscapedByte(allocator, out, elem.asChar());
             }
-            try out.append(allocator, '"');
+            try putByte(out, allocator, '"');
         },
         .i8, .i16, .i32, .i64 => {
             if (len == 0) {
-                try out.appendSlice(allocator, "!0");
+                try putBytes(out, allocator, "!0");
                 return;
             }
-            if (len == 1) try out.append(allocator, ',');
+            if (len == 1) try putByte(out, allocator, ',');
             for (0..len) |i| {
                 if (i > 0) try out.append(allocator, ' ');
                 const elem = try array_mod.getElement(heap, hdr, i);
@@ -260,10 +273,10 @@ fn writeArray(
         },
         .f16, .bf16, .f32, .f64 => {
             if (len == 0) {
-                try out.appendSlice(allocator, "0#0n");
+                try putBytes(out, allocator, "0#0n");
                 return;
             }
-            if (len == 1) try out.append(allocator, ',');
+            if (len == 1) try putByte(out, allocator, ',');
             for (0..len) |i| {
                 if (i > 0) try out.append(allocator, ' ');
                 const elem = try array_mod.getElement(heap, hdr, i);
@@ -272,10 +285,10 @@ fn writeArray(
         },
         .sym => {
             if (len == 0) {
-                try out.appendSlice(allocator, "0#`");
+                try putBytes(out, allocator, "0#`");
                 return;
             }
-            if (len == 1) try out.append(allocator, ',');
+            if (len == 1) try putByte(out, allocator, ',');
             for (0..len) |i| {
                 const elem = try array_mod.getElement(heap, hdr, i);
                 try writeSym(allocator, out, symbols.nameOf(elem.asSym()));
@@ -284,10 +297,10 @@ fn writeArray(
         .val => {
             if (len == 0) {
                 if (hdr.prototype()) |p| {
-                    try out.appendSlice(allocator, "0#,");
+                    try putBytes(out, allocator, "0#,");
                     return writeValue(allocator, out, heap, symbols, p, true);
                 }
-                try out.appendSlice(allocator, "()");
+                try putBytes(out, allocator, "()");
                 return;
             }
             if (hdr.kind == .string_array) {
@@ -302,41 +315,41 @@ fn writeArray(
                     }
                 }.run;
                 if (len == 1) {
-                    try out.append(allocator, ',');
+                    try putByte(out, allocator, ',');
                     return writeRawStr(allocator, out, sa.sliceAt(0));
                 }
-                try out.append(allocator, '(');
+                try putByte(out, allocator, '(');
                 for (0..len) |i| {
                     if (i > 0) {
-                        if (!in_parens) try out.appendSlice(allocator, "\n ") else try out.append(allocator, ';');
+                        if (!in_parens) try putBytes(out, allocator, "\n ") else try putByte(out, allocator, ';');
                     }
                     try writeRawStr(allocator, out, sa.sliceAt(i));
                 }
-                try out.append(allocator, ')');
+                try putByte(out, allocator, ')');
                 return;
             }
             if (len == 1) {
-                try out.append(allocator, ',');
+                try putByte(out, allocator, ',');
                 const elem = try array_mod.getElement(heap, hdr, 0);
                 defer heap.release(elem);
                 try writeValue(allocator, out, heap, symbols, elem, true);
                 return;
             }
             const multiline = !in_parens and hasCompoundElement(heap, hdr, len);
-            try out.append(allocator, '(');
+            try putByte(out, allocator, '(');
             for (0..len) |i| {
                 if (i > 0) {
                     if (multiline) {
-                        try out.appendSlice(allocator, "\n ");
+                        try putBytes(out, allocator, "\n ");
                     } else {
-                        try out.append(allocator, ';');
+                        try putByte(out, allocator, ';');
                     }
                 }
                 const elem = try array_mod.getElement(heap, hdr, i);
                 defer heap.release(elem);
                 try writeValue(allocator, out, heap, symbols, elem, true);
             }
-            try out.append(allocator, ')');
+            try putByte(out, allocator, ')');
         },
     }
 }
@@ -361,17 +374,17 @@ fn writeClosure(
         .bytecode => |bc| {
             const code: *const compile_mod.Code = bc.code;
             if (code.source.len > 0) {
-                try out.appendSlice(allocator, code.source);
+                try putBytes(out, allocator, code.source);
             } else {
-                try out.appendSlice(allocator, "{...}");
+                try putBytes(out, allocator, "{...}");
             }
         },
         .forced_monad => |fm| {
             if (builtinSymbolChar(fm.verb)) |b| {
-                try out.append(allocator, b);
-                try out.append(allocator, ':');
+                try putByte(out, allocator, b);
+                try putByte(out, allocator, ':');
             } else {
-                try out.appendSlice(allocator, @tagName(fm.verb));
+                try putBytes(out, allocator, @tagName(fm.verb));
             }
         },
         .derived => |d| {
@@ -384,11 +397,11 @@ fn writeClosure(
                 .each_left => "\\:",
                 .each_prior => "':",
             };
-            try out.appendSlice(allocator, adv_str);
+            try putBytes(out, allocator, adv_str);
         },
         .composition => |comp| {
             try writeValue(allocator, out, heap, symbols, comp.f, true);
-            if (comp.f.tag() == .builtin and comp.f.asBuiltin() == .apply) try out.append(allocator, ':');
+            if (comp.f.tag() == .builtin and comp.f.asBuiltin() == .apply) try putByte(out, allocator, ':');
             try writeValue(allocator, out, heap, symbols, comp.g, true);
         },
         .projection => |proj| {
@@ -401,14 +414,14 @@ fn writeClosure(
                 return;
             }
             try writeValue(allocator, out, heap, symbols, proj.callee, true);
-            try out.append(allocator, '[');
+            try putByte(out, allocator, '[');
             for (proj.args, 0..) |a, i| {
-                if (i > 0) try out.append(allocator, ';');
+                if (i > 0) try putByte(out, allocator, ';');
                 if (!a.isNil()) try writeValue(allocator, out, heap, symbols, a, true);
             }
-            try out.append(allocator, ']');
+            try putByte(out, allocator, ']');
         },
-        .native => try out.appendSlice(allocator, "{native}"),
+        .native => try putBytes(out, allocator, "{native}"),
     }
 }
 
@@ -423,7 +436,7 @@ fn writeFlatElem(
     switch (dt) {
         .i8, .i16, .i32, .i64 => try writeInt(allocator, out, elem.asInt()),
         .f16, .bf16, .f32, .f64 => try writeFloat(allocator, out, elem.asFloat(), false),
-        .bit => try out.append(allocator, if (elem.asBool()) '1' else '0'),
+        .bit => try putByte(out, allocator, if (elem.asBool()) '1' else '0'),
         .u8 => try writeEscapedByte(allocator, out, elem.asChar()),
         .sym => try writeSym(allocator, out, symbols.nameOf(elem.asSym())),
         .val => try writeValue(allocator, out, heap, symbols, elem, true),
@@ -439,10 +452,10 @@ fn writeDict(
 ) KError!void {
     const needs_key_parens = d.keys.asObj().kind == .table or d.keys.isObj() and array_mod.arrayLen(d.keys.asObj()) <= 1 and
         !(array_mod.arrayLen(d.keys.asObj()) == 0 and (d.keys.asObj().dtype == .u8 or (d.keys.asObj().dtype == .val and !d.keys.asObj().flags.has_prototype)));
-    if (needs_key_parens) try out.append(allocator, '(');
+    if (needs_key_parens) try putByte(out, allocator, '(');
     try writeValue(allocator, out, heap, symbols, d.keys, true);
-    if (needs_key_parens) try out.append(allocator, ')');
-    try out.append(allocator, '!');
+    if (needs_key_parens) try putByte(out, allocator, ')');
+    try putByte(out, allocator, '!');
     try writeValue(allocator, out, heap, symbols, d.values, true);
 }
 
@@ -453,12 +466,12 @@ fn writeTable(
     symbols: *const SymbolTable,
     t: *const TableObj,
 ) KError!void {
-    try out.append(allocator, '+');
+    try putByte(out, allocator, '+');
     const needs_col_parens = t.columns.isObj() and array_mod.arrayLen(t.columns.asObj()) <= 1;
-    if (needs_col_parens) try out.append(allocator, '(');
+    if (needs_col_parens) try putByte(out, allocator, '(');
     try writeValue(allocator, out, heap, symbols, t.columns, true);
-    if (needs_col_parens) try out.append(allocator, ')');
-    try out.append(allocator, '!');
+    if (needs_col_parens) try putByte(out, allocator, ')');
+    try putByte(out, allocator, '!');
     try writeValue(allocator, out, heap, symbols, t.values, true);
 }
 

@@ -79,6 +79,7 @@ pub const Opcode = enum(u8) {
     fast_dot,
     fast_classify,
     fast_cardinality,
+    fast_reduce,
     fast_group_count,
     fast_group_sum,
     fast_group_min,
@@ -169,6 +170,67 @@ pub const FastAdverbOp = enum(u8) {
     sum_scan, // +\
     min_scan, // &\
     max_scan, // |\
+};
+
+// A reduction consumes one evaluated argument or a guarded file projection.
+// Keep the original closure for fallback on unsupported inputs.
+pub const ReductionOp = enum(u4) {
+    counts,
+    sum,
+    min,
+    max,
+    above,
+    filtered,
+    valid,
+    stats,
+    selected_stats,
+    selected_scalar,
+    paired,
+
+    pub fn selected(op: ReductionOp) bool {
+        return op == .selected_stats or op == .selected_scalar;
+    }
+
+    pub fn hasLambda(op: ReductionOp) bool {
+        return op == .selected_stats or op == .filtered or op == .valid or op == .stats or op == .paired;
+    }
+
+    pub fn hasParameter(op: ReductionOp) bool {
+        return op.selected() or op == .stats or op == .above or op == .filtered or op == .paired;
+    }
+};
+
+/// One scalar or an ordered list of two to four reductions of the same input. Each
+/// two-bit index selects a field in (sum, min, max, count).
+pub const Fields = packed struct(u16) {
+    order: u8 = 0,
+    len: u4 = 0,
+    mask: u4 = 0,
+
+    pub fn fromParam(param: Value) Fields {
+        return @bitCast(@as(i16, @intCast(param.asInt())));
+    }
+
+    pub fn needsSum(self: Fields) bool {
+        return self.mask & 1 != 0;
+    }
+
+    pub fn index(self: Fields, i: usize) u2 {
+        return @truncate(self.order >> @intCast(2 * i));
+    }
+};
+
+/// Operand b of fast_reduce. Register layout is input (or reader and
+/// arguments), optional parameter, optional selection
+/// (threshold and closure), keys, fallback reduction lambda.
+pub const ReductionCall = packed struct(u8) {
+    op: ReductionOp,
+    argc: u3,
+    named: bool = false,
+
+    pub fn registers(call: ReductionCall) u8 {
+        return 1 + @as(u8, call.argc) + @intFromBool(call.op.hasLambda()) + @intFromBool(call.op.hasParameter()) + @intFromBool(call.named) + @as(u8, if (call.op.selected()) 2 else 0);
+    }
 };
 
 pub const UpvalueSpec = struct {
@@ -322,7 +384,7 @@ const Compiler = struct {
         self.insts.deinit(self.allocator);
     }
 
-    fn allocReg(self: *Compiler) KError!u8 {
+    noinline fn allocReg(self: *Compiler) KError!u8 {
         if (self.next_reg >= 250) return error.Domain;
         const r = self.next_reg;
         self.next_reg += 1;
@@ -473,7 +535,7 @@ const Compiler = struct {
         try self.compileExpr(root, dst);
         _ = try self.emit(.{ .op = .ret, .dst = dst, .a = 0, .b = 0 });
 
-        const move_flags = try computeMoveFlags(self.allocator, self.insts.items(.inst), self.fused_plans.items, self.children.items, @intCast(self.locals.items.len));
+        const move_flags = try computeMoveFlags(self.allocator, self.insts.items(.inst), self.fused_plans.items, self.children.items);
 
         const out = self.allocator.create(Code) catch |err| {
             self.allocator.free(move_flags);
@@ -775,8 +837,27 @@ const Compiler = struct {
                 // 2) `+/ x`, `+\ x`, `&/ x`, `&\ x`, `|/ x`, `|\ x` -> zero-alloc `fast_adverb_1`
                 // 3) `#' =k` and `(+/'|&/'||/') v@=k` -> single-pass O(G)-memory grouped aggregation!
                 if (args.len == 1) {
+                    if (self.ast.nodes.items[a.callee] == .lambda) {
+                        if (comptime @import("builtin").os.tag != .freestanding) {
+                            if (try self.compilePairedSum(a.callee, args[0], dst)) return;
+                        }
+                        if (try self.compileReduction(args[0], dst, .filtered, a.callee)) return;
+                    }
+                    // Give a direct file projection priority over predicate fusion.
+                    const adverb = self.matchFastAdverb1(a.callee);
+                    if (adverb) |fast_op| {
+                        if (fast_op == .sum_over or fast_op == .min_over or fast_op == .max_over) {
+                            const op: ReductionOp = switch (fast_op) {
+                                .sum_over => .sum,
+                                .min_over => .min,
+                                .max_over => .max,
+                                else => unreachable,
+                            };
+                            if (try self.compileReduction(args[0], dst, op, null)) return;
+                        }
+                    }
                     if (try self.tryCompileFused(idx, dst)) return;
-                    if (self.matchFastAdverb1(a.callee)) |fast_op| {
+                    if (adverb) |fast_op| {
                         const mark = self.next_reg;
                         defer self.freeRegTo(mark);
                         if (fast_op == .sum_over) {
@@ -841,6 +922,7 @@ const Compiler = struct {
                     if (self.matchFastGroup(a.callee, args[0])) |fg| {
                         const mark = self.next_reg;
                         defer self.freeRegTo(mark);
+                        if (fg.op == .fast_group_count and try self.compileReduction(fg.k_node, dst, .counts, null)) return;
                         const k_reg = try self.allocReg();
                         try self.compileExpr(fg.k_node, k_reg);
                         if (fg.op == .fast_group_count) {
@@ -1118,7 +1200,7 @@ const Compiler = struct {
         }
     }
 
-    fn matchFastAdverb1(self: *const Compiler, callee_idx: NodeIdx) ?FastAdverbOp {
+    noinline fn matchFastAdverb1(self: *const Compiler, callee_idx: NodeIdx) ?FastAdverbOp {
         const node = self.ast.nodes.items[callee_idx];
         if (node != .adverb_mod) return null;
         const base = self.ast.nodes.items[node.adverb_mod.base];
@@ -1145,7 +1227,7 @@ const Compiler = struct {
         mask: NodeIdx,
     };
 
-    fn matchIndexedWhere(self: *const Compiler, idx: NodeIdx) ?IndexedWhereMatch {
+    noinline fn matchIndexedWhere(self: *const Compiler, idx: NodeIdx) ?IndexedWhereMatch {
         const node = self.ast.nodes.items[idx];
         if (node == .dyad and node.dyad.verb == .at) {
             const rhs = self.ast.nodes.items[node.dyad.rhs];
@@ -1192,6 +1274,201 @@ const Compiler = struct {
         v_node: NodeIdx,
         k_node: NodeIdx,
     };
+
+    fn matchesColumn(self: *const Compiler, idx: NodeIdx, name: []const u8) bool {
+        const node = self.ast.nodes.items[idx];
+        if (node != .apply or node.apply.args_len != 1) return false;
+        const obj = self.ast.nodes.items[node.apply.callee];
+        const key = self.ast.nodes.items[self.ast.extraSlice(node.apply.args_start, 1)[0]];
+        return obj == .ident and std.mem.eql(u8, obj.ident.slice(self.ast.src), "x") and
+            key == .sym_lit and std.mem.eql(u8, key.sym_lit.slice(self.ast.src), name);
+    }
+
+    // Only an immediate, single-use lambda. A stored table can be observed
+    // afterwards. Retain the lambda for rebinding and unsupported layouts.
+    noinline fn compilePairedSum(self: *Compiler, callee: NodeIdx, arg: NodeIdx, dst: u8) KError!bool {
+        const nodes = self.ast.nodes.items;
+        const func = nodes[callee];
+        const read = nodes[arg];
+        if (func != .lambda or func.lambda.explicit_params or func.lambda.implicit_arity != 1 or read != .apply or read.apply.args_len != 2) return false;
+        const reader = nodes[read.apply.callee];
+        if (reader != .ident or !std.mem.eql(u8, reader.ident.slice(self.ast.src), "readparquet") or self.isLexicalVar("readparquet")) return false;
+        const args = self.ast.extraSlice(read.apply.args_start, 2);
+        const cols = nodes[args[1]];
+        if (cols != .sym_vec_lit or cols.sym_vec_lit.tok_count != 2) return false;
+        const names = self.ast.tokens[cols.sym_vec_lit.tok_start..][0..2];
+        const body = nodes[func.lambda.body];
+        if (body != .apply or body.apply.args_len != 1 or self.matchFastAdverb1(body.apply.callee) != .sum_over) return false;
+        const where = self.matchIndexedWhere(self.ast.extraSlice(body.apply.args_start, 1)[0]) orelse return false;
+        const cmp = nodes[where.mask];
+        if (cmp != .dyad or cmp.dyad.verb != .gt or !self.matchesColumn(cmp.dyad.lhs, names[0].slice(self.ast.src)) or !self.matchesColumn(where.arr, names[1].slice(self.ast.src))) return false;
+        switch (nodes[cmp.dyad.rhs]) {
+            .int_lit => |i| if (i == value_mod.int_null) return false,
+            .float_lit => |f| if (!std.math.isFinite(f)) return false,
+            else => return false,
+        }
+        const mark = self.next_reg;
+        defer self.freeRegTo(mark);
+        const base = try self.allocReg();
+        for (0..4) |_| _ = try self.allocReg();
+        try self.compileExpr(args[1], base + 2);
+        try self.compileExpr(args[0], base + 1);
+        try self.compileExpr(read.apply.callee, base);
+        try self.compileExpr(cmp.dyad.rhs, base + 3);
+        try self.compileExpr(callee, base + 4);
+        _ = try self.emit(.{ .op = .fast_reduce, .dst = dst, .a = base, .b = @bitCast(ReductionCall{ .op = .paired, .argc = 2 }) });
+        return true;
+    }
+
+    noinline fn isX(self: *const Compiler, idx: NodeIdx) bool {
+        const node = self.ast.nodes.items[idx];
+        return node == .ident and std.mem.eql(u8, node.ident.slice(self.ast.src), "x");
+    }
+
+    const Projection = struct { reader: NodeIdx, args: []const NodeIdx };
+
+    noinline fn projection(self: *const Compiler, idx: NodeIdx) ?Projection {
+        if (comptime @import("builtin").os.tag == .freestanding) return null;
+        const nodes = self.ast.nodes.items;
+        const outer = nodes[idx];
+        if (outer != .apply or outer.apply.args_len != 1) return null;
+        const inner = self.ast.nodes.items[outer.apply.callee];
+        if (inner != .apply or inner.apply.args_len < 2 or inner.apply.args_len > 5) return null;
+        const name = self.ast.nodes.items[inner.apply.callee];
+        if (name != .ident or !std.mem.eql(u8, name.ident.slice(self.ast.src), "readparquet") or self.isLexicalVar("readparquet")) return null;
+        const args = self.ast.extraSlice(inner.apply.args_start, inner.apply.args_len);
+        const col = self.ast.nodes.items[args[1]];
+        const key = self.ast.nodes.items[self.ast.extraSlice(outer.apply.args_start, 1)[0]];
+        if (col != .sym_lit or key != .sym_lit or !std.mem.eql(u8, col.sym_lit.slice(self.ast.src), key.sym_lit.slice(self.ast.src))) return null;
+        return .{ .reader = inner.apply.callee, .args = args };
+    }
+
+    noinline fn matchFields(self: *const Compiler, list: NodeIdx) ?Fields {
+        const nodes = self.ast.nodes.items;
+        const body = nodes[list];
+        if (body != .list or body.list.items_len < 2 or body.list.items_len > 4) return null;
+        var fields = Fields{ .len = @intCast(body.list.items_len) };
+        for (self.ast.extraSlice(body.list.items_start, body.list.items_len), 0..) |field, i| {
+            const item = nodes[field];
+            const index: u8 = if (item == .monad and item.monad.verb == .hash and self.isX(item.monad.rhs)) 3 else blk: {
+                if (item != .apply or item.apply.args_len != 1 or !self.isX(self.ast.extraSlice(item.apply.args_start, 1)[0])) return null;
+                break :blk switch (self.matchFastAdverb1(item.apply.callee) orelse return null) {
+                    .sum_over => 0,
+                    .min_over => 1,
+                    .max_over => 2,
+                    else => return null,
+                };
+            };
+            fields.mask |= @as(u4, 1) << @intCast(index);
+            fields.order |= index << @intCast(2 * i);
+        }
+        return fields;
+    }
+
+    const Selection = struct { threshold: ?NodeIdx = null };
+
+    noinline fn matchSelection(self: *const Compiler, idx: NodeIdx) ?Selection {
+        const nodes = self.ast.nodes.items;
+        const where = self.matchIndexedWhere(idx) orelse return null;
+        if (!self.isX(where.arr)) return null;
+        const mask = nodes[where.mask];
+        if (mask == .dyad and mask.dyad.verb == .gt and self.isX(mask.dyad.lhs)) {
+            const rhs = nodes[mask.dyad.rhs];
+            if (rhs == .int_lit and rhs.int_lit != value_mod.int_null) return .{ .threshold = mask.dyad.rhs };
+        } else if (mask == .monad and mask.monad.verb == .tilde) {
+            const test_null = nodes[mask.monad.rhs];
+            if (test_null == .monad and test_null.monad.verb == .caret and self.isX(test_null.monad.rhs)) return .{};
+        }
+        return null;
+    }
+
+    noinline fn compileReduction(self: *Compiler, idx: NodeIdx, dst: u8, requested: ReductionOp, lambda: ?NodeIdx) KError!bool {
+        const nodes = self.ast.nodes.items;
+        var op = requested;
+        const above = op == .sum and nodes[idx] == .dyad and nodes[idx].dyad.verb == .gt;
+        var source = if (above) nodes[idx].dyad.lhs else idx;
+        // A selection is a separate, pure input transformation. Keep its
+        // closure so unsupported sources execute the original two calls.
+        var selection: ?NodeIdx = null;
+        var threshold: ?NodeIdx = null;
+        const arg = nodes[source];
+        if (!above and requested != .counts and arg == .apply and arg.apply.args_len == 1 and nodes[arg.apply.callee] == .lambda) sel: {
+            const f = nodes[arg.apply.callee].lambda;
+            if (f.explicit_params or f.implicit_arity != 1) break :sel;
+            threshold = (self.matchSelection(f.body) orelse break :sel).threshold;
+            selection = arg.apply.callee;
+            source = self.ast.extraSlice(arg.apply.args_start, 1)[0];
+        }
+        const file = self.projection(source);
+        if (file == null and lambda == null and selection == null) return false;
+        var fields = Fields{};
+        var names: ?NodeIdx = null;
+        var limit: ?NodeIdx = null;
+        if (above) {
+            limit = nodes[idx].dyad.rhs;
+            op = .above;
+        }
+        if (lambda) |l| {
+            const f = nodes[l].lambda;
+            if (f.explicit_params or f.implicit_arity != 1) return false;
+            const body = nodes[f.body];
+            if (body == .dyad and body.dyad.verb == .bang) {
+                const keys = nodes[body.dyad.lhs];
+                if (keys != .sym_vec_lit) return false;
+                fields = self.matchFields(body.dyad.rhs) orelse return false;
+                if (fields.len != keys.sym_vec_lit.tok_count) return false;
+                names = body.dyad.lhs;
+                op = .stats;
+            } else if (body == .list) {
+                fields = self.matchFields(f.body) orelse return false;
+                op = .stats;
+            } else {
+                if (body != .apply or body.apply.args_len != 1 or self.matchFastAdverb1(body.apply.callee) != .sum_over) return false;
+                const input = self.ast.extraSlice(body.apply.args_start, 1)[0];
+                limit = (self.matchSelection(input) orelse return false).threshold;
+                if (limit == null) op = .valid;
+            }
+        }
+        if (selection != null) {
+            if (op == .stats) {
+                op = .selected_stats;
+            } else {
+                const index: u2 = switch (op) {
+                    .sum => 0,
+                    .min => 1,
+                    .max => 2,
+                    else => return false,
+                };
+                fields = .{ .len = 1, .order = index, .mask = @as(u4, 1) << index };
+                op = .selected_scalar;
+            }
+        }
+        // For resident data a count is free. Keep a single distinct
+        // reduction on its existing specialized path.
+        if (file == null and op == .stats and @popCount(fields.mask & 7) < 2) return false;
+        if (limit) |i| if (nodes[i] != .int_lit or nodes[i].int_lit == value_mod.int_null) return false;
+        const mark = self.next_reg;
+        defer self.freeRegTo(mark);
+        const call = ReductionCall{ .op = op, .argc = if (file) |p| @intCast(p.args.len) else 0, .named = names != null };
+        const base = try self.allocReg();
+        for (1..call.registers()) |_| _ = try self.allocReg();
+        const param = base + 1 + @as(u8, call.argc);
+        if (limit) |i| try self.compileExpr(i, param);
+        if (file) |p| {
+            var n = p.args.len;
+            while (n > 0) : (n -= 1) try self.compileExpr(p.args[n - 1], base + @as(u8, @intCast(n)));
+            try self.compileExpr(p.reader, base);
+        } else try self.compileExpr(source, base);
+        if (op == .stats or op.selected()) _ = try self.emit(Inst.withI16(.load_int, param, @bitCast(fields)));
+        if (selection) |sel| {
+            if (threshold) |t| try self.compileExpr(t, param + 1) else _ = try self.emit(.{ .op = .load_nil, .dst = param + 1, .a = 0, .b = 0 });
+            try self.compileExpr(sel, param + 2);
+        }
+        if (names) |keys| try self.compileExpr(keys, base + (call.registers() - 2));
+        if (lambda) |l| try self.compileExpr(l, base + (call.registers() - 1));
+        _ = try self.emit(.{ .op = .fast_reduce, .a = base, .dst = dst, .b = @bitCast(call) });
+        return true;
+    }
 
     fn matchFastGroup(self: *const Compiler, callee_idx: NodeIdx, arg_idx: NodeIdx) ?FastGroupMatch {
         const callee = self.ast.nodes.items[callee_idx];
@@ -1256,7 +1533,7 @@ const Compiler = struct {
         return null;
     }
 
-    fn isLexicalVar(self: *const Compiler, name: []const u8) bool {
+    noinline fn isLexicalVar(self: *const Compiler, name: []const u8) bool {
         var cur: ?*const Compiler = self;
         while (cur) |c| {
             if (c.is_top_level) return false;
@@ -1353,7 +1630,7 @@ const Compiler = struct {
         }
 
         // Intern symbol IDs for any global math names referenced so VM can guard against shadowing in O(1).
-        const math_names = [_][]const u8{ "exp", "log", "sin", "cos", "tanh", "sqrt" };
+        const math_names = [_][]const u8{ "exp", "log", "sin", "cos", "tanh" };
         for (math_names, 0..) |mname, mi| {
             if ((builder.plan.math_mask & fusion_mod.mathBit(@intCast(mi))) != 0) {
                 builder.plan.math_syms[mi] = try self.symbols.intern(mname);
@@ -1491,10 +1768,9 @@ const Compiler = struct {
                                         2 => .sin,
                                         3 => .cos,
                                         4 => .tanh,
-                                        5 => .sqrt,
                                         else => unreachable,
                                     };
-                                    return self.pushNode(.{ .op = fop, .a = arg_ni, .b = if (mi == 5) 1 else 0 });
+                                    return self.pushNode(.{ .op = fop, .a = arg_ni, .b = 0 });
                                 }
                             }
                         }
@@ -1580,7 +1856,6 @@ const Compiler = struct {
         if (std.mem.eql(u8, name, "sin")) return 2;
         if (std.mem.eql(u8, name, "cos")) return 3;
         if (std.mem.eql(u8, name, "tanh")) return 4;
-        if (std.mem.eql(u8, name, "sqrt")) return 5;
         return null;
     }
 
@@ -1727,21 +2002,16 @@ const Compiler = struct {
 
 /// Single backward liveness pass computing `move_a`/`move_b` ownership transfer hints.
 /// Tracks `make_closure` local captures explicitly so dead locals/parameters can also move in place!
-fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_plans: []const FusedPlan, children: []const *Code, num_locals: u8) KError![]u8 {
-    _ = num_locals;
+fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_plans: []const FusedPlan, children: []const *Code) KError![]u8 {
     const flags = try allocator.alloc(u8, insts.len);
-    errdefer allocator.free(flags);
+    // Each backward step consumes its jump-target marker before writing
+    // the final move flags. No separate target array is needed.
     @memset(flags, 0);
-
-    // Mark jump target PCs so backward liveness stays sound at control-flow joins.
-    const is_target = try allocator.alloc(bool, insts.len);
-    defer allocator.free(is_target);
-    @memset(is_target, false);
     for (insts, 0..) |inst, pc| {
         if (inst.op == .jmp or inst.op == .jmp_if_false) {
             const target: i64 = @as(i64, @intCast(pc)) + 1 + inst.imm16();
             if (target >= 0 and target < insts.len) {
-                is_target[@intCast(target)] = true;
+                flags[@intCast(target)] = 1;
             }
         }
     }
@@ -1764,10 +2034,12 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
             .load_global, .load_upval, .store_global, .move, .load_global_const, .store_global_const => {},
             else => next_group = false,
         };
-        if (is_target[pc]) next_group = false;
+        const is_target = flags[pc] != 0;
+        if (is_target) next_group = false;
 
         // Control-flow barrier: conservatively assume all regs may be live on another path.
         if (inst.op == .jmp or inst.op == .jmp_if_false) {
+            flags[pc] = 0;
             @memset(&live, true);
             continue;
         }
@@ -1812,6 +2084,10 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
             .make_list => {
                 for (0..inst.b) |k| live[inst.a + k] = true;
             },
+            .fast_reduce => {
+                const file: ReductionCall = @bitCast(inst.b);
+                for (0..file.registers()) |k| live[inst.a + k] = true;
+            },
             .index_assign, .fast_masked_dot, .fast_where_project, .fast_where_project_sum => {
                 live[inst.a] = true;
                 live[inst.a + 1] = true;
@@ -1821,7 +2097,7 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
         }
         flags[pc] = f | keep;
 
-        if (is_target[pc]) {
+        if (is_target) {
             @memset(&live, true);
         }
     }
@@ -1849,4 +2125,18 @@ test "compiler emits fixed-width 32-bit register bytecode, fast_adverb_1, and li
     try std.testing.expectEqual(Opcode.fast_dot, code.instructions.items(.inst)[2].op);
     try std.testing.expectEqual(MoveFlags.move_a | MoveFlags.move_b, code.move_flags[2]);
     try std.testing.expectEqual(Opcode.ret, code.instructions.items(.inst)[3].op);
+}
+
+test "jump targets block moves and target markers never escape as move flags" {
+    const insts = [_]Inst{
+        Inst.withI16(.jmp_if_false, 0, 1),
+        Inst.withU16(.move, 1, 2),
+        Inst.withU16(.nop, 0, 0),
+        Inst.withI16(.jmp_if_false, 0, 0),
+        Inst.withI16(.jmp, 0, 0),
+        Inst.withU16(.ret, 1, 0),
+    };
+    const flags = try computeMoveFlags(std.testing.allocator, &insts, &.{}, &.{});
+    defer std.testing.allocator.free(flags);
+    try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, MoveFlags.move_a }, flags);
 }

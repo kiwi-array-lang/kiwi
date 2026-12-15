@@ -75,7 +75,7 @@ pub const FusedPlan = struct {
     /// Epilogue output dtype for non-reducing plans (`.f32` default, or `.f16`/`.bf16` for `` `f16$(...) `` / `` `bf16$(...) ``).
     out_dtype: DType = .f32,
     out_cast_sym: u32 = 0,
-    /// Bitmask of `gpu_mod.UnaryOp` (0=exp, 1=log, 2=sin, 3=cos, 4=tanh, 5=sqrt) referenced via global math names.
+    /// Bitmask of `gpu_mod.UnaryOp` (0=exp, 1=log, 2=sin, 3=cos, 4=tanh) referenced via global math names.
     math_mask: u8 = 0,
     /// True if any transcendental/sqrt op is present (used for Apple Metal auto-dispatch heuristic).
     has_transcendental: bool = false,
@@ -84,7 +84,7 @@ pub const FusedPlan = struct {
     /// Liveness-colored L1 stack tile register slot (`0..max_tile_slots-1`) for each DAG node.
     tile_slots: [max_nodes]u8 = .{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 0, 1, 2, 3, 4, 5 },
     /// Interned symbol IDs for each global math name referenced in `math_mask` (for O(1) shadow guard).
-    math_syms: [6]u32 = @splat(0),
+    math_syms: [5]u32 = @splat(0),
     /// Scalar constant pool (indexed by `const_f64.a`). Kept out of the structural hash so changing
     /// scalar constants reuses the exact same compiled GPU/TPU kernel!
     consts: [max_nodes]f64 = @splat(0),
@@ -101,8 +101,8 @@ pub const FusedPlan = struct {
         h = (h ^ self.node_count) *% prime;
         h = (h ^ self.num_inputs) *% prime;
         h = (h ^ self.num_consts) *% prime;
-        h = (h ^ @intFromEnum(self.reduce)) *% prime;
-        h = (h ^ @intFromEnum(self.out_dtype)) *% prime;
+        h = (h ^ @backingInt(self.reduce)) *% prime;
+        h = (h ^ @backingInt(self.out_dtype)) *% prime;
         for (self.nodes[0..self.node_count]) |n| {
             const raw: u32 = @bitCast(n);
             h = (h ^ (raw & 0xff)) *% prime;

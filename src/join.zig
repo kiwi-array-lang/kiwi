@@ -3556,26 +3556,23 @@ noinline fn evalWindowJoinInner(
 // Stable row classification for tables
 // ---------------------------------------------------------------------------
 
-noinline fn rehashGroupTable(
-    arena: std.mem.Allocator,
-    ht_tbl: *[]HashEntry,
-    ht_gid: *[]u32,
-) KError!void {
-    const new_cap = ht_tbl.*.len * 2;
-    const new_tbl = try arena.alloc(HashEntry, new_cap);
-    const new_gid = try arena.alloc(u32, new_cap);
-    for (new_tbl) |*e| e.* = .{ .hash = 0, .first_row = -1 };
-    const new_mask = new_cap - 1;
-    for (ht_tbl.*, ht_gid.*) |e, g| {
-        if (e.first_row >= 0) {
-            var ns = @as(usize, @truncate(e.hash)) & new_mask;
-            while (new_tbl[ns].first_row >= 0) ns = (ns + 1) & new_mask;
-            new_tbl[ns] = e;
-            new_gid[ns] = g;
-        }
+// A group already has a representative in first-seen order. Keep only a
+// fingerprint and the group ID in the probe table. Always compare actual
+// keys on a fingerprint hit, including after growth.
+const GroupSlot = struct { hash: u32 = 0, id: u32 = std.math.maxInt(u32) };
+const empty_group = std.math.maxInt(u32);
+
+noinline fn rehashGroupTable(arena: std.mem.Allocator, slots: *[]GroupSlot) KError!void {
+    const next = try arena.alloc(GroupSlot, slots.len * 2);
+    @memset(next, .{});
+    const mask = next.len - 1;
+    for (slots.*) |e| {
+        if (e.id == empty_group) continue;
+        var i = e.hash & mask;
+        while (next[i].id != empty_group) i = (i + 1) & mask;
+        next[i] = e;
     }
-    ht_tbl.* = new_tbl;
-    ht_gid.* = new_gid;
+    slots.* = next;
 }
 
 noinline fn insertGroupHash(
@@ -3583,31 +3580,22 @@ noinline fn insertGroupHash(
     k_cols: []const *ObjHeader,
     classes: []const KeyClass,
     row: usize,
-    ht_tbl: *[]HashEntry,
-    ht_gid: *[]u32,
-    rep_list: *std.ArrayListUnmanaged(i32),
+    slots: *[]GroupSlot,
+    reps: *std.ArrayListUnmanaged(i32),
 ) KError!u32 {
-    if (rep_list.items.len * 2 >= ht_tbl.*.len) {
-        try rehashGroupTable(arena, ht_tbl, ht_gid);
-    }
-    const tbl = ht_tbl.*;
-    const gids = ht_gid.*;
-    const mask = tbl.len - 1;
-    const h = hashRowKeys(k_cols, classes, row);
-    var slot = @as(usize, @truncate(h)) & mask;
-    while (true) {
-        const rep = tbl[slot].first_row;
-        if (rep < 0) {
-            const g: u32 = @intCast(rep_list.items.len);
-            tbl[slot] = .{ .hash = h, .first_row = @intCast(row) };
-            gids[slot] = g;
-            try rep_list.append(arena, @intCast(row));
-            return g;
+    if (reps.items.len * 2 >= slots.len) try rehashGroupTable(arena, slots);
+    const mask = slots.len - 1;
+    const h: u32 = @truncate(hashRowKeys(k_cols, classes, row));
+    var i = h & mask;
+    while (true) : (i = (i + 1) & mask) {
+        const e = slots.*[i];
+        if (e.id == empty_group) {
+            const id: u32 = @intCast(reps.items.len);
+            try reps.append(arena, @intCast(row));
+            slots.*[i] = .{ .hash = h, .id = id };
+            return id;
         }
-        if (tbl[slot].hash == h and rowKeysEqual(k_cols, k_cols, classes, @intCast(rep), row)) {
-            return gids[slot];
-        }
-        slot = (slot + 1) & mask;
+        if (e.hash == h and rowKeysEqual(k_cols, k_cols, classes, @intCast(reps.items[e.id]), row)) return e.id;
     }
 }
 
@@ -3801,48 +3789,40 @@ noinline fn assignGroupIds(
     var cap: usize = 64;
     const init_est = @min(nrows * 2, 1 << 20);
     while (cap < init_est) cap <<= 1;
-    var ht_tbl = try arena.alloc(HashEntry, cap);
-    var ht_gid = try arena.alloc(u32, cap);
-    for (ht_tbl) |*e| e.* = .{ .hash = 0, .first_row = -1 };
+    var slots = try arena.alloc(GroupSlot, cap);
+    @memset(slots, .{});
 
-    // Fast Path 2a: single `StringArray` key with adjacent-run bypass & direct flat hash probe
-    if (k_cols.len == 1 and k_cols[0].kind == .string_array) {
-        const sa = asStringArray(k_cols[0]);
-        var prev_s: []const u8 = &.{};
-        var have_prev = false;
-        var prev_gid: u32 = 0;
-        for (0..nrows) |i| {
-            const s = sa.sliceAt(i);
-            if (have_prev and std.mem.eql(u8, s, prev_s)) {
-                gids[i] = prev_gid;
-                continue;
+    if (k_cols.len == 1 and (k_cols[0].kind == .string_array or k_cols[0].dtype == .sym or k_cols[0].dtype == .i32)) {
+        const col = k_cols[0];
+        const sa = if (col.kind == .string_array) asStringArray(col) else null;
+        const raw = if (sa == null) keyBits32(asDense(col)) else null;
+        for (gids, 0..) |*id, i| {
+            const bytes = if (sa) |strings| strings.sliceAt(i) else &.{};
+            if (sa) |strings| {
+                if (i != 0 and std.mem.eql(u8, bytes, strings.sliceAt(i - 1))) {
+                    id.* = gids[i - 1];
+                    continue;
+                }
             }
-            if (rep_list.items.len * 2 >= ht_tbl.len) {
-                try rehashGroupTable(arena, &ht_tbl, &ht_gid);
-            }
-            const h = hashU64(0x9e3779b97f4a7c15 ^ (hashBytes(s) +% 0x9e3779b97f4a7c15));
-            const mask = ht_tbl.len - 1;
-            var slot = @as(usize, @truncate(h)) & mask;
-            var g: u32 = 0;
-            while (true) {
-                const rep = ht_tbl[slot].first_row;
-                if (rep < 0) {
-                    g = @intCast(rep_list.items.len);
-                    ht_tbl[slot] = .{ .hash = h, .first_row = @intCast(i) };
-                    ht_gid[slot] = g;
+            if (rep_list.items.len * 2 >= slots.len) try rehashGroupTable(arena, &slots);
+            const hash: u32 = @truncate(if (raw) |keys| hashU64(keys[i]) else hashBytes(bytes));
+            const mask = slots.len - 1;
+            var slot = hash & mask;
+            while (true) : (slot = (slot + 1) & mask) {
+                const e = slots[slot];
+                if (e.id == empty_group) {
+                    id.* = @intCast(rep_list.items.len);
+                    slots[slot] = .{ .hash = hash, .id = id.* };
                     try rep_list.append(arena, @intCast(i));
                     break;
                 }
-                if (ht_tbl[slot].hash == h and std.mem.eql(u8, sa.sliceAt(@intCast(rep)), s)) {
-                    g = ht_gid[slot];
+                if (e.hash != hash) continue;
+                const rep: usize = @intCast(rep_list.items[e.id]);
+                if (if (raw) |keys| keys[i] == keys[rep] else std.mem.eql(u8, bytes, sa.?.sliceAt(rep))) {
+                    id.* = e.id;
                     break;
                 }
-                slot = (slot + 1) & mask;
             }
-            gids[i] = g;
-            prev_s = s;
-            prev_gid = g;
-            have_prev = true;
         }
         return .{ .gids = gids, .rep_rows = rep_list.items };
     }
@@ -3870,7 +3850,7 @@ noinline fn assignGroupIds(
                     prev_gid = g;
                     continue;
                 }
-                const g = try insertGroupHash(arena, k_cols, classes, i, &ht_tbl, &ht_gid, &rep_list);
+                const g = try insertGroupHash(arena, k_cols, classes, i, &slots, &rep_list);
                 gids[i] = g;
                 cache_raw[cs] = raw;
                 cache_gid[cs] = g;
@@ -3883,7 +3863,7 @@ noinline fn assignGroupIds(
 
     // General Path 3: flat open-addressing hash table (multi-key, wide int, float, Wasm string)
     for (0..nrows) |i| {
-        gids[i] = try insertGroupHash(arena, k_cols, classes, i, &ht_tbl, &ht_gid, &rep_list);
+        gids[i] = try insertGroupHash(arena, k_cols, classes, i, &slots, &rep_list);
     }
     return .{ .gids = gids, .rep_rows = rep_list.items };
 }

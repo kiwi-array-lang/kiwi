@@ -71,6 +71,141 @@ kiwi -e 't: fromcsv read "trades.csv"; (+/t[`px]*t[`qty]) % +/t[`qty]'
 cat batch.arrows | kiwi -e 't: fromipc read "-"; write["-"; toipc t]'
 ```
 
+### Reduce one numeric Parquet column
+
+Use ordinary reductions on a projected column. Keep the projection in
+the expression so the runtime can stream pages. Store the result when
+you need multiple fields from the same scan.
+
+```python
+session["file"] = "trades_*.parquet"
+column = "(readparquet[file;`qty])[`qty]"
+valid = "{x@&~^x}[" + column + "]"
+stats = "{`sum`min`max`count!(+/x;&/x;|/x;#x)}"
+session.eval("g:" + stats + "[" + valid + "];g")
+session.eval("g[`count]")
+session.eval("+/" + column + ">100")
+session.eval("+/{x@&x>100}[" + column + "]")
+```
+
+The strings above compose Kiwi source. Each evaluation that contains
+`readparquet` opens the input again. Numeric scans use a 1,152 KiB read
+window that grows for oversized pages. Allow additional memory for
+decoded pages, dictionaries, metadata and distinct keys.
+
+### Immediate projections and frequency counts
+
+An immediate filtered sum can stream two projected DOUBLE columns.
+
+```k
+{+/x[`qty]@&x[`price]>12.5}[readparquet[file;`price`qty]]
+```
+
+The implicit lambda compares the first column with a finite numeric literal
+using `>` and sums the second. Both names must match the projection in order.
+The VM checks the reader binding after evaluating the file expression.
+Stored tables, other column types and sessions with a worker pool at
+131,072 rows or more retain ordinary evaluation.
+
+The compiler recognizes immediate single-column reductions such as
+
+```k
++/(readparquet[file;`v])[`v]
+#'=(readparquet[file;`v])[`v]
+```
+
+Both column symbols must match and the original reader must be bound.
+For 1 to 2³²−1 rows, INT32 and INT64 sums can stream directly from pages.
+Dates and decimals keep the regular projection. On little-endian CPUs,
+FLOAT and DOUBLE sums can stream plain, dictionary and byte-stream-split
+pages. Dictionary IDs are decoded in batches of at most 1,024. Repetitions
+enter the same SIMD lanes as a materialized column. Four accumulators and
+a partial block carry across batches, pages, row groups and files. Only the final
+tail adds scalars. Large parallel reductions and GPU-enabled FLOAT sessions
+retain the ordinary path to preserve their addition order. Addition
+propagates missing values. To skip them, select valid elements first.
+
+~~~k
++/{x@&~^x}[(readparquet[file;`v])[`v]]
+&/{x@&x>64}[(readparquet[file;`v])[`v]]
+{`sum`min`max`count!(+/x;&/x;|/x;#x)}[{x@&~^x}[(readparquet[file;`v])[`v]]]
+~~~
+
+An immediate selection of valid values or values above an integer literal
+can feed a scalar reduction or a list of reductions. INT32, INT64, FLOAT
+and DOUBLE projections can use this path. Floating selections compact
+values in input order before SIMD accumulation. A directly masked sum
+can round differently because the mask preserves original row positions.
+Empty selections use ordinary reduction identities. A homogeneous list
+of floating statistics can promote the count to floating point.
+
+For INT64, these immediate expressions also stream. The threshold must
+be a non-null integer literal. Use an immediate implicit lambda
+for selected sums and lists of reductions.
+
+~~~k
++/(readparquet[file;`v])[`v]>64
+{+/x@&x>64}[(readparquet[file;`v])[`v]]
+{+/x@&~^x}[(readparquet[file;`v])[`v]]
+{(+/x;&/x;|/x;#x)}[(readparquet[file;`v])[`v]]
+{`n`hi`total`lo!(#x;|/x;+/x;&/x)}[(readparquet[file;`v])[`v]]
+~~~
+
+Lists can contain two to four of `+/x`, `&/x`, `|/x` and `#x` in any
+order, including repeats. Literal symbol keys must match the list length.
+Count includes all rows. Missing integers propagate to sums and extrema.
+A sum over explicitly selected nonmissing values skips them. Lists without
+a sum can skip pages when exact bounds and null counts suffice.
+
+The same lambdas work on resident vectors. Dense INT64 vectors can combine
+multiple reductions in one pass. Selected sums over ascending or descending
+unit-step ranges can use arithmetic on the endpoints.
+
+Immediate `&/` and `|/` can use exact INT32 or INT64 footer statistics
+when all groups prove the absence of missing values and reserved nulls.
+Such a query reads metadata only and cannot validate the data pages.
+Other extrema use ordinary evaluation.
+
+Single-column expressions accept the reader's row-group predicates and
+windows. These select whole groups. Row predicates in the expression
+itself still test each value. Stored tables retain ordinary evaluation.
+
+Immediate grouping can stream compact INT32, INT64, FLOAT and DOUBLE
+dictionary chunks (at most two compressed bytes per value) or INT64
+ranges spanning at most 2,048 consecutive keys across noncompact chunks.
+With a hard accounting limit it also streams those numeric types if the
+projected vector and its largest regular input window exceed remaining
+space. This estimate excludes oversized pages and map growth. Distinct
+keys still consume memory.
+
+For repeated text categories, opt into symbols when symbol keys suit the
+application. This avoids copying every occurrence into a UTF-8 buffer.
+Interned words live for the session, so prefer ordinary strings for
+unbounded vocabularies. Use mode 2 and the extra null mask when empty
+and missing strings must remain distinguishable.
+
+```python
+session.eval("t:readparquet[file;`state;();1b];#'=t[`state]")
+```
+
+Frequency dictionaries preserve first-seen order and include missing keys.
+The result follows ordinary grouping rules for key and count widths.
+
+```python
+session["file"] = "events.parquet"
+session.eval("g:#'=(readparquet[file;`state])[`state];#g")
+session.eval("g[5]")
+session.eval("+/.g")
+```
+
+Use the reader's optional predicate and window to select row groups.
+For example, the following counts every row in the first surviving
+group, including values at or below five.
+
+```k
+#'=(readparquet[file;`state;(`state;`gt;5);0b;0])[`state]
+```
+
 ### Streaming flat Parquet output
 
 The CPU bridge writes new files from rows, columns or live Kiwi tables.
