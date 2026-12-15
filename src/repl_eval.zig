@@ -39,13 +39,17 @@ pub fn lineShouldEcho(allocator: std.mem.Allocator, raw_line: []const u8) bool {
 /// Shared single-line / script evaluator used by CLI/REPL, Wasm API, and C bridge.
 /// Keeps formatting, directive handling (`\\`), and suppression rules in one place.
 pub fn evalLine(allocator: std.mem.Allocator, session: *Session, raw_line: []const u8) KError!EvalOutcome {
+    return evalLineTagged(allocator, session, raw_line, 0);
+}
+
+pub fn evalLineTagged(allocator: std.mem.Allocator, session: *Session, raw_line: []const u8, source_id: u32) KError!EvalOutcome {
     const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
     if (trimmed.len == 0) return .empty;
     if (std.mem.eql(u8, trimmed, "\\\\")) return .quit;
     if (trimmed[0] == '/' and std.mem.indexOfScalar(u8, trimmed, '\n') == null) return .empty;
 
     const suppress_output = trimmed[trimmed.len - 1] == ';';
-    const val = session.eval(raw_line) catch |err| {
+    const val = session.vm.evalTagged(raw_line, source_id) catch |err| {
         if (err == error.OutOfMemory) return error.OutOfMemory;
         return .{ .err = @errorName(err) };
     };

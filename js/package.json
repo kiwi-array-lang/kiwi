@@ -1,0 +1,55 @@
+{
+  "name": "@kiwi-array/wasm",
+  "version": "0.13.0",
+  "description": "Kiwi array language WebAssembly runtime for browsers, Node.js, Bun, Deno, and Cloudflare Workers",
+  "license": "MIT",
+  "publishConfig": {
+    "access": "public"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./src/index.js"
+    },
+    "./slim": {
+      "types": "./slim.d.ts",
+      "import": "./src/slim.js"
+    },
+    "./wasm/simd": "./wasm/kiwi.simd.wasm",
+    "./wasm/baseline": "./wasm/kiwi.wasm"
+  },
+  "files": [
+    "src/",
+    "wasm/kiwi.wasm",
+    "wasm/kiwi.simd.wasm",
+    "index.d.ts",
+    "slim.d.ts",
+    "README.md"
+  ],
+  "scripts": {
+    "sync:wasm": "node scripts/sync_wasm.mjs",
+    "test": "node --test test/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "keywords": [
+    "kiwi",
+    "array-language",
+    "k",
+    "wasm",
+    "webassembly",
+    "parquet",
+    "arrow",
+    "analytics",
+    "cloudflare-workers"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/kiwi-array-lang/kiwi.git",
+    "directory": "js"
+  },
+  "homepage": "https://kiwilang.com"
+}

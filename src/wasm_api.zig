@@ -221,6 +221,7 @@ pub export fn kiwi_syntax_tokenize(src_ptr: [*]const u8, src_len: usize, out_ptr
 // ---------------------------------------------------------------------------
 
 const WasmHandle = struct {
+    budget: kiwi.AccountingAllocator = .init(wasm_alloc),
     session: *kiwi.Session,
     pinned_view: ?*kiwi.ObjHeader = null,
     last_out: []u8 = &.{},
@@ -239,14 +240,29 @@ pub export fn kiwi_free(ptr: ?[*]u8, len: usize) void {
     wasm_alloc.free(p[0..len]);
 }
 
-pub export fn kiwi_session_new() ?*anyopaque {
+fn createWasmSession(limit: ?usize) ?*anyopaque {
     const handle = wasm_alloc.create(WasmHandle) catch return null;
-    const s = kiwi.Session.create(wasm_alloc, .{ .pool_budget_bytes = 4 * 1024 * 1024 }) catch {
+    handle.* = .{ .session = undefined };
+    const alloc = if (limit) |max_bytes| blk: {
+        handle.budget = .initWithLimit(wasm_alloc, max_bytes);
+        break :blk handle.budget.allocator();
+    } else wasm_alloc;
+    const s = kiwi.Session.create(alloc, .{
+        .pool_budget_bytes = if (limit != null) 0 else 4 * 1024 * 1024,
+    }) catch {
         wasm_alloc.destroy(handle);
         return null;
     };
-    handle.* = .{ .session = s };
+    handle.session = s;
     return @ptrCast(handle);
+}
+
+pub export fn kiwi_session_new() ?*anyopaque {
+    return createWasmSession(null);
+}
+
+pub export fn kiwi_session_new_limited(max_bytes: usize) ?*anyopaque {
+    return createWasmSession(max_bytes);
 }
 
 pub export fn kiwi_session_free(raw: ?*anyopaque) void {
@@ -259,6 +275,10 @@ pub export fn kiwi_session_free(raw: ?*anyopaque) void {
 }
 
 pub export fn kiwi_session_eval(raw: ?*anyopaque, src_ptr: [*]const u8, src_len: usize) i32 {
+    return kiwi_session_eval_tagged(raw, src_ptr, src_len, 0);
+}
+
+pub export fn kiwi_session_eval_tagged(raw: ?*anyopaque, src_ptr: [*]const u8, src_len: usize, source_id: u32) i32 {
     const ptr = raw orelse return -1;
     const handle: *WasmHandle = @ptrCast(@alignCast(ptr));
     releasePinnedSlot(handle.session, &handle.pinned_view);
@@ -268,7 +288,7 @@ pub export fn kiwi_session_eval(raw: ?*anyopaque, src_ptr: [*]const u8, src_len:
     }
     handle.last_err = &.{};
 
-    const outcome = kiwi.repl_eval.evalLine(wasm_alloc, handle.session, src_ptr[0..src_len]) catch {
+    const outcome = kiwi.repl_eval.evalLineTagged(wasm_alloc, handle.session, src_ptr[0..src_len], source_id) catch {
         handle.last_err = "OutOfMemory";
         return -@as(i32, @intCast(handle.last_err.len + 1));
     };
@@ -283,6 +303,47 @@ pub export fn kiwi_session_eval(raw: ?*anyopaque, src_ptr: [*]const u8, src_len:
             return -@as(i32, @intCast(name.len + 1));
         },
     }
+}
+
+fn sessionLastLocation(raw: ?*anyopaque) kiwi.ast.Location {
+    const ptr = raw orelse return .{ .line = 0, .column = 0 };
+    const handle: *WasmHandle = @ptrCast(@alignCast(ptr));
+    if (handle.last_err.len == 0) return .{ .line = 0, .column = 0 };
+    if (handle.session.vm.errorLocation()) |loc| return loc;
+    return .{ .line = 0, .column = 0 };
+}
+
+pub export fn kiwi_session_error_line(raw: ?*anyopaque) u32 {
+    return sessionLastLocation(raw).line;
+}
+
+pub export fn kiwi_session_error_byte_column(raw: ?*anyopaque) u32 {
+    return sessionLastLocation(raw).column;
+}
+
+pub export fn kiwi_session_error_source_id(raw: ?*anyopaque) u32 {
+    return sessionLastLocation(raw).source_id;
+}
+
+pub export fn kiwi_session_memory_live(raw: ?*anyopaque) usize {
+    const ptr = raw orelse return 0;
+    const handle: *WasmHandle = @ptrCast(@alignCast(ptr));
+    if (handle.budget.max_live_bytes == null) return 0;
+    return handle.budget.snapshot().live_bytes;
+}
+
+pub export fn kiwi_session_memory_peak(raw: ?*anyopaque) usize {
+    const ptr = raw orelse return 0;
+    const handle: *WasmHandle = @ptrCast(@alignCast(ptr));
+    if (handle.budget.max_live_bytes == null) return 0;
+    return handle.budget.snapshot().peak_bytes;
+}
+
+pub export fn kiwi_session_memory_rejected(raw: ?*anyopaque) usize {
+    const ptr = raw orelse return 0;
+    const handle: *WasmHandle = @ptrCast(@alignCast(ptr));
+    if (handle.budget.max_live_bytes == null) return 0;
+    return handle.budget.snapshot().oom_reject_count;
 }
 
 pub export fn kiwi_result_ptr(raw: ?*anyopaque) [*]const u8 {
