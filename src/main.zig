@@ -3,7 +3,7 @@ pub const kiwi_locations = @import("kiwi_options").locations;
 const builtin = @import("builtin");
 const kiwi = @import("kiwi");
 const version = @import("version.zig");
-const refcard = @embedFile("refcard.txt");
+const refcard = kiwi.repl_eval.refcard;
 
 pub const panic = if (builtin.mode == .debug)
     std.debug.FullPanic(std.debug.defaultPanic)

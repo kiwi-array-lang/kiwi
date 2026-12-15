@@ -12,6 +12,7 @@ var g_session: ?*kiwi.Session = null;
 var g_pinned_view: ?*kiwi.ObjHeader = null;
 var g_last_val: kiwi.Value = kiwi.Value.nil();
 var g_last_echo: bool = false;
+var g_last_help: bool = false;
 var g_last_rendered: []u8 = &.{};
 var g_last_err: []const u8 = &.{};
 var g_last_display_mime: []const u8 = &.{};
@@ -35,6 +36,7 @@ fn clearLastOutputs() void {
     }
     g_last_val = kiwi.Value.nil();
     g_last_echo = false;
+    g_last_help = false;
     if (g_last_rendered.len != 0) {
         wasm_alloc.free(g_last_rendered);
         g_last_rendered = &.{};
@@ -99,6 +101,11 @@ pub export fn kiwi_eval_tagged(src_ptr: [*]const u8, src_len: usize, source_id: 
         g_last_echo = false;
         return 0;
     }
+    if (std.mem.eql(u8, trimmed, "\\h")) {
+        g_last_help = true;
+        g_last_echo = true;
+        return 0;
+    }
 
     const val = s.vm.evalTagged(raw, source_id) catch |err| {
         g_last_err = @errorName(err);
@@ -143,6 +150,13 @@ pub export fn kiwi_render_last_value() i32 {
     if (g_last_rendered.len != 0) {
         wasm_alloc.free(g_last_rendered);
         g_last_rendered = &.{};
+    }
+    if (g_last_help) {
+        g_last_rendered = wasm_alloc.dupe(u8, kiwi.repl_eval.repl_refcard) catch {
+            g_last_err = "OutOfMemory";
+            return -1;
+        };
+        return 0;
     }
     if (g_last_display_mime.len != 0) {
         g_last_rendered = wasm_alloc.dupe(u8, "<vega-lite>") catch {

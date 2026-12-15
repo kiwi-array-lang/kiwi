@@ -1,6 +1,6 @@
 {
   "name": "@kiwi-array/wasm",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "Kiwi array language WebAssembly runtime for browsers, Node.js, Bun, Deno, and Cloudflare Workers",
   "license": "MIT",
   "publishConfig": {

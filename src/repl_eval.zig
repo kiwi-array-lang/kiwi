@@ -7,6 +7,17 @@ const value_mod = @import("value.zig");
 const Session = session_mod.Session;
 const KError = value_mod.KError;
 
+pub const refcard: []const u8 = @embedFile("refcard.txt");
+
+/// Language-only reference card (omits the leading CLI usage header) for embedded and web REPLs.
+pub const repl_refcard: []const u8 = blk: {
+    const marker = "\n\n";
+    if (std.mem.indexOf(u8, refcard, marker)) |idx| {
+        break :blk std.mem.trimEnd(u8, refcard[idx + marker.len ..], "\n");
+    }
+    break :blk std.mem.trimEnd(u8, refcard, "\n");
+};
+
 pub const EvalOutcome = union(enum) {
     empty,
     quit,
@@ -46,6 +57,7 @@ pub fn evalLineTagged(allocator: std.mem.Allocator, session: *Session, raw_line:
     const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
     if (trimmed.len == 0) return .empty;
     if (std.mem.eql(u8, trimmed, "\\\\")) return .quit;
+    if (std.mem.eql(u8, trimmed, "\\h")) return .{ .ok = try allocator.dupe(u8, repl_refcard) };
     if (trimmed[0] == '/' and std.mem.indexOfScalar(u8, trimmed, '\n') == null) return .empty;
 
     const suppress_output = trimmed[trimmed.len - 1] == ';';
@@ -75,4 +87,9 @@ test "repl_eval handles empty lines, comments, suppression, quit, values, and er
 
     const r2 = try evalLine(alloc, s, "unknown_name");
     try std.testing.expectEqualStrings("Name", r2.err);
+
+    const rh = try evalLine(alloc, s, "\\h");
+    defer alloc.free(rh.ok);
+    try std.testing.expect(std.mem.indexOf(u8, rh.ok, "builtins (26)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rh.ok, "usage: kiwi") == null);
 }

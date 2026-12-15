@@ -166,3 +166,20 @@ test("tokenize returns UTF-16 token spans", async () => {
     session.dispose();
   }
 });
+
+test("\\h returns the language reference card without disturbing session state", async () => {
+  const kiwi = await loadKiwi();
+  const session = kiwi.createSession();
+  try {
+    session.evalOrThrow("x:42;");
+    const help = session.eval("\\h");
+    assert.equal(help.ok, true);
+    assert.equal(help.echoed, true);
+    assert.ok(help.text.includes("builtins (26)"));
+    assert.ok(help.text.includes("wj[-5 5;"));
+    assert.ok(!help.text.includes("usage: kiwi"));
+    assert.equal(session.evalOrThrow("x+1"), "43");
+  } finally {
+    session.dispose();
+  }
+});
