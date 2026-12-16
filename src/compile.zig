@@ -126,6 +126,7 @@ pub const Opcode = enum(u8) {
     caret, // ^ (fill / without)
 
     // Monadic K verb (dst = verb(b)(reg[a]))
+    trace,
     monad_verb,
 };
 
@@ -510,6 +511,7 @@ const Compiler = struct {
             .list => |l| {
                 for (self.ast.extraSlice(l.items_start, l.items_len)) |it| try self.predeclareLocalAssigns(it);
             },
+            .trace => |t| try self.predeclareLocalAssigns(t.rhs),
             .monad => |m| try self.predeclareLocalAssigns(m.rhs),
             .dyad => |d| {
                 try self.predeclareLocalAssigns(d.lhs);
@@ -710,6 +712,10 @@ const Compiler = struct {
                 const base_reg = try self.allocReg();
                 try self.compileExpr(m.base, base_reg);
                 _ = try self.emit(.{ .op = .make_adverb, .dst = dst, .a = base_reg, .b = @backingInt(m.adverb) });
+            },
+            .trace => |t| {
+                try self.compileExpr(t.rhs, dst);
+                _ = try self.emit(.{ .op = .trace, .dst = 0, .a = dst, .b = 0 });
             },
             .monad => |m| {
                 if (m.verb == .minus or m.verb == .percent) {
@@ -1075,7 +1081,7 @@ const Compiler = struct {
                 const is_dotted = std.mem.indexOfScalar(u8, name, '.') != null;
 
                 // Dotted namespace or multi-axis global index assignment: `a.b[1]*:3`, `a[1;]:0` -> `.[tgt; path; fn; rhs]`
-                if (is_dotted or (args.len >= 2 and (self.is_top_level or self.findLocal(name) == null))) {
+                if (is_dotted or (args.len >= 2 and (ia.is_global or self.is_top_level or self.findLocal(name) == null))) {
                     const mark = self.next_reg;
                     defer self.freeRegTo(mark);
                     const base = try self.allocReg();
@@ -1113,7 +1119,7 @@ const Compiler = struct {
                 }
 
                 // Local variable index assignment inside lambda: `s[i]:v` or `a[1;]:0`
-                if (!self.is_top_level) {
+                if (!ia.is_global and !self.is_top_level) {
                     if (self.findLocal(name)) |local_reg| {
                         const mark = self.next_reg;
                         defer self.freeRegTo(mark);
@@ -1862,9 +1868,10 @@ const Compiler = struct {
     fn nodeHasSideEffect(ast: *const Ast, idx: NodeIdx) bool {
         if (idx == ast_mod.invalid_node) return false;
         return switch (ast.nodes.items[idx]) {
-            .assign, .index_assign, .cond, .seq => true,
-            .monad => |m| nodeHasSideEffect(ast, m.rhs),
-            .dyad => |d| nodeHasSideEffect(ast, d.lhs) or nodeHasSideEffect(ast, d.rhs),
+            .assign, .index_assign, .cond, .seq, .trace => true,
+            .verb => |v| v.kind == .question,
+            .monad => |m| m.verb == .question or nodeHasSideEffect(ast, m.rhs),
+            .dyad => |d| d.verb == .question or nodeHasSideEffect(ast, d.lhs) or nodeHasSideEffect(ast, d.rhs),
             .apply => |a| blk: {
                 if (nodeHasSideEffect(ast, a.callee)) break :blk true;
                 for (ast.extraSlice(a.args_start, a.args_len)) |arg| {
@@ -2051,6 +2058,7 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
 
         var f: u8 = 0;
         switch (inst.op) {
+            .trace => live[inst.a] = true,
             .move, .make_adverb, .monad_verb, .fast_adverb_1, .fast_classify, .fast_cardinality, .fast_group_count => {
                 if (!live[inst.a]) f |= MoveFlags.move_a;
                 live[inst.a] = true;
@@ -2106,7 +2114,7 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
 
 fn writesDst(op: Opcode) bool {
     return switch (op) {
-        .nop, .store_global, .store_global_const, .jmp, .jmp_if_false, .ret => false,
+        .nop, .trace, .store_global, .store_global_const, .jmp, .jmp_if_false, .ret => false,
         else => true,
     };
 }

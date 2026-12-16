@@ -41,6 +41,13 @@ pub fn formatValue(
     return out.toOwnedSlice(allocator);
 }
 
+pub fn appendLine(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), heap: *Heap, symbols: *const SymbolTable, val: Value) KError!void {
+    const start = out.items.len;
+    errdefer out.items.len = start;
+    try writeValue(allocator, out, heap, symbols, val, false);
+    try out.append(allocator, '\n');
+}
+
 fn writeValue(
     allocator: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),

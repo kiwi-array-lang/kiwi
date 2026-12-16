@@ -60,6 +60,7 @@ pub const Node = union(enum) {
         base: NodeIdx,
         adverb: AdverbKind,
     },
+    trace: struct { start: Position, rhs: NodeIdx },
     monad: struct {
         start: Position,
         verb: VerbKind,
@@ -108,6 +109,7 @@ pub const Node = union(enum) {
         args_start: u32,
         args_len: u32,
         rhs: NodeIdx,
+        is_global: bool = false,
         compound_verb: ?VerbKind,
     },
     lambda: struct {
@@ -145,6 +147,7 @@ pub const Ast = struct {
             .verb => |n| return n.start,
             .dyad => |n| return n.start,
             .monad => |n| return n.start,
+            .trace => |n| return n.start,
             .assign => |n| return n.name.start,
             .index_assign => |n| return n.name.start,
             .lambda => |n| return n.src_start,
@@ -322,6 +325,7 @@ const Parser = struct {
             .ident,
             .verb,
             .double_colon,
+            .trace,
             .lparen,
             .lbracket,
             .lbrace,
@@ -349,7 +353,7 @@ const Parser = struct {
 
     fn isVerbTrain(self: *const Parser, idx: NodeIdx) bool {
         return switch (self.ast.nodes.items[idx]) {
-            .verb, .compose => true,
+            .verb, .compose, .left_proj => true,
             .adverb_mod => |m| self.isVerbTrain(m.base),
             else => false,
         };
@@ -389,6 +393,12 @@ const Parser = struct {
         defer self.leave();
 
         const tok = self.cur();
+
+        if (tok.kind == .trace) {
+            _ = self.advance();
+            const rhs = try self.parseExpr();
+            return self.addNode(.{ .trace = .{ .start = if (locations) tok.start else {}, .rhs = rhs } });
+        }
 
         // Case 1: Leading verb or `::`
         if (tok.kind == .verb or tok.kind == .double_colon) {
@@ -454,7 +464,7 @@ const Parser = struct {
         if (canStartExpr(self.cur().kind)) {
             const rhs_was_paren = self.cur().kind == .lparen;
             const rhs = try self.parseExpr();
-            if (!rhs_was_paren and self.isVerbTrain(rhs)) {
+            if (self.isVerbTrain(rhs) and (!rhs_was_paren or self.ast.tokens[self.pos - 1].kind != .rparen)) {
                 return self.addNode(.{ .compose = .{ .f = op_node, .g = rhs } });
             }
             if (!has_adverb) {
@@ -505,11 +515,12 @@ const Parser = struct {
             const app = self.ast.nodes.items[lhs].apply;
             if (self.ast.nodes.items[app.callee] == .ident) {
                 const name_tok = self.ast.nodes.items[app.callee].ident;
-                if (next.kind == .verb and next.verbKind(self.ast.src) == .colon) {
+                if (next.kind == .double_colon or (next.kind == .verb and next.verbKind(self.ast.src) == .colon)) {
                     _ = self.advance();
                     if (!canStartExpr(self.cur().kind)) return error.Parse;
                     const rhs = try self.parseExpr();
                     return self.addNode(.{ .index_assign = .{
+                        .is_global = next.kind == .double_colon,
                         .name = name_tok,
                         .args_start = app.args_start,
                         .args_len = app.args_len,
@@ -538,33 +549,34 @@ const Parser = struct {
             }
         }
 
-        // A numeric base with / or \ is a derived function. In 5\!0 the
-        // verb starts the argument, rather than forming a dictionary.
-        const node = self.ast.nodes.items[lhs];
-        if (node == .adverb_mod and next.kind == .verb and canStartExpr(self.peek(1).kind)) {
-            const base = self.ast.nodes.items[node.adverb_mod.base];
-            if ((base == .int_lit or base == .num_vec_lit) and
-                (node.adverb_mod.adverb == .scan or node.adverb_mod.adverb == .over))
-            {
-                const rhs = try self.parseExpr();
-                const span = try self.appendExtra(&.{rhs});
-                return self.addNode(.{ .apply = .{ .callee = lhs, .args_start = span.start, .args_len = 1 } });
-            }
-        }
+        // A postfix adverb takes a verb-led argument (f/!10, 5\!0).
+        // Parentheses turn the derived function into a noun again: (f/)!10.
+        const prefix_call = next.kind == .verb and
+            tokenToAdverb(self.ast.tokens[self.pos - 1].kind) != null and canStartExpr(self.peek(1).kind);
 
         // Infix verb (+ optional adverbs): `lhs verb rhs`, `lhs verb/ rhs`, or left-section `lhs verb`
-        if (next.kind == .verb) {
+        if (next.kind == .verb and !prefix_call) {
             const vtok = self.advance();
             const vkind = vtok.verbKind(self.ast.src);
             var has_adverb = false;
-            var op_node = try self.addNode(.{ .verb = .{ .start = if (locations) vtok.start else {}, .kind = vkind, .forced_monad = false } });
+            // Forced monads can take window widths in infix position (3|:':x).
+            const forced = vkind != .colon and self.cur().kind == .verb and !self.cur().space_before and
+                self.cur().verbKind(self.ast.src) == .colon and tokenToAdverb(self.peek(1).kind) != null;
+            if (forced) _ = self.advance();
+            var op_node = try self.addNode(.{ .verb = .{ .start = if (locations) vtok.start else {}, .kind = vkind, .forced_monad = forced } });
             while (tokenToAdverb(self.cur().kind)) |adv| {
                 _ = self.advance();
                 has_adverb = true;
                 op_node = try self.addNode(.{ .adverb_mod = .{ .base = op_node, .adverb = adv } });
             }
             if (canStartExpr(self.cur().kind)) {
+                const grouped = self.cur().kind == .lparen;
                 const rhs = try self.parseExpr();
+                // A trailing left section composes with the section to its left.
+                if ((!grouped or self.ast.tokens[self.pos - 1].kind != .rparen) and self.ast.nodes.items[rhs] != .verb and self.isVerbTrain(rhs)) {
+                    const f = try self.addNode(.{ .left_proj = .{ .lhs = lhs, .op = op_node } });
+                    return self.addNode(.{ .compose = .{ .f = f, .g = rhs } });
+                }
                 if (!has_adverb) {
                     return self.addNode(.{ .dyad = .{ .start = if (locations) vtok.start else {}, .verb = vkind, .lhs = lhs, .rhs = rhs } });
                 }
@@ -589,6 +601,8 @@ const Parser = struct {
                 }
                 // Not an infix adverb-derived op: continue parsing `mid` as start of RHS expression!
                 const rhs = try self.parseAfterNoun(mid);
+                if (next.kind != .lparen and self.ast.nodes.items[rhs] == .left_proj)
+                    return self.addNode(.{ .compose = .{ .f = lhs, .g = rhs } });
                 const span = try self.appendExtra(&.{rhs});
                 return self.addNode(.{ .apply = .{ .callee = lhs, .args_start = span.start, .args_len = span.len } });
             }
@@ -703,7 +717,7 @@ const Parser = struct {
             return self.addNode(.empty_list);
         }
 
-        const first = try self.parseExpr();
+        const first = if (self.cur().kind == .semicolon) try self.addNode(.nil_lit) else try self.parseExpr();
         self.skipNewlines();
         if (self.cur().kind == .rparen) {
             _ = self.advance();
@@ -836,6 +850,7 @@ const Parser = struct {
             },
             .lambda => {}, // nested lambdas have their own x/y/z
             .adverb_mod => |m| self.scanImplicitParams(m.base, seen_y, seen_z),
+            .trace => |t| self.scanImplicitParams(t.rhs, seen_y, seen_z),
             .monad => |m| self.scanImplicitParams(m.rhs, seen_y, seen_z),
             .dyad => |d| {
                 self.scanImplicitParams(d.lhs, seen_y, seen_z);

@@ -33,12 +33,14 @@ export interface EvalOptions {
 }
 
 export interface EvalSuccess {
+  trace?: string;
   ok: true;
   text: string;
   echoed: boolean;
 }
 
 export interface EvalFailure {
+  trace?: string;
   ok: false;
   error: string;
   line?: number;

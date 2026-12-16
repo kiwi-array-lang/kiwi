@@ -44,6 +44,23 @@ Running `kiwi` without arguments starts the local REPL. Enter `\h` on a
 line by itself to display the [ASCII reference card](src/refcard.txt).
 Enter `\\` to quit. The same card prints with `kiwi -h` or `kiwi --help`.
 
+### Trace a value
+
+Prefix an expression with `\` to print its value in REPL syntax and return
+it unchanged. For example, `+/ \!5` prints `0 1 2 3 4` and evaluates to `10`.
+
+```k
+2+ \1 2 3                  / prints 1 2 3, returns 3 4 5
+2+\1 2 3                   / scan, returns 3 5 8
+f:{a:x*x; \a;a+1}          / inspect a before adding one
+\"debug message";          / prints "debug message" once
+```
+
+Leave a space before a trace that follows a verb. An attached backslash
+is scan. A trailing semicolon suppresses the final echo while keeping
+trace output. To write raw text without quotes in the native CLI, use
+`write["-";"debug message\n"];`.
+
 ## Jupyter & VS Code
 
 - `extensions/jupyter-kiwi`: Jupyter kernel package (`kiwi-array-jupyter`), backed by `kiwi-array` and `libkiwi_bridge`, with inline Vega-Lite display for `` `j@ `` JSON output.

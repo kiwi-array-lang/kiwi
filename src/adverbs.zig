@@ -100,16 +100,16 @@ noinline fn evalOver(vm: *Vm, base: Value, args: []const Value) KError!Value {
                 else => {},
             }
         }
-        // Builtin verb over scalar returns scalar unchanged (`+/42` -> 42, `&/2` -> 2, `-/3` -> 3)
-        if (base.tag() == .builtin and !isArray(x)) {
-            return heap.retain(x);
-        }
+        // A dyadic fold over one atom has no pair to combine. Applying
+        // a binary lambda monadically would keep creating projections.
+        if (!isArray(x) and isDyadicReducer(base)) return heap.retain(x);
         // Converge fixed point if `base` is a 1-arg lambda/closure or `x` is non-array
-        if (isMonadicClosure(base) or !isArray(x)) {
+        if (isMonadicClosure(base) or isReduction(base) or !isArray(x)) {
             var cur = heap.retain(x);
             errdefer heap.release(cur);
             while (true) {
                 const next = try vm.callValue(base, &.{cur});
+                errdefer heap.release(next);
                 if (try verbs.deepMatch(heap, cur, next) or try verbs.deepMatch(heap, x, next)) {
                     heap.release(next);
                     return cur;
@@ -122,6 +122,7 @@ noinline fn evalOver(vm: *Vm, base: Value, args: []const Value) KError!Value {
         // share storage even when the input is itself a view.
         if (base.tag() == .builtin and base.asBuiltin() == .concat and isArray(x)) {
             const h = x.asObj();
+            if (h.rank == 1 and h.dtype != .val) return heap.retain(x);
             if (h.rank >= 2 and array_mod.arrayLen(h) > 0 and
                 (h.kind == .dense_array or h.kind == .strided_view))
             {
@@ -181,7 +182,7 @@ noinline fn evalOver(vm: *Vm, base: Value, args: []const Value) KError!Value {
                 while (true) {
                     const cond = try vm.callValue(lhs, &.{cur});
                     defer heap.release(cond);
-                    if (!try isTruthyValue(cond)) return cur;
+                    if (!try vm_mod.isTruthy(cond)) return cur;
                     const next = try vm.callValue(base, &.{cur});
                     heap.release(cur);
                     cur = next;
@@ -313,6 +314,7 @@ noinline fn evalScan(vm: *Vm, base: Value, args: []const Value) KError!Value {
                 else => {},
             }
         }
+        if (!isArray(x) and isDyadicReducer(base)) return heap.retain(x);
         // Converge scan
         if (isMonadicClosure(base) or !isArray(x)) {
             var items: std.ArrayListUnmanaged(Value) = .empty;
@@ -386,7 +388,7 @@ noinline fn evalScan(vm: *Vm, base: Value, args: []const Value) KError!Value {
                 while (true) {
                     const cond = try vm.callValue(lhs, &.{cur});
                     defer heap.release(cond);
-                    if (!try isTruthyValue(cond)) break;
+                    if (!try vm_mod.isTruthy(cond)) break;
                     const next = try vm.callValue(base, &.{cur});
                     try items.append(heap.backing, next);
                     cur = next;
@@ -555,6 +557,7 @@ fn tryGpuBroadcast2DRow(
     swap: bool,
 ) KError!?Value {
     if (comptime !gpu_mod.is_gpu_host) return null;
+    if (op == .min or op == .max) return null; // GPU extrema can discard NaNs.
     if (mat_hdr.kind != .dense_array or vec_hdr.kind != .dense_array or !isGpuFloatDType(mat_hdr.dtype) or !isGpuFloatDType(vec_hdr.dtype)) return null;
     if (mat_hdr.rank < 2 or vec_hdr.rank != 1) return null;
     const md: *const DenseHeader = @fieldParentPtr("header", mat_hdr);
@@ -581,10 +584,48 @@ fn tryGpuBroadcast2DRow(
     return null;
 }
 
+// Sorted vector apostrophe uses upper_bound - 1, including repeated keys.
+fn binSearch(vm: *Vm, sorted: *const heap_mod.ObjHeader, query: Value) KError!Value {
+    const heap = vm.heap;
+    if (isArray(query)) {
+        const h = query.asObj();
+        const n = array_mod.axis0Len(h);
+        if (n == 0) return array_mod.initDense(heap, .i64, 0);
+        const out = try table_mod.ValListBuilder.init(heap, n);
+        errdefer out.deinit();
+        for (out.slots, 0..) |*slot, i| {
+            const item = try array_mod.getAxis0Item(heap, h, i);
+            defer heap.release(item);
+            slot.* = try binSearch(vm, sorted, item);
+        }
+        return out.finishTighten();
+    }
+    const dt = sorted.dtype;
+    const compatible = switch (dt) {
+        .sym => query.isSym(),
+        .u8 => query.isChar(),
+        else => query.isInt() or query.isFloat() or query.isBool(),
+    };
+    if (!compatible) return error.Type;
+    var lo: usize = 0;
+    var hi = array_mod.axis0Len(sorted);
+    while (lo < hi) {
+        const middle = lo + (hi - lo) / 2;
+        const key = try array_mod.getElement(heap, sorted, middle);
+        defer heap.release(key);
+        if (verbs.compareValuesLex(vm, key, query) == .gt) hi = middle else lo = middle + 1;
+    }
+    return heap.intValue(@as(i64, @intCast(lo)) - 1);
+}
+
 noinline fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
     const heap = vm.heap;
     if (args.len == 1) {
         const x = args[0];
+        if (isArray(base)) {
+            const h = base.asObj();
+            if (h.rank == 1 and (h.dtype.isNumeric() or h.dtype == .sym or h.dtype == .u8)) return binSearch(vm, h, x);
+        }
         if (table_mod.isDict(x)) {
             const d: *const heap_mod.DictObj = @fieldParentPtr("header", x.asHeapHeader());
             const mapped = try evalEach(vm, base, &.{d.values});
@@ -630,7 +671,7 @@ noinline fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
 
                     if (matchRowReduce(chain.inner)) |rop| {
                         if (comptime gpu_mod.is_gpu_host) {
-                            if (hdr.kind == .dense_array and isGpuFloatDType(hdr.dtype)) {
+                            if (rop == .sum and hdr.kind == .dense_array and isGpuFloatDType(hdr.dtype)) {
                                 const ad: *const DenseHeader = @fieldParentPtr("header", hdr);
                                 const eager_ok = if (comptime gpu_mod.is_metal)
                                     (vm.gpu_mode == .metal and ad.len >= 65_536)
@@ -734,6 +775,9 @@ noinline fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
     if (args.len == 2) {
         const a = args[0];
         const b = args[1];
+        if (table_mod.isDict(a) and table_mod.isDict(b)) {
+            return verbs.pairDicts(vm, @fieldParentPtr("header", a.asObj()), @fieldParentPtr("header", b.asObj()), .{ .each = base });
+        }
         // Fast columnar horizontal join: `t1 ,' t2` -> `+ ((+t1) , (+t2))`
         if (table_mod.isTable(a) and table_mod.isTable(b) and base.tag() == .builtin and base.asBuiltin() == .concat) {
             const ta: *const heap_mod.TableObj = @fieldParentPtr("header", a.asHeapHeader());
@@ -910,8 +954,39 @@ fn evalEachLeft(vm: *Vm, base: Value, args: []const Value) KError!Value {
     return out.finishTighten();
 }
 
+fn slidingWindows(vm: *Vm, width_arg: i64, x: Value, apply: ?Value) KError!Value {
+    const heap = vm.heap;
+    if (!isArray(x)) return error.Type;
+    if (width_arg < 0) return error.Domain;
+    const h = x.asObj();
+    const n = array_mod.axis0Len(h);
+    const width = std.math.cast(usize, width_arg) orelse return error.Length;
+    if (width > n) {
+        if (apply == null and h.rank == 1 and h.dtype != .val)
+            return array_mod.initDenseWithShape(heap, h.dtype, &.{ 0, width });
+        return array_mod.initDense(heap, .val, 0);
+    }
+    const out = try table_mod.ValListBuilder.init(heap, n - width + 1);
+    errdefer out.deinit();
+    for (out.slots, 0..) |*slot, i| {
+        if (i & 0x3fff == 0) try vm.checkCancelled();
+        const win = if (h.dtype == .val and h.rank == 1 and h.kind != .string_array) blk: {
+            const row = try table_mod.ValListBuilder.init(heap, width);
+            errdefer row.deinit();
+            for (row.slots, 0..) |*item, j| item.* = try array_mod.getElement(heap, h, i + j);
+            break :blk try row.finishTighten();
+        } else try array_mod.sliceAxis0(heap, h, i, width, 1);
+        if (apply) |f| {
+            defer heap.release(win);
+            slot.* = try vm.callValue(f, &.{win});
+        } else slot.* = win;
+    }
+    return out.finishTighten();
+}
+
 fn evalEachPrior(vm: *Vm, base: Value, args: []const Value) KError!Value {
     const heap = vm.heap;
+    if (base.isInt() and args.len == 1) return slidingWindows(vm, base.asInt(), args[0], null);
     if (args.len == 1) {
         const x = args[0];
         if (table_mod.isDict(x)) {
@@ -948,10 +1023,31 @@ fn evalEachPrior(vm: *Vm, base: Value, args: []const Value) KError!Value {
         if (!isArray(x)) return heap.retain(x);
         const hdr = x.asObj();
         const len = array_mod.axis0Len(hdr);
-        if (len == 0) return array_mod.initDense(heap, hdr.dtype, 0);
+        // Equality and match compare the first item with an implicit null.
+        const comparison = hdr.rank == 1 and base.tag() == .builtin and switch (base.asBuiltin()) {
+            .less, .more, .equal, .not => true,
+            else => false,
+        };
+        if (len == 0) return array_mod.initDense(heap, if (comparison) .bit else hdr.dtype, 0);
         const out = try table_mod.ValListBuilder.init(heap, len);
         errdefer out.deinit();
-        out.slots[0] = try array_mod.getAxis0Item(heap, hdr, 0);
+        const first = try array_mod.getAxis0Item(heap, hdr, 0);
+        if (comparison) {
+            defer heap.release(first);
+            const equality = base.asBuiltin() == .equal or base.asBuiltin() == .not;
+            out.slots[0] = Value.fromBool(equality and verbs.isScalarNull(first));
+        } else if (first.isChar() and base.tag() == .builtin and switch (base.asBuiltin()) {
+            .add, .sub, .mul, .div, .minimum, .maximum => true,
+            else => false,
+        }) {
+            out.slots[0] = Value.inlineInt(@as(i8, @bitCast(first.asChar())));
+        } else if (base.tag() == .builtin and base.asBuiltin() == .identity) {
+            defer heap.release(first);
+            out.slots[0] = try verbs.itemFill(heap, hdr);
+        } else if (base.tag() == .builtin and base.asBuiltin() == .concat and table_mod.isAtom(first)) {
+            defer heap.release(first);
+            out.slots[0] = try table_mod.enlistScalar(heap, first);
+        } else out.slots[0] = first;
         for (1..len) |i| {
             const cur = try array_mod.getAxis0Item(heap, hdr, i);
             defer heap.release(cur);
@@ -969,31 +1065,10 @@ fn evalEachPrior(vm: *Vm, base: Value, args: []const Value) KError!Value {
         const hdr = x.asObj();
         const len = array_mod.axis0Len(hdr);
 
-        // Sliding-window fold: `w (f/)': x` (e.g. `1+/':11 22 33` -> `11 22 33`)
+        // A monad consumes each window. A dyad uses the explicit seed.
         if (seed.isInt() and base.tag() == .closure) {
-            const clos: *const heap_mod.ClosureObj = @fieldParentPtr("header", base.asHeapHeader());
-            if (clos.payload == .derived and clos.payload.derived.adverb == .over) {
-                const wi = seed.asInt();
-                if (wi > 0) {
-                    const w: usize = @intCast(wi);
-                    const nwin = if (len >= w) len - w + 1 else 0;
-                    const out = try array_mod.initDense(heap, .val, nwin);
-                    errdefer heap.release(out);
-                    const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
-                    @memset(slots, Value.nil());
-                    for (0..nwin) |i| {
-                        const win = try array_mod.initDense(heap, .val, w);
-                        errdefer heap.release(win);
-                        const wslots = @as(*DenseHeader, @fieldParentPtr("header", win.asObj())).payloadMut(.val);
-                        @memset(wslots, Value.nil());
-                        for (0..w) |j| wslots[j] = try array_mod.getAxis0Item(heap, hdr, i + j);
-                        const tight_win = try table_mod.tightenList(heap, win);
-                        defer heap.release(tight_win);
-                        slots[i] = try vm.callValue(base, &.{tight_win});
-                    }
-                    return table_mod.tightenList(heap, out);
-                }
-            }
+            if (isMonadicClosure(base) or closureArity(base) == 1 or isReduction(base))
+                return slidingWindows(vm, seed.asInt(), x, base);
         }
 
         // Word-level 64x fast path for `seed &': bit_arr` and `seed |': bit_arr` (e.g. `0&':s=" "`)
@@ -1346,29 +1421,37 @@ fn closureArity(v: Value) ?usize {
     };
 }
 
+fn projectionArity(args: []const Value) usize {
+    var holes: usize = 0;
+    for (args) |arg| {
+        if (arg.isNil()) holes += 1;
+    }
+    return holes;
+}
+
+fn isDyadicReducer(v: Value) bool {
+    if (v.tag() == .builtin) return true;
+    if (closureArity(v)) |arity| return arity == 2;
+    if (v.tag() != .closure) return false;
+    const clos: *const heap_mod.ClosureObj = @fieldParentPtr("header", v.asHeapHeader());
+    return clos.payload == .projection and projectionArity(clos.payload.projection.args) == 2;
+}
+
 fn isMonadicClosure(v: Value) bool {
     if (v.tag() != .closure) return false;
     const clos: *const heap_mod.ClosureObj = @fieldParentPtr("header", v.asHeapHeader());
     return switch (clos.payload) {
         .bytecode => |bc| bc.code.arity == 1,
         .forced_monad, .composition => true,
-        .projection => |p| blk: {
-            var holes: usize = 0;
-            for (p.args) |a| {
-                if (a.isNil()) holes += 1;
-            }
-            break :blk holes == 1;
-        },
+        .projection => |p| projectionArity(p.args) == 1,
         else => false,
     };
 }
 
-fn isTruthyValue(v: Value) KError!bool {
-    return switch (v.tag()) {
-        .bool => v.asBool(),
-        .int => v.asInt() != 0,
-        else => error.Type,
-    };
+fn isReduction(v: Value) bool {
+    if (v.tag() != .closure) return false;
+    const c: *const heap_mod.ClosureObj = @fieldParentPtr("header", v.asHeapHeader());
+    return c.payload == .derived and c.payload.derived.adverb == .over;
 }
 
 fn emptyReduceIdentity(heap: *Heap, base: Value, hdr: *const heap_mod.ObjHeader) KError!Value {

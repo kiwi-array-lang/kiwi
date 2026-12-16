@@ -282,6 +282,23 @@ pub export fn kiwi_error_source_id(raw: ?*anyopaque) u32 {
     return loc.source_id;
 }
 
+// On failure a completed trace is still useful. Reuse its final newline
+// as the C terminator so an allocation failure cannot hide earlier output.
+fn evalFailure(h: *BridgeHandle, out: ?*CKiwiResult, err: kiwi.KError) c_int {
+    const status = errorToStatus(err);
+    if (out) |o| {
+        o.status = status;
+        const lines = h.session.vm.trace_output.items;
+        if (lines.len != 0) {
+            lines[lines.len - 1] = 0;
+            o.echoed = true;
+            o.text = lines.ptr;
+            o.text_len = lines.len - 1;
+        }
+    }
+    return status;
+}
+
 pub export fn kiwi_eval_tagged(
     raw: ?*anyopaque,
     src_ptr: ?[*]const u8,
@@ -296,6 +313,7 @@ pub export fn kiwi_eval_tagged(
     };
     const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
     h.releasePinned();
+    h.session.vm.trace_output.clearRetainingCapacity();
     h.text_buf.clearRetainingCapacity();
     h.display_buf.clearRetainingCapacity();
 
@@ -306,28 +324,18 @@ pub export fn kiwi_eval_tagged(
         return 0;
     }
 
-    const val = h.session.vm.evalTagged(raw_src, source_id) catch |err| {
-        const st = errorToStatus(err);
-        if (out) |o| o.status = st;
-        return st;
-    };
+    const val = h.session.vm.evalTagged(raw_src, source_id) catch |err| return evalFailure(h, out, err);
     defer h.session.heap.release(val);
 
     const echoed = !val.isNil() and kiwi.repl_eval.lineShouldEcho(h.allocator, trimmed);
-    if (!echoed) return 0;
+    const traced = h.session.vm.trace_output.items.len != 0;
+    if (!echoed and !traced) return 0;
 
     // Render into session-owned reusable buffer (null-terminated for C convenience).
-    const rendered = h.session.formatValue(h.allocator, val) catch |err| {
-        const st = errorToStatus(err);
-        if (out) |o| o.status = st;
-        return st;
-    };
+    const rendered = h.session.formatTranscript(h.allocator, if (echoed) val else null) catch |err| return evalFailure(h, out, err);
     defer h.allocator.free(rendered);
 
-    h.text_buf.ensureTotalCapacity(h.allocator, rendered.len + 1) catch {
-        if (out) |o| o.status = 11;
-        return 11;
-    };
+    h.text_buf.ensureTotalCapacity(h.allocator, rendered.len + 1) catch |err| return evalFailure(h, out, err);
     h.text_buf.appendSliceAssumeCapacity(rendered);
     h.text_buf.appendAssumeCapacity(0);
 
@@ -339,7 +347,7 @@ pub export fn kiwi_eval_tagged(
     };
 
     // Detect Vega-Lite JSON spec strings produced by `` `j@dict `` or TableObj for rich display bundles.
-    if (val.isObj()) {
+    if (!traced and val.isObj()) {
         const hdr = val.asObj();
         if (hdr.kind == .table) {
             const tbl: *const kiwi.heap.TableObj = @fieldParentPtr("header", hdr);

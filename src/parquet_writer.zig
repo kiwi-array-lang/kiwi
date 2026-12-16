@@ -1,11 +1,26 @@
-//! Streaming flat Parquet writer. Descriptors and Arrow views are borrowed.
-//! Only the compact footer and reusable column scratch survive between calls.
+//! Streaming and in-memory flat Parquet writer.
+//! Descriptors and Arrow views are borrowed; only the compact footer and
+//! reusable column scratch survive between calls.
 const std = @import("std");
+const builtin = @import("builtin");
 const pages = @import("parquet_plain.zig");
 const arrow = @import("arrow.zig");
-const alloc = std.heap.c_allocator;
+const array_mod = @import("array.zig");
+const heap_mod = @import("heap.zig");
+const table_mod = @import("table.zig");
+const value_mod = @import("value.zig");
+const session_mod = @import("session.zig");
+
+const Value = value_mod.Value;
+const KError = value_mod.KError;
+const TableObj = heap_mod.TableObj;
+const DictObj = heap_mod.DictObj;
+const Session = session_mod.Session;
+
+const has_posix = builtin.os.tag != .freestanding and builtin.cpu.arch != .wasm32;
 const Bytes = std.ArrayList(u8);
 const Compress = *const fn ([*]u8, usize, [*]const u8, usize, c_int) callconv(.c) usize;
+
 const Field = extern struct {
     name: [*:0]const u8,
     kind: u32,
@@ -21,49 +36,49 @@ const Field = extern struct {
 const Compact = struct {
     buf: Bytes = .empty,
 
-    noinline fn byte(c: *Compact, b: u8) !void {
+    noinline fn byte(c: *Compact, alloc: std.mem.Allocator, b: u8) !void {
         try c.buf.append(alloc, b);
     }
-    noinline fn uint(c: *Compact, value: u64) !void {
+    noinline fn uint(c: *Compact, alloc: std.mem.Allocator, value: u64) !void {
         var n = value;
-        while (n >= 128) : (n >>= 7) try c.byte(@as(u8, @truncate(n)) | 128);
-        try c.byte(@intCast(n));
+        while (n >= 128) : (n >>= 7) try c.byte(alloc, @as(u8, @truncate(n)) | 128);
+        try c.byte(alloc, @intCast(n));
     }
-    noinline fn number(c: *Compact, header: u8, n: u64) !void {
+    noinline fn number(c: *Compact, alloc: std.mem.Allocator, header: u8, n: u64) !void {
         if (n > std.math.maxInt(i64) or (header & 15 == 5 and n > std.math.maxInt(i32))) return error.Overflow;
-        try c.byte(header);
-        try c.uint(n << 1);
+        try c.byte(alloc, header);
+        try c.uint(alloc, n << 1);
     }
-    noinline fn binary(c: *Compact, header: u8, data: []const u8) !void {
-        try c.byte(header);
-        try c.uint(data.len);
+    noinline fn binary(c: *Compact, alloc: std.mem.Allocator, header: u8, data: []const u8) !void {
+        try c.byte(alloc, header);
+        try c.uint(alloc, data.len);
         try c.buf.appendSlice(alloc, data);
     }
-    noinline fn list(c: *Compact, header: u8, wire: u8, len: usize) !void {
-        try c.byte(header);
-        try c.byte(@as(u8, @intCast(@min(len, 15))) << 4 | wire);
-        if (len >= 15) try c.uint(len);
+    noinline fn list(c: *Compact, alloc: std.mem.Allocator, header: u8, wire: u8, len: usize) !void {
+        try c.byte(alloc, header);
+        try c.byte(alloc, @as(u8, @intCast(@min(len, 15))) << 4 | wire);
+        if (len >= 15) try c.uint(alloc, len);
     }
-    fn schema(c: *Compact, fields: []const Field) !void {
-        try c.number(0x15, 1);
-        try c.list(0x19, 12, fields.len + 1);
-        try c.binary(0x48, "schema");
-        try c.number(0x15, fields.len);
-        try c.byte(0);
+    fn schema(c: *Compact, alloc: std.mem.Allocator, fields: []const Field) !void {
+        try c.number(alloc, 0x15, 1);
+        try c.list(alloc, 0x19, 12, fields.len + 1);
+        try c.binary(alloc, 0x48, "schema");
+        try c.number(alloc, 0x15, fields.len);
+        try c.byte(alloc, 0);
         for (fields) |f| {
             const name = std.mem.span(f.name);
             if (name.len == 0 or name.len > 65535) return error.Invalid;
-            try c.number(0x15, f.physical());
-            try c.number(0x25, 1); // OPTIONAL
-            try c.binary(0x18, name);
+            try c.number(alloc, 0x15, f.physical());
+            try c.number(alloc, 0x25, 1); // OPTIONAL
+            try c.binary(alloc, 0x18, name);
             switch (f.kind) {
                 0, 2, 5 => {},
-                6 => try c.number(0x25, 0), // UTF8
+                6 => try c.number(alloc, 0x25, 0), // UTF8
                 // LogicalType.TIMESTAMP(false, MICROS)
                 10 => try c.buf.appendSlice(alloc, &.{ 0x6c, 0x8c, 0x12, 0x1c, 0x2c, 0, 0, 0, 0 }),
                 else => return error.Invalid,
             }
-            try c.byte(0);
+            try c.byte(alloc, 0);
         }
     }
 };
@@ -85,7 +100,9 @@ const Chunk = extern struct {
 };
 
 const Writer = struct {
-    fd: c_int,
+    alloc: std.mem.Allocator,
+    fd: c_int = -1,
+    out: ?*Bytes = null,
     fields: []const Field,
     compress: ?Compress,
     codec: u32,
@@ -103,16 +120,31 @@ const Writer = struct {
     dict: Bytes = .empty,
     compressed: Bytes = .empty,
 
+    fn deinitBuffers(w: *Writer) void {
+        inline for (.{ &w.raw, &w.dict, &w.compressed, &w.header.buf, &w.footer.buf, &w.metadata.buf }) |b| {
+            b.deinit(w.alloc);
+        }
+    }
+
     fn write(w: *Writer, data: []const u8) !void {
-        var left = data;
-        while (left.len != 0) {
-            const n = std.c.write(w.fd, left.ptr, left.len);
-            if (n <= 0) {
-                if (n < 0 and std.c.errno(n) == .INTR) continue;
-                return error.Io;
+        if (w.out) |buf| {
+            try buf.appendSlice(w.alloc, data);
+            w.offset += data.len;
+            return;
+        }
+        if (comptime has_posix) {
+            var left = data;
+            while (left.len != 0) {
+                const n = std.c.write(w.fd, left.ptr, left.len);
+                if (n <= 0) {
+                    if (n < 0 and std.c.errno(n) == .INTR) continue;
+                    return error.Io;
+                }
+                left = left[@intCast(n)..];
+                w.offset += @intCast(n);
             }
-            left = left[@intCast(n)..];
-            w.offset += @intCast(n);
+        } else {
+            return error.Io;
         }
     }
 
@@ -121,7 +153,7 @@ const Writer = struct {
         if (w.col == 0) {
             w.batch = n;
             w.raw_size = 0;
-            try w.metadata.list(0x19, 12, w.fields.len);
+            try w.metadata.list(w.alloc, 0x19, 12, w.fields.len);
         } else if (w.batch != n) return error.Invalid;
         return w.fields[w.col];
     }
@@ -129,35 +161,36 @@ const Writer = struct {
     fn record(w: *Writer, info: Chunk) !void {
         const f = w.fields[w.col];
         const c = &w.metadata;
+        const a = w.alloc;
         const offset = w.offset - info.length;
-        try c.number(0x26, offset);
-        try c.byte(0x1c);
-        try c.number(0x15, f.physical());
-        try c.list(0x19, 5, @popCount(info.encodings));
-        for ([_]u8{ 0, 2, 3, 5, 8, 9 }) |v| if (info.encodings & (@as(u32, 1) << @intCast(v)) != 0) try c.uint(v * 2);
-        try c.list(0x19, 8, 1);
+        try c.number(a, 0x26, offset);
+        try c.byte(a, 0x1c);
+        try c.number(a, 0x15, f.physical());
+        try c.list(a, 0x19, 5, @popCount(info.encodings));
+        for ([_]u8{ 0, 2, 3, 5, 8, 9 }) |v| if (info.encodings & (@as(u32, 1) << @intCast(v)) != 0) try c.uint(a, v * 2);
+        try c.list(a, 0x19, 8, 1);
         const name = std.mem.span(f.name);
-        try c.uint(name.len);
-        try c.buf.appendSlice(alloc, name);
-        try c.number(0x15, info.codec);
-        try c.number(0x16, w.batch);
-        try c.number(0x16, info.raw);
-        try c.number(0x16, info.length);
-        try c.number(0x26, offset + info.prefix);
-        if (info.prefix != 0) try c.number(0x26, offset);
-        try c.byte(if (info.prefix != 0) 0x1c else 0x3c);
-        if (info.nulls >= 0) try c.number(0x36, @intCast(info.nulls));
+        try c.uint(a, name.len);
+        try c.buf.appendSlice(a, name);
+        try c.number(a, 0x15, info.codec);
+        try c.number(a, 0x16, w.batch);
+        try c.number(a, 0x16, info.raw);
+        try c.number(a, 0x16, info.length);
+        try c.number(a, 0x26, offset + info.prefix);
+        if (info.prefix != 0) try c.number(a, 0x26, offset);
+        try c.byte(a, if (info.prefix != 0) 0x1c else 0x3c);
+        if (info.nulls >= 0) try c.number(a, 0x36, @intCast(info.nulls));
         if (info.min != null and info.max != null and @max(info.min_len, info.max_len) <= 4096) {
-            try c.binary(if (info.nulls >= 0) 0x28 else 0x58, info.max.?[0..info.max_len]);
-            try c.binary(0x18, info.min.?[0..info.min_len]);
+            try c.binary(a, if (info.nulls >= 0) 0x28 else 0x58, info.max.?[0..info.max_len]);
+            try c.binary(a, 0x18, info.min.?[0..info.min_len]);
         }
-        try c.buf.appendSlice(alloc, &.{ 0, 0, 0 });
+        try c.buf.appendSlice(a, &.{ 0, 0, 0 });
         w.raw_size = try std.math.add(u64, w.raw_size, info.raw);
         w.col += 1;
         if (w.col == w.fields.len) {
-            try c.number(0x16, w.raw_size);
-            try c.number(0x16, w.batch);
-            try c.byte(0);
+            try c.number(a, 0x16, w.raw_size);
+            try c.number(a, 0x16, w.batch);
+            try c.byte(a, 0);
             w.col = 0;
             w.rows += w.batch;
             w.groups += 1;
@@ -168,25 +201,26 @@ const Writer = struct {
     fn page(w: *Writer, raw: []const u8, count: usize, dictionary: bool, encoding: u8) !usize {
         var data = raw;
         if (w.compress) |compress| {
-            try w.compressed.resize(alloc, raw.len + raw.len / @as(usize, if (w.codec == 1) 6 else 128) + 1024);
+            try w.compressed.resize(w.alloc, raw.len + raw.len / @as(usize, if (w.codec == 1) 6 else 128) + 1024);
             const dst = w.compressed.items;
             const size = compress(dst.ptr, dst.len, raw.ptr, raw.len, 3);
             if (size == 0 or size > dst.len) return error.Codec;
             data = dst[0..size];
         }
         const h = &w.header;
+        const a = w.alloc;
         h.buf.clearRetainingCapacity();
-        try h.number(0x15, if (dictionary) 2 else 0);
-        try h.number(0x15, raw.len);
-        try h.number(0x15, data.len);
-        try h.byte(if (dictionary) 0x4c else 0x2c);
-        try h.number(0x15, count);
-        try h.number(0x15, encoding);
+        try h.number(a, 0x15, if (dictionary) 2 else 0);
+        try h.number(a, 0x15, raw.len);
+        try h.number(a, 0x15, data.len);
+        try h.byte(a, if (dictionary) 0x4c else 0x2c);
+        try h.number(a, 0x15, count);
+        try h.number(a, 0x15, encoding);
         if (!dictionary) {
-            try h.number(0x15, 3);
-            try h.number(0x15, 3);
+            try h.number(a, 0x15, 3);
+            try h.number(a, 0x15, 3);
         }
-        try h.buf.appendSlice(alloc, &.{ 0, 0 });
+        try h.buf.appendSlice(a, &.{ 0, 0 });
         try w.write(h.buf.items);
         try w.write(data);
         return h.buf.items.len + raw.len;
@@ -198,13 +232,13 @@ const Writer = struct {
         const f = try w.begin(n);
         const typ = f.physical();
         var stats: [3]usize = undefined;
-        try w.raw.resize(alloc, n * @as(usize, if (typ == 6) 32 else 9) + 16);
+        try w.raw.resize(w.alloc, n * @as(usize, if (typ == 6) 32 else 9) + 16);
         const raw = while (true) {
             const buf = w.raw.items;
             const used = pages.plain(s, a, mask, typ, buf.ptr, buf.len, &stats);
             if (used == 0) return error.Invalid;
             if (used <= buf.len) break buf[0..used];
-            try w.raw.resize(alloc, used);
+            try w.raw.resize(w.alloc, used);
         };
         var info: Chunk = .{
             .start = w.offset,
@@ -246,7 +280,7 @@ const Writer = struct {
             // compact prefix if the dictionary succeeds.
             const scratch = pages.dictionaryCapacity(raw.len, valid, typ);
             const split_size = if (typ == 5 and w.compress != null) raw.len else 0;
-            try w.dict.resize(alloc, @max(scratch, split_size));
+            try w.dict.resize(w.alloc, @max(scratch, split_size));
             const dst = w.dict.items;
             var parts: [2]usize = undefined;
             const used = pages.dictionary(raw.ptr, raw.len, valid, typ, dst.ptr, dst.len, w.codec == 6, &parts);
@@ -265,7 +299,7 @@ const Writer = struct {
             // Budget roughly 16 bits per delta across the page, including
             // room for a ten-byte minimum and four widths per block.
             const capacity = if (typ == 2) @min(raw.len, levels + 16 + 270 * ((valid + 126) / 128)) else raw.len;
-            try w.dict.resize(alloc, capacity);
+            try w.dict.resize(w.alloc, capacity);
             const dst = w.dict.items;
             @memcpy(dst[0..levels], raw[0..levels]);
             if (typ == 2) {
@@ -286,12 +320,13 @@ const Writer = struct {
     }
 
     fn copy(w: *Writer, fd: c_int, rows: usize, chunk: Chunk) !void {
+        if (comptime !has_posix) return error.Io;
         _ = try w.begin(rows);
         if (fd == w.fd or chunk.codec != 6 or chunk.encodings == 0 or
             chunk.encodings & ~@as(u32, allowed_encodings) != 0 or chunk.prefix >= chunk.length or
             chunk.start > std.math.maxInt(i64) or chunk.length > std.math.maxInt(i64) - chunk.start or
             chunk.nulls < -1 or chunk.nulls > @as(i64, @intCast(rows))) return error.Invalid;
-        try w.raw.resize(alloc, @intCast(@min(chunk.length, 1 << 20)));
+        try w.raw.resize(w.alloc, @intCast(@min(chunk.length, 1 << 20)));
         var pos: u64 = 0;
         while (pos < chunk.length) {
             const data = w.raw.items[0..@intCast(@min(chunk.length - pos, w.raw.items.len))];
@@ -310,18 +345,19 @@ const Writer = struct {
         if (w.closed or w.col != 0) return error.Invalid;
         w.closed = true;
         const c = &w.footer;
-        try c.number(0x16, w.rows);
-        try c.list(0x19, 12, w.groups);
+        const a = w.alloc;
+        try c.number(a, 0x16, w.rows);
+        try c.list(a, 0x19, 12, w.groups);
         const start = w.offset;
         try w.write(c.buf.items);
         try w.write(w.metadata.buf.items);
         // Modern min_value/max_value statistics require an explicit
         // type-defined order for each leaf. The schema is flat.
         c.buf.clearRetainingCapacity();
-        try c.binary(0x28, "Kiwi");
-        try c.list(0x19, 12, w.fields.len);
-        for (w.fields) |_| try c.buf.appendSlice(alloc, &.{ 0x1c, 0, 0 });
-        try c.byte(0);
+        try c.binary(a, 0x28, "Kiwi");
+        try c.list(a, 0x19, 12, w.fields.len);
+        for (w.fields) |_| try c.buf.appendSlice(a, &.{ 0x1c, 0, 0 });
+        try c.byte(a, 0);
         try w.write(c.buf.items);
         var length: [4]u8 = undefined;
         std.mem.writeInt(u32, &length, std.math.cast(u32, w.offset - start) orelse return error.Overflow, .little);
@@ -330,16 +366,326 @@ const Writer = struct {
     }
 };
 
-export fn kiwi_parquet_create(fd: c_int, fields: [*]const Field, n: usize, compress: ?Compress) ?*Writer {
+// ---------------------------------------------------------------------------
+// Optional dynamically loaded native compressors for `toparquet[t; opts]`
+// ---------------------------------------------------------------------------
+
+const NativeCodec = struct {
+    const ZstdCompressFn = *const fn ([*]u8, usize, [*]const u8, usize, c_int) callconv(.c) usize;
+    const ZstdIsErrorFn = *const fn (usize) callconv(.c) c_uint;
+    const SnappyCompressFn = *const fn ([*]const u8, usize, [*]u8, *usize) callconv(.c) c_int;
+    const Lz4CompressFn = *const fn ([*]const u8, [*]u8, c_int, c_int) callconv(.c) c_int;
+
+    var zstd_compress: ?ZstdCompressFn = null;
+    var zstd_is_error: ?ZstdIsErrorFn = null;
+    var zstd_probed: bool = false;
+
+    var snappy_compress: ?SnappyCompressFn = null;
+    var snappy_probed: bool = false;
+
+    var lz4_compress: ?Lz4CompressFn = null;
+    var lz4_probed: bool = false;
+
+    fn zstdAdapter(dst: [*]u8, dst_cap: usize, src: [*]const u8, src_len: usize, level: c_int) callconv(.c) usize {
+        const comp = zstd_compress orelse return 0;
+        const is_err = zstd_is_error orelse return 0;
+        const rc = comp(dst, dst_cap, src, src_len, level);
+        return if (is_err(rc) != 0) 0 else rc;
+    }
+
+    fn snappyAdapter(dst: [*]u8, dst_cap: usize, src: [*]const u8, src_len: usize, _: c_int) callconv(.c) usize {
+        const comp = snappy_compress orelse return 0;
+        var out_len: usize = dst_cap;
+        return if (comp(src, src_len, dst, &out_len) == 0) out_len else 0;
+    }
+
+    fn lz4Adapter(dst: [*]u8, dst_cap: usize, src: [*]const u8, src_len: usize, _: c_int) callconv(.c) usize {
+        const comp = lz4_compress orelse return 0;
+        if (src_len > std.math.maxInt(c_int) or dst_cap > std.math.maxInt(c_int)) return 0;
+        const rc = comp(src, dst, @intCast(src_len), @intCast(dst_cap));
+        return if (rc > 0) @intCast(rc) else 0;
+    }
+
+    fn openFirst(names: []const []const u8) ?std.DynLib {
+        if (comptime !has_posix) return null;
+        for (names) |name| {
+            if (std.DynLib.open(name)) |lib| return lib else |_| {}
+        }
+        return null;
+    }
+
+    fn resolve(codec_id: u32) ?Compress {
+        if (comptime !has_posix) return null;
+        switch (codec_id) {
+            6 => { // ZSTD
+                if (!zstd_probed) {
+                    zstd_probed = true;
+                    const names: []const []const u8 = if (builtin.os.tag == .macos)
+                        &.{ "libzstd.1.dylib", "libzstd.dylib", "/opt/homebrew/lib/libzstd.dylib", "/usr/local/lib/libzstd.dylib" }
+                    else
+                        &.{ "libzstd.so.1", "libzstd.so" };
+                    if (openFirst(names)) |*lib_val| {
+                        var lib = lib_val.*;
+                        zstd_compress = lib.lookup(ZstdCompressFn, "ZSTD_compress");
+                        zstd_is_error = lib.lookup(ZstdIsErrorFn, "ZSTD_isError");
+                    }
+                }
+                return if (zstd_compress != null and zstd_is_error != null) zstdAdapter else null;
+            },
+            1 => { // SNAPPY
+                if (!snappy_probed) {
+                    snappy_probed = true;
+                    const names: []const []const u8 = if (builtin.os.tag == .macos)
+                        &.{ "libsnappy.1.dylib", "libsnappy.dylib", "/opt/homebrew/lib/libsnappy.dylib", "/usr/local/lib/libsnappy.dylib" }
+                    else
+                        &.{ "libsnappy.so.1", "libsnappy.so" };
+                    if (openFirst(names)) |*lib_val| {
+                        var lib = lib_val.*;
+                        snappy_compress = lib.lookup(SnappyCompressFn, "snappy_compress");
+                    }
+                }
+                return if (snappy_compress != null) snappyAdapter else null;
+            },
+            7 => { // LZ4_RAW
+                if (!lz4_probed) {
+                    lz4_probed = true;
+                    const names: []const []const u8 = if (builtin.os.tag == .macos)
+                        &.{ "liblz4.1.dylib", "liblz4.dylib", "/opt/homebrew/lib/liblz4.dylib", "/usr/local/lib/liblz4.dylib" }
+                    else
+                        &.{ "liblz4.so.1", "liblz4.so" };
+                    if (openFirst(names)) |*lib_val| {
+                        var lib = lib_val.*;
+                        lz4_compress = lib.lookup(Lz4CompressFn, "LZ4_compress_default");
+                    }
+                }
+                return if (lz4_compress != null) lz4Adapter else null;
+            },
+            else => return null,
+        }
+    }
+};
+
+fn parseCodecSym(name: []const u8) KError!u32 {
+    if (std.mem.eql(u8, name, "none") or std.mem.eql(u8, name, "uncompressed")) return 0;
+    if (std.mem.eql(u8, name, "snappy")) return 1;
+    if (std.mem.eql(u8, name, "zstd")) return 6;
+    if (std.mem.eql(u8, name, "lz4") or std.mem.eql(u8, name, "lz4_raw")) return 7;
+    return error.Domain;
+}
+
+fn schemaToFieldKind(s: *const arrow.ArrowSchema) ?u32 {
+    const fmt = std.mem.span(s.format orelse return null);
+    if (fmt.len == 1) {
+        return switch (fmt[0]) {
+            'b' => 0, // BOOLEAN
+            'C', 'c', 's', 'i', 'l' => 2, // INT64
+            'e', 'f', 'g' => 5, // DOUBLE
+            'u' => 6, // UTF8
+            'I' => blk: {
+                const dict = s.dictionary orelse break :blk null;
+                const dfmt = std.mem.span(dict.format orelse break :blk null);
+                break :blk if (std.mem.eql(u8, dfmt, "u")) @as(u32, 6) else null;
+            },
+            else => null,
+        };
+    }
+    if (std.mem.eql(u8, fmt, "tsu:")) return 10; // TIMESTAMP_MICROS
+    return null;
+}
+
+/// Kiwi `toparquet[t]` or `toparquet[t; opts]` builtin.
+/// `opts` may be a codec symbol (`none, `zstd, `snappy, `lz4) or a symbol-keyed
+/// dictionary supporting `codec` and `rowgroups` (1..1,000,000).
+pub noinline fn encodeTable(session: *Session, args: []const Value) KError!Value {
+    if (args.len < 1 or args.len > 2) return error.Arity;
+    const alloc = session.allocator;
+    const heap = &session.heap;
+
+    var codec_id: u32 = 0;
+    var row_group_size: usize = 1_000_000;
+
+    if (args.len == 2) {
+        const opt = args[1];
+        if (opt.isSym()) {
+            codec_id = try parseCodecSym(session.symbols.nameOf(opt.asSym()));
+        } else if (opt.isObj() and opt.asObj().kind == .dict) {
+            const d: *const DictObj = @fieldParentPtr("header", opt.asObj());
+            const kh = d.keys.asObj();
+            const vh = d.values.asObj();
+            const nopts = array_mod.arrayLen(kh);
+            for (0..nopts) |i| {
+                const k = try array_mod.getElement(heap, kh, i);
+                defer heap.release(k);
+                if (!k.isSym()) return error.Type;
+                const kname = session.symbols.nameOf(k.asSym());
+                const v = try array_mod.getElement(heap, vh, i);
+                defer heap.release(v);
+                if (std.mem.eql(u8, kname, "codec")) {
+                    if (!v.isSym()) return error.Type;
+                    codec_id = try parseCodecSym(session.symbols.nameOf(v.asSym()));
+                } else if (std.mem.eql(u8, kname, "rowgroups")) {
+                    if (!v.isInt()) return error.Type;
+                    const n_i64 = v.asInt();
+                    if (n_i64 <= 0 or n_i64 > 1_000_000) return error.Domain;
+                    row_group_size = @intCast(n_i64);
+                } else {
+                    return error.Domain;
+                }
+            }
+        } else {
+            return error.Type;
+        }
+    }
+
+    const compress_fn: ?Compress = if (codec_id == 0)
+        null
+    else
+        NativeCodec.resolve(codec_id) orelse return error.Unsupported;
+
+    const tbl_arg = args[0];
+    if (!tbl_arg.isObj()) return error.Type;
+    const hdr = tbl_arg.asObj();
+    var owned_tbl: ?Value = null;
+    defer if (owned_tbl) |v| heap.release(v);
+    const tbl: *const TableObj = if (hdr.kind == .table)
+        @fieldParentPtr("header", hdr)
+    else if (hdr.kind == .dict) blk: {
+        const tv = try table_mod.dictToTable(heap, @fieldParentPtr("header", hdr));
+        owned_tbl = tv;
+        break :blk @fieldParentPtr("header", tv.asObj());
+    } else return error.Type;
+
+    const kh = tbl.columns.asObj();
+    const vh = tbl.values.asObj();
+    const ncols = array_mod.arrayLen(kh);
+    if (ncols == 0 or ncols > 65535) return error.Domain;
+    const nrows = table_mod.tableRowCount(tbl);
+
+    const names_z = try alloc.alloc([:0]u8, ncols);
+    var names_init: usize = 0;
+    defer {
+        for (names_z[0..names_init]) |nz| alloc.free(nz);
+        alloc.free(names_z);
+    }
+    const fields = try alloc.alloc(Field, ncols);
+    defer alloc.free(fields);
+    const cols = try alloc.alloc(Value, ncols);
+    var cols_init: usize = 0;
+    defer {
+        for (cols[0..cols_init]) |cv| heap.release(cv);
+        alloc.free(cols);
+    }
+
+    for (0..ncols) |c| {
+        const k = try array_mod.getElement(heap, kh, c);
+        defer heap.release(k);
+        if (!k.isSym()) return error.Type;
+        const cname = session.symbols.nameOf(k.asSym());
+        if (cname.len == 0 or cname.len > 65535) return error.Domain;
+        const nz = try alloc.allocSentinel(u8, cname.len, 0);
+        @memcpy(nz, cname);
+        names_z[c] = nz;
+        names_init += 1;
+
+        const cv = try array_mod.getElement(heap, vh, c);
+        cols[c] = cv;
+        cols_init += 1;
+
+        var probe_s: arrow.ArrowSchema = .{};
+        var probe_a: arrow.ArrowArray = .{};
+        try arrow.exportValue(alloc, session, .{}, cv, cname, &probe_s, &probe_a);
+        defer {
+            arrow.releaseArray(&probe_a);
+            arrow.releaseSchema(&probe_s);
+        }
+        const fkind = schemaToFieldKind(&probe_s) orelse return error.Type;
+        fields[c] = .{ .name = names_z[c].ptr, .kind = fkind };
+    }
+
+    var out_buf: Bytes = .empty;
+    defer out_buf.deinit(alloc);
+
+    var w: Writer = .{
+        .alloc = alloc,
+        .out = &out_buf,
+        .fields = fields,
+        .compress = compress_fn,
+        .codec = codec_id,
+    };
+    defer w.deinitBuffers();
+
+    w.footer.schema(alloc, fields) catch |err| return mapWriterErr(err);
+    w.write("PAR1") catch |err| return mapWriterErr(err);
+
+    var start: usize = 0;
+    while (start < nrows) {
+        const count = @min(row_group_size, nrows - start);
+        const full_slice = (start == 0 and count == nrows);
+        for (0..ncols) |c| {
+            var slice_val = cols[c];
+            var owned_slice = false;
+            if (!full_slice) {
+                slice_val = try array_mod.sliceAxis0(heap, cols[c].asObj(), start, count, 1);
+                owned_slice = true;
+            }
+            defer if (owned_slice) heap.release(slice_val);
+
+            var col_s: arrow.ArrowSchema = .{};
+            var col_a: arrow.ArrowArray = .{};
+            try arrow.exportValue(alloc, session, .{}, slice_val, names_z[c], &col_s, &col_a);
+            defer {
+                arrow.releaseArray(&col_a);
+                arrow.releaseSchema(&col_s);
+            }
+            w.column(&col_s, &col_a, null) catch |err| return mapWriterErr(err);
+        }
+        start += count;
+    }
+
+    w.finish() catch |err| return mapWriterErr(err);
+
+    const out_arr = try heap.allocDense(.u8, out_buf.items.len, null);
+    if (out_buf.items.len > 0) {
+        @memcpy(out_arr.payloadMut(.u8), out_buf.items);
+    }
+    return Value.obj(&out_arr.header);
+}
+
+fn mapWriterErr(err: anyerror) KError {
+    return switch (err) {
+        error.OutOfMemory => error.OutOfMemory,
+        error.Invalid, error.Overflow => error.Domain,
+        else => error.Internal,
+    };
+}
+
+// ---------------------------------------------------------------------------
+// C ABI Streaming Parquet Writer (native host bridge only)
+// ---------------------------------------------------------------------------
+
+const c_alloc = if (has_posix) std.heap.c_allocator else unreachable;
+
+comptime {
+    if (has_posix) {
+        @export(&kiwi_parquet_create, .{ .name = "kiwi_parquet_create" });
+        @export(&kiwi_parquet_create_codec, .{ .name = "kiwi_parquet_create_codec" });
+        @export(&kiwi_parquet_column, .{ .name = "kiwi_parquet_column" });
+        @export(&kiwi_parquet_copy, .{ .name = "kiwi_parquet_copy" });
+        @export(&kiwi_parquet_finish, .{ .name = "kiwi_parquet_finish" });
+        @export(&kiwi_parquet_destroy, .{ .name = "kiwi_parquet_destroy" });
+    }
+}
+
+fn kiwi_parquet_create(fd: c_int, fields: [*]const Field, n: usize, compress: ?Compress) callconv(.c) ?*Writer {
     return kiwi_parquet_create_codec(fd, fields, n, if (compress != null) 6 else 0, compress);
 }
 
-export fn kiwi_parquet_create_codec(fd: c_int, fields: [*]const Field, n: usize, codec: u32, compress: ?Compress) ?*Writer {
+fn kiwi_parquet_create_codec(fd: c_int, fields: [*]const Field, n: usize, codec: u32, compress: ?Compress) callconv(.c) ?*Writer {
     if ((codec == 0) != (compress == null) or (codec != 0 and codec != 1 and codec != 6 and codec != 7)) return null;
     if (fd < 0 or n == 0 or n > 65535) return null;
-    const w = alloc.create(Writer) catch return null;
-    w.* = .{ .fd = fd, .fields = fields[0..n], .compress = compress, .codec = codec };
-    w.footer.schema(w.fields) catch {
+    const w = c_alloc.create(Writer) catch return null;
+    w.* = .{ .alloc = c_alloc, .fd = fd, .fields = fields[0..n], .compress = compress, .codec = codec };
+    w.footer.schema(c_alloc, w.fields) catch {
         kiwi_parquet_destroy(w);
         return null;
     };
@@ -362,16 +708,46 @@ fn status(w: *Writer, result: anyerror!void) c_int {
     return 0;
 }
 
-export fn kiwi_parquet_column(w: *Writer, s: *const arrow.ArrowSchema, a: *const arrow.ArrowArray, mask: ?*const arrow.ArrowArray) c_int {
+fn kiwi_parquet_column(w: *Writer, s: *const arrow.ArrowSchema, a: *const arrow.ArrowArray, mask: ?*const arrow.ArrowArray) callconv(.c) c_int {
     return status(w, w.column(s, a, mask));
 }
-export fn kiwi_parquet_copy(w: *Writer, fd: c_int, rows: usize, info: *const Chunk) c_int {
+fn kiwi_parquet_copy(w: *Writer, fd: c_int, rows: usize, info: *const Chunk) callconv(.c) c_int {
     return status(w, w.copy(fd, rows, info.*));
 }
-export fn kiwi_parquet_finish(w: *Writer) c_int {
+fn kiwi_parquet_finish(w: *Writer) callconv(.c) c_int {
     return status(w, w.finish());
 }
-export fn kiwi_parquet_destroy(w: *Writer) void {
-    inline for (.{ &w.raw, &w.dict, &w.compressed, &w.header.buf, &w.footer.buf, &w.metadata.buf }) |b| b.deinit(alloc);
-    alloc.destroy(w);
+fn kiwi_parquet_destroy(w: *Writer) callconv(.c) void {
+    w.deinitBuffers();
+    c_alloc.destroy(w);
+}
+
+test "toparquet round-trips flat tables, nulls, empty tables, row groups, and validates options" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+
+    const ok1 = try s.eval(
+        "t:+`b`i`f`s`txt!(1010b; 1 0N 3 4; 1.5 0n 3.5 4.5; `a`b`a`c; (\"hi\";\"\";\"kiwi\";\"ok\")); " ++
+            "raw:toparquet t; t2:fromparquet[(); raw; (); 1b]; " ++
+            "(t2[`b]~t[`b]) & (t2[`i]~t[`i]) & (t2[`s]~t[`s]) & (1.5=t2[`f][0]) & (^t2[`f][1]) & (4.5=t2[`f][3])",
+    );
+    defer s.heap.release(ok1);
+    try std.testing.expect(ok1.isBool() and ok1.asBool());
+
+    const ok2 = try s.eval(
+        "t:+`a`b!(1 2 3 4 5; 10.0 20.0 30.0 40.0 50.0); " ++
+            "raw:toparquet[t; `codec`rowgroups!(`none; 2)]; t2:fromparquet raw; " ++
+            "(t2[`a]~t[`a]) & (t2[`b]~t[`b])",
+    );
+    defer s.heap.release(ok2);
+    try std.testing.expect(ok2.isBool() and ok2.asBool());
+
+    const empty_n = try s.eval("#fromparquet[toparquet[+`a`b!(0#0; 0#0.0)]]");
+    defer s.heap.release(empty_n);
+    try std.testing.expectEqual(@as(i64, 0), empty_n.asInt());
+
+    try std.testing.expectError(error.Domain, s.eval("toparquet[+`a!(,1); `bogus]"));
+    try std.testing.expectError(error.Domain, s.eval("toparquet[+`a!(,1); (`badopt)!,1]"));
+    try std.testing.expectError(error.Domain, s.eval("toparquet[+`a!(,1); (`rowgroups)!,0]"));
 }

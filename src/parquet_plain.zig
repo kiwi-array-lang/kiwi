@@ -37,14 +37,11 @@ pub fn item(ptr: [*]const u8, pos: usize, physical: u32) []const u8 {
     return ptr[pos + 4 ..][0..len];
 }
 
-extern "c" fn memcmp(a: [*]const u8, b: [*]const u8, n: usize) c_int;
-
 fn less(ptr: [*]const u8, x: usize, y: usize, physical: u32) bool {
     if (physical == 6) {
         const a = item(ptr, x, physical);
         const b = item(ptr, y, physical);
-        const cmp = memcmp(a.ptr, b.ptr, @min(a.len, b.len));
-        return if (cmp == 0) a.len < b.len else cmp < 0;
+        return std.mem.order(u8, a, b) == .lt;
     }
     const a = std.mem.readInt(i64, ptr[x..][0..8], .little);
     const b = std.mem.readInt(i64, ptr[y..][0..8], .little);
@@ -464,7 +461,7 @@ pub fn dictionary(raw: [*]const u8, size: usize, n: usize, physical: u32, dst: [
             const len: usize = 4 + @as(usize, std.mem.readInt(u32, raw[start..][0..4], .little));
             if (start + len > size) return 0;
             const key = raw[start..][0..len];
-            const id = if (key.len == previous.len and memcmp(previous.ptr, key.ptr, key.len) == 0) last else dict.get(key) orelse blk: {
+            const id = if (std.mem.eql(u8, previous, key)) last else dict.get(key) orelse blk: {
                 if (dict.count() == limit) return 0;
                 const index: u16 = @intCast(dict.count());
                 dict.putAssumeCapacity(key, index);

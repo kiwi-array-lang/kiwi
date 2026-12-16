@@ -50,7 +50,7 @@ typedef enum {
 typedef struct {
   kiwi_status_t status;
   bool          echoed;
-  const char*   text;
+  const char*   text; /* Trace lines, then any echoed result. Traces may precede an error. */
   size_t        text_len;
   const char*   display_mime; /* NULL when plain text only */
   size_t        display_mime_len;

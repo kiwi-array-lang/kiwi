@@ -3909,7 +3909,7 @@ test "lj, ij, aj, wj, and wj1 cover single/multi-key, collisions, nulls, duplica
             "L:+`t`x!(1.5 3.0; 1 2); R:+`t`v!(1.0 2.0 3.0; 10 20 30); W:wj1[-0.5 0.5; `t; L; (R; (`s; `sum; `v); (`vs; ::; `v))]; (W[`s]~30 30) & (W[`vs][0]~10 20) & (W[`vs][1]~(,30))",
             "L:+`s`t!((\"aa\";\"bb\";\"aa\"); 10 20 30); R:+`s`t`q!((\"aa\";\"aa\";\"aa\"); 5 12 25; 50 120 250); W:wj[-5 5; `s`t; L; (R; (`qsum; +/; `q); (`qfirst; *; `q))]; (W[`qsum]~170 0 250) & (W[`qfirst]~50 0N 250)",
             // 12. reductions over saved groups `op/'v@g` + fast pointer-cached `` `$ `` cast (S2)
-            "k:1 2 1 2 1; v:10.0 20.0 30.0 0n 50.0; g:=k; ((+/'(0^v)@g)~1 2!90.0 20.0) & ((|/'v@g)~1 2!50.0 20.0) & ((&/'v@.g)~10.0 20.0) & ((+/'(~^v)@.g)~3 1) & ((`$(\"aa\";\"bb\";\"aa\"))~`aa`bb`aa)",
+            "k:1 2 1 2 1; v:10.0 20.0 30.0 0n 50.0; g:=k; ((+/'(0^v)@g)~1 2!90.0 20.0) & ((|/'v@g)~1 2!50.0 0n) & ((&/'v@.g)~10.0 0n) & ((|/'v@g)~{|/x}'v@g) & ((+/'(~^v)@.g)~3 1) & ((`$(\"aa\";\"bb\";\"aa\"))~`aa`bb`aa)",
             // Masked project and sum, including short masks.
             "T:+`k`px!(1 2 3 4;10 20 30 40);m:1010b;sub:T[&m];(((T[&m])[`px])~10 30)&(((T[&m])[`k`px])~sub)&(40=+/(T[&m])[`px])",
             "S:fromcsv \"u,v\\naa,10\\nbb,20\\naa,30\\ncc,40\\n\";ms:101b;((S[`u])[&ms])~((S[0 2])[`u])",

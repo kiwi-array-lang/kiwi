@@ -15,6 +15,7 @@ const table_mod = @import("table.zig");
 const render_mod = @import("render.zig");
 const ipc_mod = @import("ipc.zig");
 const parquet_mod = @import("parquet.zig");
+const parquet_writer_mod = @import("parquet_writer.zig");
 const safetensors_mod = @import("safetensors.zig");
 const join_mod = @import("join.zig");
 const accounting = @import("accounting_allocator.zig");
@@ -111,6 +112,19 @@ pub const Session = struct {
         return render_mod.formatValue(allocator, &self.heap, &self.symbols, val);
     }
 
+    /// Legacy display hosts have one text field. Include emitted lines even
+    /// when a trailing semicolon suppresses the final value.
+    pub fn formatTranscript(self: *Session, allocator: std.mem.Allocator, result: ?Value) KError![]u8 {
+        const lines = self.vm.trace_output.items;
+        if (result) |v| {
+            const text = try self.formatValue(allocator, v);
+            if (lines.len == 0) return text;
+            defer allocator.free(text);
+            return std.mem.concat(allocator, u8, &.{ lines, text });
+        }
+        return allocator.dupe(u8, std.mem.trimEnd(u8, lines, "\n"));
+    }
+
     fn registerCoreNatives(self: *Session) KError!void {
         try self.registerNative("exp", nativeExp, null, 1);
         try self.registerNative("log", nativeLog, null, 1);
@@ -134,6 +148,7 @@ pub const Session = struct {
         try self.registerNative("fromipc", nativeFromIpc, @ptrCast(self), 1);
         try self.registerNative("toipc", nativeToIpc, @ptrCast(self), 1);
         try self.registerNative("fromparquet", nativeFromParquet, @ptrCast(self), 1);
+        try self.registerNative("toparquet", nativeToParquet, @ptrCast(self), 1);
         try self.registerNative("fromsafetensors", nativeFromSafetensors, @ptrCast(self), 1);
         try self.registerNative("lj", nativeLeftJoin, @ptrCast(self), 3);
         try self.registerNative("ij", nativeInnerJoin, @ptrCast(self), 3);
@@ -848,6 +863,11 @@ fn nativeToIpc(ctx: ?*anyopaque, _: *Vm, args: []const Value) KError!Value {
     if (args.len != 1) return error.Arity;
     const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
     return @call(.never_inline, ipc_mod.encodeIpcStream, .{ sess, args[0] });
+}
+
+fn nativeToParquet(ctx: ?*anyopaque, _: *Vm, args: []const Value) KError!Value {
+    const sess: *Session = @ptrCast(@alignCast(ctx orelse return error.Internal));
+    return @call(.never_inline, parquet_writer_mod.encodeTable, .{ sess, args });
 }
 
 /// Extracts a list of column-name slices from a K symbol, symbol vector, string, or list of strings/symbols.
@@ -2482,6 +2502,15 @@ fn evalRenderOom(allocator: std.mem.Allocator, source: []const u8) !void {
     defer allocator.free(text);
 }
 
+test "trace rendering cleans up partial output on allocation failure" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, evalRenderOom, .{@as([]const u8, "+/ \\!100")});
+}
+
+test "random sampling releases shuffle storage and gathered results on allocation failure" {
+    for ([_][]const u8{ "-5?10", "-5?1000000000", "-3?\"abc\"", "3?10 20 30", "?5" }) |source|
+        try std.testing.checkAllAllocationFailures(std.testing.allocator, evalRenderOom, .{source});
+}
+
 test "empty prototypes survive shape transforms and partial allocation failures" {
     const alloc = std.testing.allocator;
     for ([_][]const u8{
@@ -2505,6 +2534,35 @@ test "zero extents preserve rank, dtype family and dimensions across views and s
                 try std.testing.expect(if (source[0] == '!') h.dtype.isSignedInt() else h.dtype.isFloat());
             }
         }
+    }
+}
+
+test "language overloads release intermediate values on allocation failure" {
+    for ([_][]const u8{
+        "<`z`a`a",               "0^(0N;0 0N)",        "0^2 2#0N 1 2 3", "{x>1}#`a`b`c!1 2 3",
+        "(,`b)_ `a`b!2 3#!6",    "(9 8!0 1),'8 9!3 4", "(1+2*)3",        "2':(1;2;`a)",
+        "1 2 3'0 3 4",           "sin!5",              "+55",            "(,5)#!3",
+        "4 0N#!10",              "5!1.5 -2.5",         "3{+/x}':!5",     "(2<+/)3 3",
+        ",//(,1;,,2)",           ",':!3",              ":':!3",          ".[(1 2;3 4 5);(;0);+;10]",
+        "b:1 2 3;{b[1]::4}[];b", "(0N;1.0)",           "!!0",            "1_(`a;\"b\";\"c\")",
+        "\"ABC\"?65 67",
+    }) |source| try std.testing.checkAllAllocationFailures(std.testing.allocator, evalRenderOom, .{source});
+}
+
+test "null take preserves collections and enlists atoms before chunking" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+    for ([_]struct { []const u8, []const u8 }{
+        .{ "0N#\"abc\"", "\"abc\"" },
+        .{ "0N#5", ",5" },
+        .{ "2 0N#9", "(!0\n ,9)" },
+        .{ "0N 2#8", ",,8" },
+    }) |case| {
+        const got = try s.evalRender(alloc, case[0]);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings(case[1], got);
+        try std.testing.checkAllAllocationFailures(alloc, evalRenderOom, .{case[0]});
     }
 }
 

@@ -124,6 +124,15 @@ test("setBytes ingests CSV/JSON/Arrow IPC and toArrowIPC round-trips tables", as
     assert.ok(ipc instanceof Uint8Array && ipc.byteLength > 0);
     session.setBytes("rawipc", ipc);
     assert.equal(session.evalOrThrow("t2:fromipc rawipc; +/t2[`px]*t2[`qty]"), "104.0");
+
+    // In-memory Parquet write + read round-trip inside Wasm
+    assert.equal(
+      session.evalOrThrow("pq:toparquet[t; `codec`rowgroups!(`none; 2)]; t3:fromparquet pq; +/t3[`px]*t3[`qty]"),
+      "104.0",
+    );
+    const badCodec = session.eval("toparquet[t; `zstd]");
+    assert.equal(badCodec.ok, false);
+    assert.equal(badCodec.error, "Unsupported");
   } finally {
     session.dispose();
   }
@@ -175,11 +184,45 @@ test("\\h returns the language reference card without disturbing session state",
     const help = session.eval("\\h");
     assert.equal(help.ok, true);
     assert.equal(help.echoed, true);
-    assert.ok(help.text.includes("builtins (26)"));
+    assert.ok(help.text.includes("builtins (27)"));
     assert.ok(help.text.includes("wj[-5 5;"));
     assert.ok(!help.text.includes("usage: kiwi"));
     assert.equal(session.evalOrThrow("x+1"), "43");
   } finally {
     session.dispose();
+  }
+});
+
+test("trace output is separate from results and survives suppression and errors", async () => {
+  for (const simd of [true, false]) {
+    const runtime = await loadKiwi({ simd });
+    const session = runtime.createSession();
+    try {
+      assert.deepEqual(session.eval("+/ \\!5"), { ok: true, text: "10", echoed: true, trace: "0 1 2 3 4\n" });
+      assert.deepEqual(session.eval('\\"msg";'), { ok: true, text: "", echoed: false, trace: '"msg"\n' });
+      const failure = session.eval("\\3;missing");
+      assert.equal(failure.ok, false);
+      assert.equal(failure.trace, "3\n");
+      assert.equal(session.eval("").trace, undefined);
+      assert.deepEqual(session.eval("2+\\1 2 3"), { ok: true, text: "3 5 8", echoed: true });
+    } finally {
+      session.dispose();
+    }
+  }
+});
+
+test("nullable arithmetic and signed byte indices agree across Wasm targets", async () => {
+  for (const simd of [true, false]) {
+    const runtime = await loadKiwi({ simd });
+    for (const [expr, expected] of [
+      ["^(0N;1.0)", "10b"],
+      ["v:`f32$19#3.0 0n 2.0;^|/v+1.0", "1b"],
+      ["v:`f32$19#3.0 0n 2.0;+/^(v&v+1.0)", "6"],
+      ["+/10001#1 2 3", "20001"],
+      ["(!300)[0x007f80ff]", "0 127 172 299"],
+      ["0x007f80ff?0 127 -128 -1 255", "0 1 2 3 0N"],
+    ]) {
+      assert.equal(runtime.eval(expr).text, expected, expr);
+    }
   }
 });

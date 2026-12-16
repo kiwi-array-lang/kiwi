@@ -213,6 +213,10 @@ export class KiwiSession {
         ? this.#exports.kiwi_session_eval_tagged(this.#handle, ptr, len, sourceId)
         : this.#exports.kiwi_session_eval(this.#handle, ptr, len);
 
+      const traceLen = this.#exports.kiwi_trace_len?.(this.#handle) ?? 0;
+      const trace = traceLen
+        ? decoder.decode(new Uint8Array(this.#exports.memory.buffer, this.#exports.kiwi_trace_ptr(this.#handle), traceLen))
+        : "";
       const resPtr = this.#exports.kiwi_result_ptr(this.#handle);
       const resLen = this.#exports.kiwi_result_len(this.#handle);
       const text =
@@ -232,13 +236,16 @@ export class KiwiSession {
           : 0;
 
         const out = { ok: false, error: text || "Internal" };
+        if (trace) out.trace = trace;
         if (line) out.line = line;
         if (byteColumn) out.byteColumn = byteColumn;
         if (errSourceId) out.sourceId = errSourceId;
         return out;
       }
 
-      return { ok: true, text, echoed: status > 0 };
+      const out = { ok: true, text, echoed: status > 0 };
+      if (trace) out.trace = trace;
+      return out;
     } finally {
       this.#freeBytes(ptr, len);
     }
@@ -491,6 +498,9 @@ export class KiwiRuntime {
       ? exports.kiwi_session_new_limited(opts.maxBytes >>> 0)
       : exports.kiwi_session_new();
     if (!handle) throw new KiwiError("OutOfMemory");
+    if (exports.kiwi_session_seed && globalThis.crypto?.getRandomValues) {
+      exports.kiwi_session_seed(handle, globalThis.crypto.getRandomValues(new BigUint64Array(1))[0]);
+    }
     return new KiwiSession(exports, handle, limited);
   }
 

@@ -95,6 +95,7 @@ pub const TokenKind = enum(u8) {
     ident,
     verb,
     double_colon, // ::
+    trace,
     adverb_over, // /
     adverb_scan, // \
     adverb_each, // '
@@ -337,7 +338,11 @@ pub fn tokenizeLocated(allocator: std.mem.Allocator, src: []const u8, failure: ?
             '{' => .lbrace,
             '}' => .rbrace,
             '/' => .adverb_over,
-            '\\' => .adverb_scan,
+            // Attached backslash is scan. At an expression boundary it traces.
+            '\\' => if (space_before or switch (prev_kind) {
+                .eof, .newline, .semicolon, .lparen, .lbrace, .lbracket, .trace => true,
+                else => false,
+            }) .trace else .adverb_scan,
             '\'' => .adverb_each,
             else => if (VerbKind.fromByte(c) != null) .verb else return error.Parse,
         };
@@ -496,7 +501,7 @@ pub noinline fn syntaxTokenize(
                 .string_lit => 2,
                 .sym_lit => 3,
                 .ident => 4,
-                .verb, .double_colon => 5,
+                .verb, .double_colon, .trace => 5,
                 .adverb_over, .adverb_scan, .adverb_each, .adverb_each_right, .adverb_each_left, .adverb_each_prior => 6,
                 .lbrace, .rbrace => 9,
                 .lparen, .rparen, .lbracket, .rbracket, .semicolon => 8,

@@ -456,7 +456,23 @@ fn simdIntBinaryChecked(comptime T: type, comptime op: BinaryOp, a: []const T, b
     return true;
 }
 
-pub fn simdFloatBinary(comptime T: type, comptime op: BinaryOp, a: []const T, b: []const T, dst: []T) void {
+// Zig min/max select the non-NaN operand. Kiwi treats NaN as missing.
+pub fn floatExtreme(comptime minimum: bool, a: anytype, b: @TypeOf(a)) @TypeOf(a) {
+    const T = @TypeOf(a);
+    const v = if (minimum) @min(a, b) else @max(a, b);
+    if (@typeInfo(T) == .vector) {
+        const F = @typeInfo(T).vector.child;
+        return @select(F, a != a, a, @select(F, b != b, b, v));
+    }
+    return if (a != a or b != b) std.math.nan(T) else v;
+}
+
+pub fn reduceFloatExtreme(comptime minimum: bool, v: anytype) @typeInfo(@TypeOf(v)).vector.child {
+    if (@reduce(.Or, v != v)) return std.math.nan(@typeInfo(@TypeOf(v)).vector.child);
+    return @reduce(if (minimum) .Min else .Max, v);
+}
+
+fn simdFloatBinary(comptime T: type, comptime op: BinaryOp, a: []const T, b: []const T, dst: []T) void {
     const n = dst.len;
     const lanes = simdLanes(T);
     const Vec = @Vector(lanes, T);
@@ -469,8 +485,8 @@ pub fn simdFloatBinary(comptime T: type, comptime op: BinaryOp, a: []const T, b:
             .sub => va - vb,
             .mul => va * vb,
             .div => va / vb,
-            .min => @min(va, vb),
-            .max => @max(va, vb),
+            .min => floatExtreme(true, va, vb),
+            .max => floatExtreme(false, va, vb),
         };
     }
     while (i < n) : (i += 1) {
@@ -479,8 +495,8 @@ pub fn simdFloatBinary(comptime T: type, comptime op: BinaryOp, a: []const T, b:
             .sub => a[i] - b[i],
             .mul => a[i] * b[i],
             .div => a[i] / b[i],
-            .min => @min(a[i], b[i]),
-            .max => @max(a[i], b[i]),
+            .min => floatExtreme(true, a[i], b[i]),
+            .max => floatExtreme(false, a[i], b[i]),
         };
     }
 }
@@ -614,7 +630,7 @@ pub fn binaryArraysReuse(
     return binaryIntWithPromotion(heap, target_dt, op, left_hdr, right_hdr, len, l_dims, null, 0, reuse);
 }
 
-noinline fn simdFloatBinaryDispatch(comptime T: type, op: BinaryOp, a: []const T, b: []const T, dst: []T) void {
+pub noinline fn simdFloatBinaryDispatch(comptime T: type, op: BinaryOp, a: []const T, b: []const T, dst: []T) void {
     switch (op) {
         inline else => |cop| simdFloatBinary(T, cop, a, b, dst),
     }
@@ -935,7 +951,7 @@ fn simdIntBinaryScalarChecked(
     return true;
 }
 
-noinline fn simdFloatBinaryScalarDispatch(
+pub noinline fn simdFloatBinaryScalarDispatch(
     comptime T: type,
     op: BinaryOp,
     a: []const T,
@@ -948,7 +964,7 @@ noinline fn simdFloatBinaryScalarDispatch(
     }
 }
 
-pub fn simdFloatBinaryScalar(
+fn simdFloatBinaryScalar(
     comptime T: type,
     comptime op: BinaryOp,
     a: []const T,
@@ -970,8 +986,8 @@ pub fn simdFloatBinaryScalar(
             .sub => lhs - rhs,
             .mul => lhs * rhs,
             .div => lhs / rhs,
-            .min => @min(lhs, rhs),
-            .max => @max(lhs, rhs),
+            .min => floatExtreme(true, lhs, rhs),
+            .max => floatExtreme(false, lhs, rhs),
         };
     }
     while (i < n) : (i += 1) {
@@ -982,8 +998,8 @@ pub fn simdFloatBinaryScalar(
             .sub => lhs - rhs,
             .mul => lhs * rhs,
             .div => lhs / rhs,
-            .min => @min(lhs, rhs),
-            .max => @max(lhs, rhs),
+            .min => floatExtreme(true, lhs, rhs),
+            .max => floatExtreme(false, lhs, rhs),
         };
     }
 }
@@ -1454,7 +1470,7 @@ pub noinline fn scanFlatWithPool(heap: *Heap, pool: ?*MorselPool, comptime op: S
                                     var a = c.s[lo];
                                     c.d[lo] = a;
                                     for (lo + 1..hi) |k| {
-                                        a = if (op == .min) @min(a, c.s[k]) else @max(a, c.s[k]);
+                                        a = if (op == .min) floatExtreme(true, a, c.s[k]) else floatExtreme(false, a, c.s[k]);
                                         c.d[k] = a;
                                     }
                                     c.ends[ci] = a;
@@ -1463,7 +1479,7 @@ pub noinline fn scanFlatWithPool(heap: *Heap, pool: ?*MorselPool, comptime op: S
                         }.run;
                         _ = pool.?.run(actual_chunks, 1, 8, Pass1{ .s = s, .d = dst, .ends = &ends, .csz = csz }, w1);
                         for (1..actual_chunks) |ci| {
-                            ends[ci] = if (op == .min) @min(ends[ci - 1], ends[ci]) else @max(ends[ci - 1], ends[ci]);
+                            ends[ci] = if (op == .min) floatExtreme(true, ends[ci - 1], ends[ci]) else floatExtreme(false, ends[ci - 1], ends[ci]);
                         }
                         if (actual_chunks > 1) {
                             const Pass2 = struct { d: []T, ends: *const [16]T, csz: usize };
@@ -1474,16 +1490,13 @@ pub noinline fn scanFlatWithPool(heap: *Heap, pool: ?*MorselPool, comptime op: S
                                     for (r.start..r.end) |idx0| {
                                         const ci = idx0 + 1;
                                         const pref = c.ends[ci - 1];
-                                        if (pref != pref) {
-                                            // Propagate NaN across remainder if `@min`/`@max` yields NaN? Zig `@min`/`@max` ignores NaN; scalar loop below
-                                        }
                                         const lo = ci * c.csz;
                                         const hi = @min(c.d.len, lo + c.csz);
                                         const vp: Vec = @splat(pref);
                                         var k = lo;
                                         while (k + lanes <= hi) : (k += lanes) {
                                             const dv: Vec = c.d[k..][0..lanes].*;
-                                            c.d[k..][0..lanes].* = if (op == .min) @min(dv, vp) else @max(dv, vp);
+                                            c.d[k..][0..lanes].* = if (op == .min) floatExtreme(true, dv, vp) else floatExtreme(false, dv, vp);
                                             const last = c.d[k + lanes - 1];
                                             if (last == last and pref == pref and (if (op == .min) last < pref else last > pref)) {
                                                 k = hi;
@@ -1493,7 +1506,7 @@ pub noinline fn scanFlatWithPool(heap: *Heap, pool: ?*MorselPool, comptime op: S
                                         while (k < hi) : (k += 1) {
                                             const cur = c.d[k];
                                             if (cur == cur and pref == pref and (if (op == .min) cur <= pref else cur >= pref)) break;
-                                            c.d[k] = if (op == .min) @min(cur, pref) else @max(cur, pref);
+                                            c.d[k] = if (op == .min) floatExtreme(true, cur, pref) else floatExtreme(false, cur, pref);
                                         }
                                     }
                                 }
@@ -1522,8 +1535,8 @@ pub noinline fn scanFlatWithPool(heap: *Heap, pool: ?*MorselPool, comptime op: S
                     for (slice[skip..], dst[i + skip .. i + slice.len]) |x, *slot| {
                         acc = switch (op) {
                             .add => acc + x,
-                            .min => @min(acc, x),
-                            .max => @max(acc, x),
+                            .min => floatExtreme(true, acc, x),
+                            .max => floatExtreme(false, acc, x),
                         };
                         slot.* = acc;
                     }
@@ -1914,6 +1927,11 @@ pub fn reversedDot(comptime dt: DType, lhs: *const ObjHeader, rhs: *const ObjHea
 fn reduceFloatSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) T {
     if (comptime op == .sum) return sumSlice(T, slice, null);
     const lanes = simdLanes(T);
+    if (lanes == 1) {
+        var res = slice[0];
+        for (slice[1..]) |x| res = floatExtreme(op == .min, res, x);
+        return res;
+    }
     const Vec = @Vector(lanes, T);
     var i: usize = 0;
     var acc0: Vec = @splat(slice[0]);
@@ -1921,13 +1939,13 @@ fn reduceFloatSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) T
     while (i + lanes * 2 <= slice.len) : (i += lanes * 2) {
         const v0: Vec = slice[i..][0..lanes].*;
         const v1: Vec = slice[i + lanes ..][0..lanes].*;
-        acc0 = if (op == .min) @min(acc0, v0) else @max(acc0, v0);
-        acc1 = if (op == .min) @min(acc1, v1) else @max(acc1, v1);
+        acc0 = if (op == .min) floatExtreme(true, acc0, v0) else floatExtreme(false, acc0, v0);
+        acc1 = if (op == .min) floatExtreme(true, acc1, v1) else floatExtreme(false, acc1, v1);
     }
-    const merged = if (op == .min) @min(acc0, acc1) else @max(acc0, acc1);
-    var res: T = @reduce(if (op == .min) .Min else .Max, merged);
+    const merged = if (op == .min) floatExtreme(true, acc0, acc1) else floatExtreme(false, acc0, acc1);
+    var res: T = reduceFloatExtreme(op == .min, merged);
     while (i < slice.len) : (i += 1) {
-        res = if (op == .min) @min(res, slice[i]) else @max(res, slice[i]);
+        res = if (op == .min) floatExtreme(true, res, slice[i]) else floatExtreme(false, res, slice[i]);
     }
     return res;
 }
@@ -1953,8 +1971,8 @@ fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op:
                         const sub = reduceFloatSliceDispatch(T, ctx.op, ctx.src[r.start..r.end]);
                         ctx.partials[w] = switch (ctx.op) {
                             .sum => ctx.partials[w] + sub,
-                            .min => @min(ctx.partials[w], sub),
-                            .max => @max(ctx.partials[w], sub),
+                            .min => floatExtreme(true, ctx.partials[w], sub),
+                            .max => floatExtreme(false, ctx.partials[w], sub),
                         };
                     }
                 }.run;
@@ -1963,8 +1981,8 @@ fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op:
                 for (partials[1..used]) |v| {
                     total = switch (op) {
                         .sum => total + v,
-                        .min => @min(total, v),
-                        .max => @max(total, v),
+                        .min => floatExtreme(true, total, v),
+                        .max => floatExtreme(false, total, v),
                     };
                 }
                 return total;
@@ -1984,8 +2002,8 @@ fn reduceFloatImpl(comptime T: type, comptime dt: DType, pool: ?*MorselPool, op:
         const sub = reduceFloatSliceDispatch(T, op, buf[0..count]);
         acc = switch (op) {
             .sum => acc + sub,
-            .min => @min(acc, sub),
-            .max => @max(acc, sub),
+            .min => floatExtreme(true, acc, sub),
+            .max => floatExtreme(false, acc, sub),
         };
     }
     return acc;
@@ -1997,6 +2015,12 @@ fn reduceIntSlice(comptime T: type, comptime op: ReduceOp, slice: []const T) i64
     var i: usize = 0;
 
     if (comptime op == .sum) {
+        // Avoid unrolling emulated SIMD on the scalar Wasm target.
+        if (lanes == 1) {
+            var total: i64 = 0;
+            for (slice) |x| total +%= x;
+            return total;
+        }
         // 4x-unrolled multi-accumulator SIMD sum (saturates NEON/AVX load pipes without overflow)
         if (comptime T == i32) {
             const V4_32 = @Vector(4, i32);
@@ -4404,8 +4428,8 @@ pub noinline fn reduceRows2D(
                         const rval = reduceFloatSliceDispatch(T, op, buf[0..cnt]);
                         acc = switch (op) {
                             .sum => acc + rval,
-                            .min => @min(acc, rval),
-                            .max => @max(acc, rval),
+                            .min => floatExtreme(true, acc, rval),
+                            .max => floatExtreme(false, acc, rval),
                         };
                     }
                     dst[row] = acc;
@@ -4427,6 +4451,10 @@ pub noinline fn reduceRows2D(
             while (c < cols) : (c += chunk_len) {
                 const cnt = @min(chunk_len, cols - c);
                 loadChunk(i64, hdr, row * cols + c, buf[0..cnt]);
+                if (hdr.dtype == .i64 and hasNull(buf[0..cnt])) {
+                    acc = value_mod.int_null;
+                    break;
+                }
                 for (buf[0..cnt]) |v| {
                     acc = switch (op) {
                         .sum => acc +% v,

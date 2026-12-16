@@ -352,7 +352,7 @@ fn writeDenseElement(heap: *Heap, dense: *DenseHeader, idx: usize, elem: Value, 
             const v: f32 = switch (elem.tag()) {
                 .float32 => elem.asFloat32(),
                 .float => @floatCast(elem.asFloat()),
-                .int => @floatFromInt(elem.asInt()),
+                .int => value_mod.intToFloat(f32, elem.asInt()),
                 else => return error.Type,
             };
             dense.payloadCapacityMut(.f16)[idx] = @floatCast(v);
@@ -361,7 +361,7 @@ fn writeDenseElement(heap: *Heap, dense: *DenseHeader, idx: usize, elem: Value, 
             const v: f32 = switch (elem.tag()) {
                 .float32 => elem.asFloat32(),
                 .float => @floatCast(elem.asFloat()),
-                .int => @floatFromInt(elem.asInt()),
+                .int => value_mod.intToFloat(f32, elem.asInt()),
                 else => return error.Type,
             };
             dense.payloadCapacityMut(.bf16)[idx] = heap_mod.f32ToBf16(v);
@@ -370,7 +370,7 @@ fn writeDenseElement(heap: *Heap, dense: *DenseHeader, idx: usize, elem: Value, 
             const v: f32 = switch (elem.tag()) {
                 .float32 => elem.asFloat32(),
                 .float => @floatCast(elem.asFloat()),
-                .int => @floatFromInt(elem.asInt()),
+                .int => value_mod.intToFloat(f32, elem.asInt()),
                 else => return error.Type,
             };
             dense.payloadCapacityMut(.f32)[idx] = v;
@@ -378,7 +378,7 @@ fn writeDenseElement(heap: *Heap, dense: *DenseHeader, idx: usize, elem: Value, 
         .f64 => {
             const v: f64 = switch (elem.tag()) {
                 .float, .float32 => elem.asFloat(),
-                .int => @floatFromInt(elem.asInt()),
+                .int => value_mod.intToFloat(f64, elem.asInt()),
                 else => return error.Type,
             };
             dense.payloadCapacityMut(.f64)[idx] = v;

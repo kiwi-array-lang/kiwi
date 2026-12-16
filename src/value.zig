@@ -28,6 +28,10 @@ pub inline fn float32Null() f32 {
     return @bitCast(float32_null_bits);
 }
 
+pub inline fn intToFloat(comptime T: type, x: i64) T {
+    return if (x == int_null) std.math.nan(T) else @floatFromInt(x);
+}
+
 pub inline fn isIntNull(v: i64) bool {
     return v == int_null;
 }

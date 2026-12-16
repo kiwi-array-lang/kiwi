@@ -26,6 +26,10 @@ fn writeAllFd(fd: c_int, data: []const u8) void {
     }
 }
 
+fn writeTrace(line: []const u8) void {
+    writeAllFd(std.c.STDOUT_FILENO, line);
+}
+
 fn writeLineFd(fd: c_int, text: []const u8) void {
     writeAllFd(fd, text);
     writeAllFd(fd, "\n");
@@ -121,6 +125,7 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
         .gpu_mode = gpu_mode,
     });
     defer session.destroy();
+    session.vm.trace_sink = writeTrace;
 
     // Mode 1: `-e` expression(s)
     if (exprs.items.len > 0) {

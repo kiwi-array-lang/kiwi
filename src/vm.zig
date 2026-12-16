@@ -56,6 +56,9 @@ pub const Vm = struct {
     allocator: std.mem.Allocator,
     heap: *Heap,
     symbols: *SymbolTable,
+    trace_output: std.ArrayListUnmanaged(u8) = .empty,
+    trace_sink: ?*const fn ([]const u8) void = null,
+    prng: ?@import("random.zig").Generator = null,
     pool: ?*MorselPool = null,
     gpu: ?*gpu_mod.GpuContext = null,
     gpu_mode: gpu_mod.GpuMode = .off,
@@ -92,6 +95,7 @@ pub const Vm = struct {
         for (self.globals.items) |v| {
             if (v.raw != unset_global.raw) self.heap.release(v);
         }
+        self.trace_output.deinit(self.allocator);
         self.globals.deinit(self.allocator);
         for (self.regs) |r| self.heap.release(r);
         self.allocator.free(self.regs);
@@ -146,6 +150,7 @@ pub const Vm = struct {
     }
 
     pub fn evalTagged(self: *Vm, src: []const u8, source_id: u32) KError!Value {
+        if (self.call_depth == 0) self.trace_output.clearRetainingCapacity();
         const saved = self.input;
         if (ast_mod.locations) {
             self.location = null;
@@ -377,10 +382,14 @@ pub const Vm = struct {
             },
             .fast_cardinality, .fast_classify => {
                 const inst = insts[pc];
-                const res = if (@import("builtin").mode != .small and inst.op == .fast_cardinality)
-                    try verbs_mod.cardinality(self.heap, frame[inst.a])
-                else
-                    try verbs_mod.classify(self.heap, frame[inst.a]);
+                const arg = frame[inst.a];
+                const count = @import("builtin").mode != .small and inst.op == .fast_cardinality;
+                const res = if (arg.isInt()) blk: {
+                    // Scalar ? draws floats, including when only the count is observed.
+                    const draws = try self.evalMonad(.question, arg);
+                    defer self.heap.release(draws);
+                    break :blk if (count) try self.evalMonad(.hash, draws) else try self.evalDyad(.question, draws, arg);
+                } else if (count) try verbs_mod.cardinality(self.heap, arg) else try verbs_mod.classify(self.heap, arg);
                 self.writeReg(frame, inst.dst, res);
                 pc += 1;
                 try self.tick();
@@ -809,6 +818,16 @@ pub const Vm = struct {
                 continue :dispatch insts[pc].op;
             },
 
+            .trace => {
+                try @import("render.zig").appendLine(self.allocator, &self.trace_output, self.heap, self.symbols, frame[insts[pc].a]);
+                if (self.trace_sink) |send| {
+                    send(self.trace_output.items);
+                    self.trace_output.clearRetainingCapacity();
+                }
+                pc += 1;
+                try self.tick();
+                continue :dispatch insts[pc].op;
+            },
             .monad_verb => {
                 const inst = insts[pc];
                 const verb: VerbKind = @fromBackingInt(inst.b);
@@ -982,7 +1001,7 @@ pub const Vm = struct {
                         return self.evalMonad(verb, args[0]);
                     },
                     .composition => |comp| {
-                        if (@import("builtin").mode != .small and args.len == 1 and !args[0].isNil() and self.max_steps == 0 and join.isCountUnique(callee))
+                        if (@import("builtin").mode != .small and args.len == 1 and !args[0].isNil() and !args[0].isInt() and self.max_steps == 0 and join.isCountUnique(callee))
                             return verbs_mod.cardinality(self.heap, args[0]);
                         const mid = try self.callValue(comp.g, args);
                         defer self.heap.release(mid);
@@ -1106,6 +1125,7 @@ pub const Vm = struct {
 
     pub fn tryGpuReduceF32(self: *Vm, rop: gpu_mod.ReduceOp, hdr: *const heap_mod.ObjHeader) ?Value {
         if (comptime !gpu_mod.is_gpu_host) return null;
+        if (rop != .sum) return null;
         if (hdr.kind != .dense_array or hdr.dtype != .f32) return null;
         const ad: *const heap_mod.DenseHeader = @fieldParentPtr("header", hdr);
         if (ad.len == 0) return null;
@@ -1438,7 +1458,7 @@ pub const Vm = struct {
 
         // Fused GPU / TPU single-kernel resident async path (zero intermediate buffers!)
         if (comptime gpu_mod.is_gpu_host) {
-            if (info.all_dense_f32 and info.len > 0) {
+            if (info.all_dense_f32 and info.len > 0 and !plan.hasExtrema()) {
                 const eager_ok = if (comptime gpu_mod.is_metal)
                     (self.gpu_mode == .metal and info.len >= 65_536) or
                         (self.gpu_mode == .auto and ((plan.has_transcendental and info.len >= 1_048_576) or info.len >= 4_194_304))
@@ -1570,10 +1590,23 @@ pub const Vm = struct {
     }
 };
 
-fn isTruthy(v: Value) KError!bool {
+pub fn isTruthy(v: Value) KError!bool {
     return switch (v.tag()) {
+        .nil => false,
         .bool => v.asBool(),
         .int => v.asInt() != 0,
+        .float, .float32 => v.asFloat() != 0,
+        .char => v.asChar() != 0,
+        .sym => v.asSym() != 0,
+        .obj => blk: {
+            if (table_mod.isArray(v)) break :blk array_mod.axis0Len(v.asObj()) != 0;
+            if (table_mod.isDict(v)) {
+                const d: *const heap_mod.DictObj = @fieldParentPtr("header", v.asObj());
+                break :blk array_mod.axis0Len(d.values.asObj()) != 0;
+            }
+            if (table_mod.isTable(v)) break :blk table_mod.tableRowCount(@fieldParentPtr("header", v.asObj())) != 0;
+            return error.Type;
+        },
         else => error.Type,
     };
 }
@@ -1635,6 +1668,22 @@ test "VM executes K arithmetic, vectors, lambdas, closures, projections, cond, a
             const r3 = try vm.evalSource("+/101b+011b");
             defer heap.release(r3);
             try std.testing.expectEqual(@as(i64, 4), r3.asInt());
+        }
+
+        // Postfix adverbs take the full expression on their right.
+        const cases = [_]struct { []const u8, i64 }{
+            .{ "f:{x+y};f/!10", 45 },
+            .{ "{x+y}/!10", 45 },
+            .{ "f:{x+y};f/(!10)", 45 },
+            .{ "{x-y}/|!11", -35 },
+            .{ "+/{x+y}\\!5", 20 },
+            .{ "+/{x*x}'!5", 30 },
+            .{ "f:{x+y};*((f/)!10)", 10 },
+        };
+        for (cases) |case| {
+            const result = try vm.evalSource(case[0]);
+            defer heap.release(result);
+            try std.testing.expectEqual(case[1], result.asInt());
         }
 
         // Prefix scan & range & reverse

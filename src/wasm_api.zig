@@ -33,6 +33,7 @@ fn clearLastOutputs() void {
     if (g_session) |s| {
         releasePinnedSlot(s, &g_pinned_view);
         s.heap.release(g_last_val);
+        s.vm.trace_output.clearRetainingCapacity();
     }
     g_last_val = kiwi.Value.nil();
     g_last_echo = false;
@@ -115,7 +116,7 @@ pub export fn kiwi_eval_tagged(src_ptr: [*]const u8, src_len: usize, source_id: 
     g_last_echo = !val.isNil() and kiwi.repl_eval.lineShouldEcho(wasm_alloc, trimmed);
 
     // Detect Vega-Lite JSON spec strings produced by `` `j@dict `` for live chart rendering
-    if (g_last_echo and val.isObj()) {
+    if (g_last_echo and s.vm.trace_output.items.len == 0 and val.isObj()) {
         const hdr = val.asObj();
         if ((hdr.kind == .dense_array or hdr.kind == .strided_view) and hdr.dtype == .u8) {
             if (kiwi.array.ensureDense(&s.heap, @constCast(hdr))) |dense| {
@@ -134,6 +135,7 @@ pub export fn kiwi_eval_tagged(src_ptr: [*]const u8, src_len: usize, source_id: 
 }
 
 pub export fn kiwi_last_echo_value() i32 {
+    if (g_session) |s| if (s.vm.trace_output.items.len != 0) return 1;
     return if (g_last_echo) 1 else 0;
 }
 
@@ -165,7 +167,7 @@ pub export fn kiwi_render_last_value() i32 {
         };
         return 0;
     }
-    g_last_rendered = s.formatValue(wasm_alloc, g_last_val) catch |err| {
+    g_last_rendered = s.formatTranscript(wasm_alloc, if (g_last_echo or s.vm.trace_output.items.len == 0) g_last_val else null) catch |err| {
         g_last_err = @errorName(err);
         return -1;
     };
@@ -319,6 +321,17 @@ pub export fn kiwi_session_eval_tagged(raw: ?*anyopaque, src_ptr: [*]const u8, s
     }
 }
 
+pub export fn kiwi_trace_ptr(raw: ?*anyopaque) usize {
+    const target = resolveWasmSession(raw) orelse return 0;
+    const lines = target.sess.vm.trace_output.items;
+    return if (lines.len == 0) 0 else @intFromPtr(lines.ptr);
+}
+
+pub export fn kiwi_trace_len(raw: ?*anyopaque) usize {
+    const target = resolveWasmSession(raw) orelse return 0;
+    return target.sess.vm.trace_output.items.len;
+}
+
 fn sessionLastLocation(raw: ?*anyopaque) kiwi.ast.Location {
     const ptr = raw orelse return .{ .line = 0, .column = 0 };
     const handle: *WasmHandle = @ptrCast(@alignCast(ptr));
@@ -403,6 +416,12 @@ fn resolveWasmSession(raw: ?*anyopaque) ?ResolvedWasmSession {
         if (kiwi_init(0) != 0) return null;
     }
     return .{ .sess = g_session.?, .pin = &g_pinned_view };
+}
+
+// Optional host entropy without adding imports to freestanding modules.
+pub export fn kiwi_session_seed(raw: ?*anyopaque, seed: u64) void {
+    const target = resolveWasmSession(raw) orelse return;
+    target.sess.vm.prng = .init(seed);
 }
 
 fn cDtypeToKiwi(c_dtype: i32) ?kiwi.DType {

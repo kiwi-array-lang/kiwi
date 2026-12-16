@@ -54,6 +54,7 @@ pub fn evalLine(allocator: std.mem.Allocator, session: *Session, raw_line: []con
 }
 
 pub fn evalLineTagged(allocator: std.mem.Allocator, session: *Session, raw_line: []const u8, source_id: u32) KError!EvalOutcome {
+    session.vm.trace_output.clearRetainingCapacity();
     const trimmed = std.mem.trim(u8, raw_line, " \t\r\n");
     if (trimmed.len == 0) return .empty;
     if (std.mem.eql(u8, trimmed, "\\\\")) return .quit;
@@ -90,6 +91,36 @@ test "repl_eval handles empty lines, comments, suppression, quit, values, and er
 
     const rh = try evalLine(alloc, s, "\\h");
     defer alloc.free(rh.ok);
-    try std.testing.expect(std.mem.indexOf(u8, rh.ok, "builtins (26)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rh.ok, "builtins (27)") != null);
     try std.testing.expect(std.mem.indexOf(u8, rh.ok, "usage: kiwi") == null);
+}
+
+test "trace prints once per evaluation in execution order and preserves the value" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+    for ([_]struct { []const u8, []const u8, []const u8 }{
+        .{ "2+ \\1 2 3", "1 2 3\n", "3 4 5" },
+        .{ "2+\\1 2 3", "", "3 5 8" },
+        .{ "+/ \\!5", "0 1 2 3 4\n", "10" },
+        .{ "f:{x+ \\y};f[2;3]", "3\n", "5" },
+        .{ "f:{a:x*x;\\a;a+1};f 4", "16\n", "17" },
+        .{ "(\\1)+ \\2", "2\n1\n", "3" },
+        .{ "\\1; . \"\\\\2\";3", "1\n2\n", "3" },
+        .{ "a: \\!4;a[0]:42;a", "0 1 2 3\n", "42 1 2 3" },
+        .{ "$[0;\\1;42]", "", "42" },
+        .{ "1 2,\\:3 4", "", "(1 3 4\n 2 3 4)" },
+    }) |case| {
+        const result = try evalLine(alloc, s, case[0]);
+        try std.testing.expect(result == .ok);
+        defer alloc.free(result.ok);
+        try std.testing.expectEqualStrings(case[1], s.vm.trace_output.items);
+        try std.testing.expectEqualStrings(case[2], result.ok);
+    }
+    try std.testing.expect(try evalLine(alloc, s, "\\\"debug message\";") == .empty);
+    try std.testing.expectEqualStrings("\"debug message\"\n", s.vm.trace_output.items);
+    try std.testing.expect(try evalLine(alloc, s, "\\3;missing") == .err);
+    try std.testing.expectEqualStrings("3\n", s.vm.trace_output.items);
+    try std.testing.expect(try evalLine(alloc, s, "/ comment") == .empty);
+    try std.testing.expectEqual(0, s.vm.trace_output.items.len);
 }

@@ -18,6 +18,11 @@ using session = kiwi.createSession();
 
 console.log(session.evalOrThrow("+/!100")); // "4950"
 
+// eval() captures trace lines separately, including before an error.
+const result = session.eval("+/ \\!5");
+console.log(result.trace); // "0 1 2 3 4\n"
+if (result.ok) console.log(result.text); // "10"
+
 // Move TypedArrays into and out of Kiwi
 session.setArray("x", new Float64Array([10, 20, 30, 40]));
 session.evalOrThrow("y:2*x+1");

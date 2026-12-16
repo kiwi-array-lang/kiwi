@@ -703,13 +703,20 @@ pub fn tightenList(heap: *Heap, list_val: Value) KError!Value {
     if (hdr.kind != .dense_array or hdr.dtype != .val) return list_val;
     const dense: *DenseHeader = @fieldParentPtr("header", hdr);
     const items = dense.payloadConst(.val);
-    if (items.len == 0) return list_val;
+    const out = try packAtoms(heap, items) orelse return list_val;
+    heap.release(list_val);
+    return out;
+}
+
+/// Borrow the input so callers can retain a slice view when no packing applies.
+pub fn packAtoms(heap: *Heap, items: []const Value) KError!?Value {
+    if (items.len == 0) return null;
 
     const first_tag = items[0].tag();
     switch (first_tag) {
         .bool => {
             for (items[1..]) |it| {
-                if (it.tag() != .bool) return list_val;
+                if (it.tag() != .bool) return null;
             }
             const out = try array_mod.initDense(heap, .bit, items.len);
             const od: *DenseHeader = @fieldParentPtr("header", out.asObj());
@@ -717,27 +724,24 @@ pub fn tightenList(heap: *Heap, list_val: Value) KError!Value {
             for (items, 0..) |it, i| {
                 if (it.asBool()) array_mod.bitSet(words, i, true);
             }
-            heap.release(list_val);
             return out;
         },
         .char => {
             for (items[1..]) |it| {
-                if (it.tag() != .char) return list_val;
+                if (it.tag() != .char) return null;
             }
             const out = try array_mod.initDense(heap, .u8, items.len);
             const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.u8);
             for (items, dst) |it, *d| d.* = it.asChar();
-            heap.release(list_val);
             return out;
         },
         .sym => {
             for (items[1..]) |it| {
-                if (it.tag() != .sym) return list_val;
+                if (it.tag() != .sym) return null;
             }
             const out = try array_mod.initDense(heap, .sym, items.len);
             const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.sym);
             for (items, dst) |it, *d| d.* = it.asSym();
-            heap.release(list_val);
             return out;
         },
         .int, .float, .float32 => {
@@ -756,25 +760,23 @@ pub fn tightenList(heap: *Heap, list_val: Value) KError!Value {
                     },
                     .float => any_f64 = true,
                     .float32 => any_f32 = true,
-                    else => return list_val,
+                    else => return null,
                 }
             }
             if (any_f64) {
                 const out = try array_mod.initDense(heap, .f64, items.len);
                 const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.f64);
                 for (items, dst) |it, *d| {
-                    d.* = if (it.isInt()) @floatFromInt(it.asInt()) else it.asFloat();
+                    d.* = if (it.isInt()) value_mod.intToFloat(f64, it.asInt()) else it.asFloat();
                 }
-                heap.release(list_val);
                 return out;
             }
             if (any_f32) {
                 const out = try array_mod.initDense(heap, .f32, items.len);
                 const dst = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.f32);
                 for (items, dst) |it, *d| {
-                    d.* = if (it.isInt()) @floatFromInt(it.asInt()) else it.asFloat32();
+                    d.* = if (it.isInt()) value_mod.intToFloat(f32, it.asInt()) else it.asFloat32();
                 }
-                heap.release(list_val);
                 return out;
             }
             const dt: heap_mod.DType = if (min_v >= std.math.minInt(i8) and max_v <= std.math.maxInt(i8))
@@ -794,10 +796,9 @@ pub fn tightenList(heap: *Heap, list_val: Value) KError!Value {
                 },
                 else => unreachable,
             };
-            heap.release(list_val);
             return out;
         },
-        else => return list_val,
+        else => return null,
     }
 }
 

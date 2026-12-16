@@ -98,6 +98,8 @@ def _run_code(
             tag = (execution << 16) | line_no
         res = sess.eval(line, source_id=tag)
         if res.status != "ok":
+            if res.echoed and res.text:
+                print(res.text)
             if not res.source_id or not res.byte_column:
                 raise RuntimeError(f"kiwi line {line_no}: !{res.status}")
             cell, row = divmod(res.source_id, 65536)

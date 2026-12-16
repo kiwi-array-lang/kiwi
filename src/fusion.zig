@@ -65,6 +65,14 @@ pub const FusedReduce = enum(u8) {
 };
 
 pub const FusedPlan = struct {
+    pub fn hasExtrema(self: *const FusedPlan) bool {
+        if (self.reduce == .min or self.reduce == .max) return true;
+        for (self.nodes[0..self.node_count]) |node| {
+            if (node.op == .min or node.op == .max) return true;
+        }
+        return false;
+    }
+
     nodes: [max_nodes]FusedNode = undefined,
     node_count: u8 = 0,
     num_inputs: u8 = 0,
@@ -530,8 +538,8 @@ fn execCpuTyped(
 inline fn combineReduce(comptime T: type, red: FusedReduce, a: T, b: T) T {
     return switch (red) {
         .sum => a + b,
-        .min => @min(a, b),
-        .max => @max(a, b),
+        .min => kernels.floatExtreme(true, a, b),
+        .max => kernels.floatExtreme(false, a, b),
         .none => unreachable,
     };
 }
@@ -623,17 +631,17 @@ noinline fn evalRangeReduce(
             },
             .min => {
                 while (j + lanes * 2 <= cnt) : (j += lanes * 2) {
-                    acc0 = @min(acc0, @as(Vec, root_slice[j..][0..lanes].*));
-                    acc1 = @min(acc1, @as(Vec, root_slice[j + lanes ..][0..lanes].*));
+                    acc0 = kernels.floatExtreme(true, acc0, @as(Vec, root_slice[j..][0..lanes].*));
+                    acc1 = kernels.floatExtreme(true, acc1, @as(Vec, root_slice[j + lanes ..][0..lanes].*));
                 }
-                while (j < cnt) : (j += 1) tail_acc = @min(tail_acc, root_slice[j]);
+                while (j < cnt) : (j += 1) tail_acc = kernels.floatExtreme(true, tail_acc, root_slice[j]);
             },
             .max => {
                 while (j + lanes * 2 <= cnt) : (j += lanes * 2) {
-                    acc0 = @max(acc0, @as(Vec, root_slice[j..][0..lanes].*));
-                    acc1 = @max(acc1, @as(Vec, root_slice[j + lanes ..][0..lanes].*));
+                    acc0 = kernels.floatExtreme(false, acc0, @as(Vec, root_slice[j..][0..lanes].*));
+                    acc1 = kernels.floatExtreme(false, acc1, @as(Vec, root_slice[j + lanes ..][0..lanes].*));
                 }
-                while (j < cnt) : (j += 1) tail_acc = @max(tail_acc, root_slice[j]);
+                while (j < cnt) : (j += 1) tail_acc = kernels.floatExtreme(false, tail_acc, root_slice[j]);
             },
             .none => unreachable,
         }
@@ -641,8 +649,8 @@ noinline fn evalRangeReduce(
 
     return switch (plan.reduce) {
         .sum => @reduce(.Add, acc0 + acc1) + tail_acc,
-        .min => @min(@reduce(.Min, @min(acc0, acc1)), tail_acc),
-        .max => @max(@reduce(.Max, @max(acc0, acc1)), tail_acc),
+        .min => kernels.floatExtreme(true, kernels.reduceFloatExtreme(true, kernels.floatExtreme(true, acc0, acc1)), tail_acc),
+        .max => kernels.floatExtreme(false, kernels.reduceFloatExtreme(false, kernels.floatExtreme(false, acc0, acc1)), tail_acc),
         .none => unreachable,
     };
 }
@@ -781,17 +789,11 @@ noinline fn evalTile(
                         else => unreachable,
                     };
                     if (!a_sc and !b_sc) {
-                        switch (kop) {
-                            inline else => |cop| kernels.simdFloatBinary(T, cop, ptrs[node.a], ptrs[node.b], dst_buf),
-                        }
+                        kernels.simdFloatBinaryDispatch(T, kop, ptrs[node.a], ptrs[node.b], dst_buf);
                     } else if (a_sc) {
-                        switch (kop) {
-                            inline else => |cop| kernels.simdFloatBinaryScalar(T, cop, ptrs[node.b], sc_val[node.a], true, dst_buf),
-                        }
+                        kernels.simdFloatBinaryScalarDispatch(T, kop, ptrs[node.b], sc_val[node.a], true, dst_buf);
                     } else {
-                        switch (kop) {
-                            inline else => |cop| kernels.simdFloatBinaryScalar(T, cop, ptrs[node.a], sc_val[node.b], false, dst_buf),
-                        }
+                        kernels.simdFloatBinaryScalarDispatch(T, kop, ptrs[node.a], sc_val[node.b], false, dst_buf);
                     }
                     ptrs[ni] = dst_buf;
                 }
@@ -1153,8 +1155,8 @@ inline fn applyBinScalar(comptime T: type, op: FusedOp, a: T, b: T) T {
         .sub => a - b,
         .mul => a * b,
         .div => a / b,
-        .min => @min(a, b),
-        .max => @max(a, b),
+        .min => kernels.floatExtreme(true, a, b),
+        .max => kernels.floatExtreme(false, a, b),
         .fill => if (b != b) a else b,
         else => unreachable,
     };
