@@ -112,12 +112,18 @@ pub const Session = struct {
         return render_mod.formatValue(allocator, &self.heap, &self.symbols, val);
     }
 
+    pub fn formatResult(self: *Session, allocator: std.mem.Allocator, val: Value) KError![]u8 {
+        if (self.vm.display_tables and table_mod.isTable(val))
+            return @import("table_display.zig").format(allocator, &self.vm, val, self.vm.displaySize());
+        return self.formatValue(allocator, val);
+    }
+
     /// Legacy display hosts have one text field. Include emitted lines even
     /// when a trailing semicolon suppresses the final value.
     pub fn formatTranscript(self: *Session, allocator: std.mem.Allocator, result: ?Value) KError![]u8 {
         const lines = self.vm.trace_output.items;
         if (result) |v| {
-            const text = try self.formatValue(allocator, v);
+            const text = try self.formatResult(allocator, v);
             if (lines.len == 0) return text;
             defer allocator.free(text);
             return std.mem.concat(allocator, u8, &.{ lines, text });
@@ -126,6 +132,7 @@ pub const Session = struct {
     }
 
     fn registerCoreNatives(self: *Session) KError!void {
+        try self.registerNative("show", nativeShow, null, 1);
         try self.registerNative("exp", nativeExp, null, 1);
         try self.registerNative("log", nativeLog, null, 1);
         try self.registerNative("sin", nativeSin, null, 1);
@@ -456,6 +463,22 @@ fn nativeRead(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
 }
 
 /// Native file/stdout writer: `write["path"; bytes]` (or `write["-"; bytes]` for stdout) -> byte count.
+fn nativeShow(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
+    if (args.len != 1) return error.Arity;
+    if (table_mod.isTable(args[0])) {
+        const display = @import("table_display.zig");
+        const text = try display.format(vm.allocator, vm, args[0], vm.displaySize());
+        defer vm.allocator.free(text);
+        try vm.trace_output.ensureUnusedCapacity(vm.allocator, text.len + 1);
+        vm.trace_output.appendSliceAssumeCapacity(text);
+        vm.trace_output.appendAssumeCapacity('\n');
+    } else {
+        try @import("render.zig").appendLine(vm.allocator, &vm.trace_output, vm.heap, vm.symbols, args[0]);
+    }
+    vm.flushTrace();
+    return Value.nil();
+}
+
 fn nativeWrite(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     if (comptime builtin.os.tag == .freestanding) return error.Unsupported;
     if (args.len != 2) return error.Arity;

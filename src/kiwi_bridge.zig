@@ -187,11 +187,11 @@ pub export fn kiwi_destroy(raw: ?*anyopaque) void {
 fn appendHtmlEscaped(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), bytes: []const u8) !void {
     for (bytes) |b| {
         switch (b) {
-            '&' => try out.appendSlice(alloc, "&amp;"),
-            '<' => try out.appendSlice(alloc, "&lt;"),
-            '>' => try out.appendSlice(alloc, "&gt;"),
-            '"' => try out.appendSlice(alloc, "&quot;"),
-            else => try out.append(alloc, b),
+            '&' => try kiwi.render.putBytes(out, alloc, "&amp;"),
+            '<' => try kiwi.render.putBytes(out, alloc, "&lt;"),
+            '>' => try kiwi.render.putBytes(out, alloc, "&gt;"),
+            '"' => try kiwi.render.putBytes(out, alloc, "&quot;"),
+            else => try kiwi.render.putByte(out, alloc, b),
         }
     }
 }
@@ -206,9 +206,9 @@ fn renderTableHtml(h: *BridgeHandle, tbl: *const kiwi.heap.TableObj) !void {
     const nrows = kiwi.table.tableRowCount(tbl);
     const max_rows: usize = @min(nrows, 50);
 
-    try h.display_buf.appendSlice(alloc, "<table style=\"border-collapse:collapse;font-family:ui-monospace,monospace;font-size:12px\"><thead><tr>");
+    try kiwi.render.putBytes(&h.display_buf, alloc, "<table style=\"border-collapse:collapse;font-family:ui-monospace,monospace;font-size:12px\"><thead><tr>");
     for (0..ncols) |c| {
-        try h.display_buf.appendSlice(alloc, "<th style=\"border-bottom:1px solid #888;padding:3px 8px;text-align:left\">");
+        try kiwi.render.putBytes(&h.display_buf, alloc, "<th style=\"border-bottom:1px solid #888;padding:3px 8px;text-align:left\">");
         const k = try kiwi.array.getElement(heap, kh, c);
         defer heap.release(k);
         if (k.isSym()) {
@@ -218,30 +218,20 @@ fn renderTableHtml(h: *BridgeHandle, tbl: *const kiwi.heap.TableObj) !void {
             defer alloc.free(ks);
             try appendHtmlEscaped(alloc, &h.display_buf, ks);
         }
-        try h.display_buf.appendSlice(alloc, "</th>");
+        try kiwi.render.putBytes(&h.display_buf, alloc, "</th>");
     }
-    try h.display_buf.appendSlice(alloc, "</tr></thead><tbody>");
+    try kiwi.render.putBytes(&h.display_buf, alloc, "</tr></thead><tbody>");
 
-    var cols = try alloc.alloc(kiwi.Value, ncols);
-    var loaded_cols: usize = 0;
-    defer {
-        for (cols[0..loaded_cols]) |cv| heap.release(cv);
-        alloc.free(cols);
-    }
-    for (0..ncols) |c| {
-        cols[c] = try kiwi.array.getElement(heap, vh, c);
-        loaded_cols += 1;
-    }
-
+    const cols = kiwi.array.contiguousSlice(.val, vh).?;
     for (0..max_rows) |r| {
-        try h.display_buf.appendSlice(alloc, "<tr>");
+        try kiwi.render.putBytes(&h.display_buf, alloc, "<tr>");
         for (0..ncols) |c| {
-            try h.display_buf.appendSlice(alloc, "<td style=\"padding:2px 8px\">");
+            try kiwi.render.putBytes(&h.display_buf, alloc, "<td style=\"padding:2px 8px\">");
             const col_hdr = cols[c].asObj();
             if (col_hdr.kind == .string_array) {
                 const sa: *const kiwi.StringArray = @fieldParentPtr("header", col_hdr);
                 try appendHtmlEscaped(alloc, &h.display_buf, sa.sliceAt(r));
-                try h.display_buf.appendSlice(alloc, "</td>");
+                try kiwi.render.putBytes(&h.display_buf, alloc, "</td>");
                 continue;
             }
             const cell = try kiwi.array.getElement(heap, col_hdr, r);
@@ -257,17 +247,21 @@ fn renderTableHtml(h: *BridgeHandle, tbl: *const kiwi.heap.TableObj) !void {
                 defer alloc.free(cs);
                 try appendHtmlEscaped(alloc, &h.display_buf, cs);
             }
-            try h.display_buf.appendSlice(alloc, "</td>");
+            try kiwi.render.putBytes(&h.display_buf, alloc, "</td>");
         }
-        try h.display_buf.appendSlice(alloc, "</tr>");
+        try kiwi.render.putBytes(&h.display_buf, alloc, "</tr>");
     }
-    try h.display_buf.appendSlice(alloc, "</tbody></table>");
+    try kiwi.render.putBytes(&h.display_buf, alloc, "</tbody></table>");
     if (nrows > max_rows) {
-        var foot: [96]u8 = undefined;
-        const msg = std.fmt.bufPrint(&foot, "<div style=\"font-size:11px;opacity:0.7;margin-top:4px\">showing {d} of {d} rows &times; {d} cols</div>", .{ max_rows, nrows, ncols }) catch "";
-        try h.display_buf.appendSlice(alloc, msg);
+        try kiwi.render.putBytes(&h.display_buf, alloc, "<div style=\"font-size:11px;opacity:0.7;margin-top:4px\">showing ");
+        try kiwi.render.putDecimal(&h.display_buf, alloc, @intCast(max_rows));
+        try kiwi.render.putBytes(&h.display_buf, alloc, " of ");
+        try kiwi.render.putDecimal(&h.display_buf, alloc, @intCast(nrows));
+        try kiwi.render.putBytes(&h.display_buf, alloc, " rows &times; ");
+        try kiwi.render.putDecimal(&h.display_buf, alloc, @intCast(ncols));
+        try kiwi.render.putBytes(&h.display_buf, alloc, " cols</div>");
     }
-    try h.display_buf.append(alloc, 0);
+    try kiwi.render.putByte(&h.display_buf, alloc, 0);
 }
 
 /// Evaluates UTF-8 K source. Writes borrowed views (valid until next `kiwi_eval` / `kiwi_destroy`)

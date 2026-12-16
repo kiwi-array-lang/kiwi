@@ -184,7 +184,7 @@ test("\\h returns the language reference card without disturbing session state",
     const help = session.eval("\\h");
     assert.equal(help.ok, true);
     assert.equal(help.echoed, true);
-    assert.ok(help.text.includes("builtins (27)"));
+    assert.ok(help.text.includes("builtins (28)"));
     assert.ok(help.text.includes("wj[-5 5;"));
     assert.ok(!help.text.includes("usage: kiwi"));
     assert.equal(session.evalOrThrow("x+1"), "43");
@@ -204,6 +204,11 @@ test("trace output is separate from results and survives suppression and errors"
       assert.equal(failure.ok, false);
       assert.equal(failure.trace, "3\n");
       assert.equal(session.eval("").trace, undefined);
+      session.evalOrThrow("t:+`a`b!(1 2;3 4);");
+      assert.equal(session.eval("t").text, "+`a`b!(1 2;3 4)");
+      assert.deepEqual(session.eval("show t;"), {
+        ok: true, text: "", echoed: false, trace: "a  b\n-  -\n1  3\n2  4\n",
+      });
       assert.deepEqual(session.eval("2+\\1 2 3"), { ok: true, text: "3 5 8", echoed: true });
     } finally {
       session.dispose();

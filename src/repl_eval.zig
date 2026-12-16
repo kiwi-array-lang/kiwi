@@ -69,7 +69,7 @@ pub fn evalLineTagged(allocator: std.mem.Allocator, session: *Session, raw_line:
     defer session.heap.release(val);
 
     if (suppress_output or val.isNil()) return .empty;
-    const text = try render_mod.formatValue(allocator, &session.heap, &session.symbols, val);
+    const text = try session.formatResult(allocator, val);
     return .{ .ok = text };
 }
 
@@ -91,7 +91,7 @@ test "repl_eval handles empty lines, comments, suppression, quit, values, and er
 
     const rh = try evalLine(alloc, s, "\\h");
     defer alloc.free(rh.ok);
-    try std.testing.expect(std.mem.indexOf(u8, rh.ok, "builtins (27)") != null);
+    try std.testing.expect(std.mem.indexOf(u8, rh.ok, "builtins (28)") != null);
     try std.testing.expect(std.mem.indexOf(u8, rh.ok, "usage: kiwi") == null);
 }
 
@@ -123,4 +123,49 @@ test "trace prints once per evaluation in execution order and preserves the valu
     try std.testing.expectEqualStrings("3\n", s.vm.trace_output.items);
     try std.testing.expect(try evalLine(alloc, s, "/ comment") == .empty);
     try std.testing.expectEqual(0, s.vm.trace_output.items.len);
+}
+
+test "show prints once with or without suppression and shares interactive display" {
+    const a = std.testing.allocator;
+    const s = try Session.create(a, .{});
+    defer s.destroy();
+    const source = "+`a`b!(1 2 3;1.25 -10.5 0n)";
+    const pretty = "a       b\n-  ------\n1    1.25\n2  -10.5\n3   0n";
+    try std.testing.expectEqual(EvalOutcome.empty, try evalLine(a, s, "t:" ++ source ++ ";"));
+    const plain = try evalLine(a, s, "t");
+    defer a.free(plain.ok);
+    try std.testing.expectEqualStrings(source, plain.ok);
+    for ([_][]const u8{ "show t", "show t;" }) |expr| {
+        try std.testing.expectEqual(EvalOutcome.empty, try evalLine(a, s, expr));
+        try std.testing.expectEqualStrings(pretty ++ "\n", s.vm.trace_output.items);
+    }
+    s.vm.display_tables = true;
+    const result = try evalLine(a, s, "t");
+    defer a.free(result.ok);
+    try std.testing.expectEqualStrings(pretty, result.ok);
+    try std.testing.expectEqual(EvalOutcome.empty, try evalLine(a, s, "t;"));
+    const mixed = try evalLine(a, s, "show 42;show t;3");
+    defer a.free(mixed.ok);
+    try std.testing.expectEqualStrings("42\n" ++ pretty ++ "\n", s.vm.trace_output.items);
+    try std.testing.expectEqualStrings("3", mixed.ok);
+}
+
+test "table previews bound rows and columns, escape controls and retain empty headers" {
+    const a = std.testing.allocator;
+    const s = try Session.create(a, .{});
+    defer s.destroy();
+    const display = @import("table_display.zig");
+    const cases = [_]struct { []const u8, display.Size, []const u8 }{
+        .{ "+`a`b!(!30;!30)", .{ .width = 3, .height = 7 }, " a\n--\n 0\n...\n29\n30 rows × 2 columns" },
+        .{ "0#+`a`b!(!3;!3)", .{}, "a  b\n-  -" },
+        .{ "+`a`b!((\"a\\nb\";\"long\");1 2)", .{}, "a     b\n----  -\na\\nb  1\nlong  2" },
+        .{ "+`a`b!(`abcdefgh`xyz;1 2)", .{ .width = 6 }, "a\n------\nabc...\nxyz\n2 rows × 2 columns" },
+    };
+    for (cases) |case| {
+        const val = try s.eval(case[0]);
+        defer s.heap.release(val);
+        const text = try display.format(a, &s.vm, val, case[1]);
+        defer a.free(text);
+        try std.testing.expectEqualStrings(case[2], text);
+    }
 }

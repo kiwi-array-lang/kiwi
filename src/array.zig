@@ -43,7 +43,7 @@ pub inline fn asArrayHeader(v: Value) ?*ObjHeader {
     };
 }
 
-pub inline fn arrayLen(hdr: *const ObjHeader) usize {
+pub fn arrayLen(hdr: *const ObjHeader) usize {
     return switch (hdr.kind) {
         .dense_array => @as(*const DenseHeader, @fieldParentPtr("header", hdr)).len,
         .strided_view => @as(*const StridedView, @fieldParentPtr("header", hdr)).len,
@@ -79,7 +79,7 @@ noinline fn axis0LenRankN(hdr: *const ObjHeader) usize {
 }
 
 /// Length along axis 0 (element count for 1D arrays, row count `dims[0]` for rank >= 2 arrays).
-pub inline fn axis0Len(hdr: *const ObjHeader) usize {
+pub fn axis0Len(hdr: *const ObjHeader) usize {
     if (hdr.rank == 1) return arrayLen(hdr);
     return axis0LenRankN(hdr);
 }

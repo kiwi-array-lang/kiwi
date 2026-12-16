@@ -45,7 +45,7 @@ pub fn appendLine(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8)
     const start = out.items.len;
     errdefer out.items.len = start;
     try writeValue(allocator, out, heap, symbols, val, false);
-    try out.append(allocator, '\n');
+    try putByte(out, allocator, '\n');
 }
 
 fn writeValue(
@@ -272,7 +272,7 @@ fn writeArray(
             }
             if (len == 1) try putByte(out, allocator, ',');
             for (0..len) |i| {
-                if (i > 0) try out.append(allocator, ' ');
+                if (i > 0) try putByte(out, allocator, ' ');
                 const elem = try array_mod.getElement(heap, hdr, i);
                 defer heap.release(elem);
                 try writeInt(allocator, out, elem.asInt());
@@ -285,7 +285,7 @@ fn writeArray(
             }
             if (len == 1) try putByte(out, allocator, ',');
             for (0..len) |i| {
-                if (i > 0) try out.append(allocator, ' ');
+                if (i > 0) try putByte(out, allocator, ' ');
                 const elem = try array_mod.getElement(heap, hdr, i);
                 try writeFloat(allocator, out, elem.asFloat(), true);
             }
@@ -314,11 +314,11 @@ fn writeArray(
                 const sa: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
                 const writeRawStr = struct {
                     fn run(alloc: std.mem.Allocator, buf: *std.ArrayListUnmanaged(u8), s: []const u8) KError!void {
-                        if (s.len == 0) return buf.appendSlice(alloc, "\"\"");
-                        if (s.len == 1) try buf.append(alloc, ',');
-                        try buf.append(alloc, '"');
+                        if (s.len == 0) return putBytes(buf, alloc, "\"\"");
+                        if (s.len == 1) try putByte(buf, alloc, ',');
+                        try putByte(buf, alloc, '"');
                         for (s) |b| try writeEscapedByte(alloc, buf, b);
-                        try buf.append(alloc, '"');
+                        try putByte(buf, alloc, '"');
                     }
                 }.run;
                 if (len == 1) {

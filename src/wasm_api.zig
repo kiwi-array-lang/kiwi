@@ -85,6 +85,13 @@ pub export fn kiwi_alloc_bytes(size: usize, align_bytes: usize) usize {
     return @intFromPtr(slice.ptr);
 }
 
+/// Browser-only opt-in. Other Wasm clients retain canonical result text.
+pub export fn kiwi_set_display_size(width: usize, height: usize) void {
+    const s = g_session orelse return;
+    s.vm.display_tables = width != 0 and height != 0;
+    s.vm.display_size = if (s.vm.display_tables) .{ .width = width, .height = height } else null;
+}
+
 pub export fn kiwi_eval(src_ptr: [*]const u8, src_len: usize) i32 {
     return kiwi_eval_tagged(src_ptr, src_len, 0);
 }
@@ -139,7 +146,7 @@ pub export fn kiwi_last_echo_value() i32 {
     return if (g_last_echo) 1 else 0;
 }
 
-/// Returns `0` so `kiwi_wasm_runtime.js` renders all values canonically via `kiwi_render_last_value()`.
+/// Returns `0` so `kiwi_wasm_runtime.js` renders all values via `kiwi_render_last_value()`.
 pub export fn kiwi_last_kind() i32 {
     return 0;
 }

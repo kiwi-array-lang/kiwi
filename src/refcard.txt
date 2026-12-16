@@ -20,13 +20,13 @@ x:3 1 3 2      assign      !4           0 1 2 3    x@<x        sort
 {[a;b]a+b}     function    x?9          0N         +\x         running sum
 +[2;]          projection  $[c;t;f]     if         -':x        deltas
 #'(1 2;3 4 5)  2 3         @[x;1;+;10]  amend      0N  int null   0n  float null
-+/ \x          trace x then sum
++/ \x          trace x then sum          show t    print aligned table
 
-builtins (27)
+builtins (28)
   math    exp log sin cos tanh  matmul[a;b]  ema[a;v]  date[y;m;d]
   joins   lj[k;l;r]  ij[k;l;r]  aj[k;l;r]  wj[w;k;l;s]  wj1[w;k;l;s]
   codecs  from/to: csv json ipc parquet    from: safetensors
-  host    read[p] write[p;b]  readparquet[p] pqmeta[p]  readsafetensors[p]
+  I/O     show x  read[p] write[p;b] readparquet[p] pqmeta[p] readsafetensors[p]
   lj[`k;l;r] / ij[`k;l;r]                left / inner join on key column(s) k
   aj[`sym`t;tr;qt]                       as-of join (latest qt <= tr.t)
   wj[-5 5;`sym`t;tr;(qt;(`lo;&/;`bid))]  window join (wj1: no prevailing)

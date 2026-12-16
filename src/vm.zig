@@ -57,6 +57,8 @@ pub const Vm = struct {
     heap: *Heap,
     symbols: *SymbolTable,
     trace_output: std.ArrayListUnmanaged(u8) = .empty,
+    display_tables: bool = false,
+    display_size: ?@import("table_display.zig").Size = null,
     trace_sink: ?*const fn ([]const u8) void = null,
     prng: ?@import("random.zig").Generator = null,
     pool: ?*MorselPool = null,
@@ -89,6 +91,17 @@ pub const Vm = struct {
             .symbols = symbols,
             .regs = regs,
         };
+    }
+
+    pub fn displaySize(self: *const Vm) @import("table_display.zig").Size {
+        return self.display_size orelse @import("table_display.zig").terminalSize();
+    }
+
+    pub fn flushTrace(self: *Vm) void {
+        if (self.trace_sink) |send| {
+            send(self.trace_output.items);
+            self.trace_output.clearRetainingCapacity();
+        }
     }
 
     pub fn deinit(self: *Vm) void {
@@ -820,10 +833,7 @@ pub const Vm = struct {
 
             .trace => {
                 try @import("render.zig").appendLine(self.allocator, &self.trace_output, self.heap, self.symbols, frame[insts[pc].a]);
-                if (self.trace_sink) |send| {
-                    send(self.trace_output.items);
-                    self.trace_output.clearRetainingCapacity();
-                }
+                self.flushTrace();
                 pc += 1;
                 try self.tick();
                 continue :dispatch insts[pc].op;

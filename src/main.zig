@@ -164,6 +164,7 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
         return;
     }
 
+    session.vm.display_tables = std.c.isatty(std.c.STDIN_FILENO) == 1 and std.c.isatty(std.c.STDOUT_FILENO) == 1;
     // Mode 3: Interactive / piped stdin REPL (direct buffered read, zero std.Io.Threaded overhead)
     var raw_buf: [8192]u8 = undefined;
     var raw_start: usize = 0;

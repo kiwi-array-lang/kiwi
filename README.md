@@ -44,6 +44,29 @@ Running `kiwi` without arguments starts the local REPL. Enter `\h` on a
 line by itself to display the [ASCII reference card](src/refcard.txt).
 Enter `\\` to quit. The same card prints with `kiwi -h` or `kiwi --help`.
 
+### Display a table
+
+Enter a table name in the interactive CLI or web REPL to see aligned
+columns. Use `show` to print the same preview from a script.
+
+```k
+t:+`sym`qty`price!(`AAPL`MSFT`NVDA;100 50 1200;213.45 425.1 138.725);
+show t;
+```
+
+```text
+sym    qty    price
+----  ----  -------
+AAPL   100  213.45
+MSFT    50  425.1
+NVDA  1200  138.725
+```
+
+Both `show t` and `show t;` print once. Large previews show the full
+dimensions when rows or columns are omitted. Use `@'+t` for column types.
+In scripts, `-e`, pipes and redirected output, a final `t` still prints
+the usual Kiwi representation. Use `write["-";tocsv t];` for complete CSV.
+
 ### Trace a value
 
 Prefix an expression with `\` to print its value in REPL syntax and return
