@@ -1091,3 +1091,114 @@ test "removed names are free for ordinary functions" {
     defer std.testing.allocator.free(out);
     try std.testing.expectEqualStrings("5 7", out);
 }
+
+test "fromjson rejects duplicate keys and invalid escapes and preserves negative zero" {
+    const a = std.testing.allocator;
+    const s = try Session.create(a, .{});
+    defer s.destroy();
+    try std.testing.expectError(error.Parse, s.eval("fromjson \"{\\\"a\\\":1,\\\"a\\\":2}\""));
+    try std.testing.expectError(error.Parse, s.eval("fromjson \"\\\"\\\\u+041\\\"\""));
+    var nested: [515]u8 = @splat('[');
+    nested[257] = '0';
+    @memset(nested[258..], ']');
+    const expr = try std.fmt.allocPrint(a, "fromjson \"{s}\"", .{nested});
+    defer a.free(expr);
+    try std.testing.expectError(error.Parse, s.eval(expr));
+    const got = try s.evalRender(a, "fromjson \"-0\"");
+    defer a.free(got);
+    try std.testing.expectEqualStrings("-0.0", got);
+}
+
+test "JSON and CSV render full plain decimals at both ends of the f64 range" {
+    const a = std.testing.allocator;
+    const s = try Session.create(a, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        "#tojson 1.0e300",
+        "#tojson -5e-324",
+        "x:,1.0e300;t:+(,`x)!,x;#tocsv t",
+        "x:,-5e-324;t:+(,`x)!,x;#tocsv t",
+    }, [_][]const u8{ "301", "327", "304", "330" }) |expr, expected| {
+        const rendered = try s.evalRender(a, expr);
+        defer a.free(rendered);
+        try std.testing.expectEqualStrings(expected, rendered);
+    }
+}
+
+fn decodeDocument(s: *Session, bytes: []const u8) !Value {
+    const src = try array_mod.fromSlice(&s.heap, .u8, bytes);
+    defer s.heap.release(src);
+    try s.vm.setGlobal(try s.symbols.intern("doc"), src);
+    return s.eval("fromjson doc");
+}
+
+test "fromjson decodes escaped keys and adjacent strings, keeping nested keys scoped" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    const doc = try decodeDocument(s,
+        \\{"\u0061":["x\n\u00e9\u20ac\ud83d\ude00y","\t","plain"],"b":{"a":42},"c":{"a":7}}
+    );
+    defer s.heap.release(doc);
+    try s.vm.setGlobal(try s.symbols.intern("decoded"), doc);
+    const first = try s.eval("decoded[`a;0]");
+    defer s.heap.release(first);
+    const dense: *DenseHeader = @fieldParentPtr("header", first.asObj());
+    try std.testing.expectEqualStrings("x\né€😀y", dense.payloadConst(.u8));
+    const rest = try s.evalRender(std.testing.allocator, "(decoded[`a;2]~\"plain\")&(42=decoded[`b;`a])&7=decoded[`c;`a]");
+    defer std.testing.allocator.free(rest);
+    try std.testing.expectEqualStrings("1b", rest);
+}
+
+test "fromjson rolls back partial values and symbols on malformed documents" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        "", "01", "1e", "1.", "[1,]", "true false", "\"\xff\"", "\"\\ud800\"", "\"\\udc00\"",
+        \\{"freshKey":[{"deepKey":1},[]],"fresh\u004bey":0}
+        ,
+        \\{"freshKey":[{"deepKey":"abc"},null]} false
+        ,
+        \\{"freshKey":0,"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":8,"j":9,"k":10,"l":11,"m":12,"freshKey":1}
+        ,
+    }) |bad| {
+        try std.testing.expectError(error.Parse, decodeDocument(s, bad));
+        try std.testing.expect(s.symbols.lookup("freshKey") == null);
+        try std.testing.expect(s.symbols.lookup("deepKey") == null);
+    }
+    const good = try decodeDocument(s, "{\"freshKey\":[]}");
+    defer s.heap.release(good);
+    try std.testing.expect(s.symbols.lookup("freshKey") != null);
+}
+
+fn jsonDecodeOom(a: std.mem.Allocator) !void {
+    const s = try Session.create(a, .{});
+    defer s.destroy();
+    const got = try decodeDocument(s,
+        \\[{"a":["\u0041",null,true,{}],"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":8,"j":9,"k":10,"l":11,"m":[1,2.5]}]
+    );
+    defer s.heap.release(got);
+}
+
+test "fromjson releases partial containers and duplicate tracking on OOM" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, jsonDecodeOom, .{});
+}
+
+test "fromjson packs 100000 decimals within a 4 MiB session" {
+    const n = 100_000;
+    const input = try std.testing.allocator.alloc(u8, 4 * n + 1);
+    defer std.testing.allocator.free(input);
+    input[0] = '[';
+    for (0..n) |i| @memcpy(input[i * 4 + 1 ..][0..4], "1.5,");
+    input[input.len - 1] = ']';
+
+    var acct = accounting.AccountingAllocator.initWithLimit(std.testing.allocator, 4 << 20);
+    const s = try Session.create(acct.allocator(), .{});
+    defer s.destroy();
+    const out = try decodeDocument(s, input);
+    defer s.heap.release(out);
+    try std.testing.expectEqual(.f64, out.asObj().dtype);
+    const dense: *DenseHeader = @fieldParentPtr("header", out.asObj());
+    const values = dense.payloadConst(.f64);
+    try std.testing.expectEqual(n, values.len);
+    for (values) |x| try std.testing.expectEqual(1.5, x);
+}

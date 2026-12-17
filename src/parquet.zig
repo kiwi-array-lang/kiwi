@@ -200,8 +200,13 @@ fn loadZlib() *const ZlibSyms {
 fn decompressGzip(alloc: std.mem.Allocator, src: []const u8, uncomp_len: usize) KError![]u8 {
     @branchHint(.cold);
     if (comptime builtin.os.tag != .freestanding and builtin.os.tag != .windows) {
-        const z = loadZlib();
-        const init2 = z.init2 orelse return error.Unsupported;
+        return decompressGzipWith(alloc, src, uncomp_len, loadZlib());
+    }
+    return decompressGzipWith(alloc, src, uncomp_len, &.{});
+}
+
+fn decompressGzipWith(alloc: std.mem.Allocator, src: []const u8, uncomp_len: usize, z: *const ZlibSyms) KError![]u8 {
+    if (z.init2) |init2| {
         const inf = z.inflate.?;
         const zend = z.end.?;
         const ver = z.version.?();
@@ -233,12 +238,22 @@ fn decompressGzip(alloc: std.mem.Allocator, src: []const u8, uncomp_len: usize) 
         if (out_off != uncomp_len) return error.Parse;
         return out;
     } else {
-        var out: std.Io.Writer.Allocating = .init(alloc);
-        errdefer out.deinit();
+        const out = try alloc.alloc(u8, uncomp_len);
+        errdefer alloc.free(out);
+        var written: usize = 0;
         var in: std.Io.Reader = .fixed(src);
-        var dec: std.compress.flate.Decompress = .init(&in, .gzip, &.{});
-        _ = dec.reader.streamRemaining(&out.writer) catch return error.Parse;
-        return out.toOwnedSlice() catch return error.OutOfMemory;
+        while (in.bufferedLen() != 0) {
+            // Each member has independent history, checksum and size.
+            var writer = std.Io.Writer.fixed(out[written..]);
+            var dec: std.compress.flate.Decompress = .init(&in, .gzip, &.{});
+            _ = dec.reader.streamRemaining(&writer) catch return error.Parse;
+            const footer = dec.container_metadata.gzip;
+            if (footer.count != @as(u32, @truncate(writer.end)) or
+                footer.crc != std.hash.Crc32.hash(writer.buffered())) return error.Parse;
+            written += writer.end;
+        }
+        if (src.len == 0 or written != uncomp_len) return error.Parse;
+        return out;
     }
 }
 
@@ -1212,13 +1227,21 @@ const OrderedCountsMap = struct {
         return self.keys_list.items.len;
     }
 
+    // Use the high log2(capacity) product bits with XXH64 prime 1. Middle
+    // bits lose high-only keys. The golden-ratio multiplier also clusters
+    // second-spaced nanosecond timestamps during early growth.
+    inline fn bucket(key: u64, mask: usize) usize {
+        const shift: u6 = @intCast(@clz(@as(u64, mask)));
+        return @intCast((key *% 0x9E3779B185EBCA87) >> shift);
+    }
+
     noinline fn grow(self: *OrderedCountsMap, alloc: std.mem.Allocator) KError!void {
         const new_cap: usize = if (self.slots.len == 0) 64 else self.slots.len * 2;
         const new_slots = try alloc.alloc(u32, new_cap);
         @memset(new_slots, empty);
         const mask = new_cap - 1;
         for (self.keys_list.items, 0..) |k, idx| {
-            var s = @as(usize, @truncate((k *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+            var s = bucket(k, mask);
             while (new_slots[s] != empty) s = (s + 1) & mask;
             new_slots[s] = @intCast(idx);
         }
@@ -1229,7 +1252,7 @@ const OrderedCountsMap = struct {
     noinline fn contains(self: *const OrderedCountsMap, key: u64) bool {
         if (self.slots.len == 0) return false;
         const mask = self.slots.len - 1;
-        var s = @as(usize, @truncate((key *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+        var s = bucket(key, mask);
         while (self.slots[s] != empty) : (s = (s + 1) & mask) {
             if (self.keys_list.items[self.slots[s]] == key) return true;
         }
@@ -1241,7 +1264,7 @@ const OrderedCountsMap = struct {
             try self.grow(alloc);
         }
         const mask = self.slots.len - 1;
-        var s = @as(usize, @truncate((key *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+        var s = bucket(key, mask);
         while (self.slots[s] != empty) : (s = (s + 1) & mask) {
             const idx = self.slots[s];
             if (self.keys_list.items[idx] == key) {
@@ -4105,4 +4128,46 @@ test "LZ4 raw overlapping repeats and truncated matches" {
     try std.testing.expectEqualStrings("ababababababababababababababababab12345", out);
     try std.testing.expectError(error.Parse, decompressLz4Raw(alloc, &packet, 38));
     try std.testing.expectError(error.Parse, decompressLz4Raw(alloc, packet[0..4], 39));
+}
+
+test "GZIP decode without libz handles concatenated members and rejects wrong lengths" {
+    const a = std.testing.allocator;
+    const frame = "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\x13\xcb\xce\x2c\xcf\x54\xc8\xa6\x2d\x01\x00\x55\x12\xc7\x7f\x64\x00\x00\x00";
+    var bad_crc = frame.*;
+    bad_crc[frame.len - 8] ^= 1;
+    try std.testing.expectError(error.Parse, decompressGzipWith(a, &bad_crc, 100, &.{}));
+    const bytes = try decompressGzipWith(a, frame ++ frame, 200, &.{});
+    defer a.free(bytes);
+    try std.testing.expectEqual(200, bytes.len);
+    for (0..40) |i| try std.testing.expectEqualStrings("kiwi ", bytes[i * 5 ..][0..5]);
+    try std.testing.expectError(error.Parse, decompressGzipWith(a, frame, 99, &.{}));
+    try std.testing.expectError(error.Parse, decompressGzipWith(a, frame, 101, &.{}));
+    try std.testing.expectError(error.Parse, decompressGzipWith(a, frame[0..15], 100, &.{}));
+}
+
+test "ordered counts preserve insertion order and avoid long clusters for structured keys" {
+    const a = std.testing.allocator;
+    for (0..3) |kind| {
+        var map: OrderedCountsMap = .{};
+        defer map.deinit(a);
+        for (0..2) |pass| {
+            for (0..4096) |i| {
+                const key: u64 = switch (kind) {
+                    0 => @as(u64, i) << 48,
+                    1 => @bitCast(@as(f64, @floatFromInt(i))),
+                    else => 1_700_000_000_000_000_000 + @as(u64, i) * 1_000_000_000,
+                };
+                var fresh = false;
+                try std.testing.expectEqual(i, try map.getOrPutZero(a, key, &fresh));
+                try std.testing.expectEqual(pass == 0, fresh);
+                try std.testing.expect(map.contains(key));
+            }
+        }
+        // A structural bound avoids timing-sensitive assertions in CI.
+        var run: usize = 0;
+        for (map.slots) |slot| {
+            run = if (slot == OrderedCountsMap.empty) 0 else run + 1;
+            try std.testing.expect(run < 128);
+        }
+    }
 }

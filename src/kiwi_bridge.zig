@@ -3,7 +3,7 @@ const builtin = @import("builtin");
 pub const kiwi_locations = @import("kiwi_options").locations;
 const kiwi = @import("kiwi");
 
-pub const panic = if (builtin.mode == .debug)
+pub const panic = if (builtin.mode == .debug or builtin.mode == .safe)
     std.debug.FullPanic(std.debug.defaultPanic)
 else
     std.debug.FullPanic(minimalPanic);

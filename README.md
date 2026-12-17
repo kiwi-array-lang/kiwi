@@ -13,7 +13,7 @@ All-Zig runtime with zero external build dependencies: native SIMD (NEON/AVX2), 
 Download CLI, C bridge, and Wasm archives for macOS, Linux, FreeBSD, OpenBSD, and Wasm from
 [GitHub Releases](https://github.com/kiwi-array-lang/kiwi/releases).
 
-On Linux (including 64-bit Raspberry Pi OS, Debian, and Ubuntu), installing `libopenblas0` (`sudo apt install libopenblas0`) automatically enables OpenBLAS GEMM via `dlopen` with no rebuild. Native GZIP and Zstandard codecs load system `libz` and `libzstd` dynamically when available (uncompressed, Snappy, and LZ4 decode — plus LZ4 encode via `libcompression` on macOS — require no extra libraries, and WebAssembly builds include GZIP and Zstandard decoders).
+On Linux (including 64-bit Raspberry Pi OS, Debian, and Ubuntu), installing `libopenblas0` (`sudo apt install libopenblas0`) automatically enables OpenBLAS GEMM via `dlopen` with no rebuild. Native readers prefer system `libz` and `libzstd` and fall back to built-in Zig GZIP and Zstandard decoders when unavailable. WebAssembly uses the built-in decoders. Snappy and LZ4 decoding also requires no extra libraries. Native Zstandard writing still requires `libzstd`. On macOS, LZ4 writing can use `libcompression`.
 
 For Python, IPython, Colab, and Kaggle:
 

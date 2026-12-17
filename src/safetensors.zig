@@ -1,6 +1,5 @@
 const std = @import("std");
 const builtin = @import("builtin");
-const json_min = @import("json_min.zig");
 const value_mod = @import("value.zig");
 const heap_mod = @import("heap.zig");
 const array_mod = @import("array.zig");
@@ -40,16 +39,16 @@ noinline fn parseStDType(s: []const u8) ?struct { dt: DType, disk_eb: usize } {
     return null;
 }
 
-noinline fn parseTensorSpec(name: []const u8, obj: json_min.Object, data_cap: usize) KError!TensorEntry {
+noinline fn parseTensorSpec(name: []const u8, obj: std.json.ObjectMap, data_cap: usize) KError!TensorEntry {
     const dt_v = obj.get("dtype") orelse return error.Parse;
     if (dt_v != .string) return error.Parse;
     const dt_info = parseStDType(dt_v.string) orelse return error.Unsupported;
 
     const sh_v = obj.get("shape") orelse return error.Parse;
-    if (sh_v != .array or sh_v.array.len > heap_mod.max_rank) return error.Rank;
+    if (sh_v != .array or sh_v.array.items.len > heap_mod.max_rank) return error.Rank;
     var dims: [heap_mod.max_rank]usize = @splat(0);
     var elem_count: usize = 1;
-    for (sh_v.array, 0..) |dv, i| {
+    for (sh_v.array.items, 0..) |dv, i| {
         if (dv != .integer or dv.integer < 0) return error.Parse;
         const d: usize = @intCast(dv.integer);
         dims[i] = d;
@@ -57,9 +56,9 @@ noinline fn parseTensorSpec(name: []const u8, obj: json_min.Object, data_cap: us
     }
 
     const off_v = obj.get("data_offsets") orelse return error.Parse;
-    if (off_v != .array or off_v.array.len != 2) return error.Parse;
-    const b_v = off_v.array[0];
-    const e_v = off_v.array[1];
+    if (off_v != .array or off_v.array.items.len != 2) return error.Parse;
+    const b_v = off_v.array.items[0];
+    const e_v = off_v.array.items[1];
     if (b_v != .integer or e_v != .integer or b_v.integer < 0 or e_v.integer < b_v.integer) return error.Parse;
     const begin: usize = @intCast(b_v.integer);
     const end: usize = @intCast(e_v.integer);
@@ -71,7 +70,7 @@ noinline fn parseTensorSpec(name: []const u8, obj: json_min.Object, data_cap: us
         .name = name,
         .dtype = dt_info.dt,
         .disk_elem_bytes = dt_info.disk_eb,
-        .ndim = @intCast(sh_v.array.len),
+        .ndim = @intCast(sh_v.array.items.len),
         .dims = dims,
         .elem_count = elem_count,
         .begin = begin,
@@ -79,22 +78,23 @@ noinline fn parseTensorSpec(name: []const u8, obj: json_min.Object, data_cap: us
     };
 }
 
-noinline fn collectSelectedEntries(
+fn collectSelectedEntries(
     arena: std.mem.Allocator,
     header_json: []const u8,
     data_cap: usize,
     names_filter: ?[]const []const u8,
 ) KError![]TensorEntry {
-    const parsed = try json_min.parseLeaky(arena, header_json);
+    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, header_json, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Parse;
     if (parsed != .object) return error.Parse;
     const root = parsed.object;
 
     // Always validate ALL tensor entries in the header first (rejects malformed/overlapping/OOB files).
     var all_entries = std.ArrayListUnmanaged(TensorEntry).empty;
-    for (root.fields) |kv| {
-        if (std.mem.eql(u8, kv.key, "__metadata__")) continue;
-        if (kv.val != .object) return error.Parse;
-        const entry = try parseTensorSpec(kv.key, kv.val.object, data_cap);
+    var it = root.iterator();
+    while (it.next()) |kv| {
+        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
+        if (kv.value_ptr.* != .object) return error.Parse;
+        const entry = try parseTensorSpec(kv.key_ptr.*, kv.value_ptr.*.object, data_cap);
         all_entries.append(arena, entry) catch return error.OutOfMemory;
     }
 

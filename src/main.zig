@@ -5,7 +5,7 @@ const kiwi = @import("kiwi");
 const version = @import("version.zig");
 const refcard = kiwi.repl_eval.refcard;
 
-pub const panic = if (builtin.mode == .debug)
+pub const panic = if (builtin.mode == .debug or builtin.mode == .safe)
     std.debug.FullPanic(std.debug.defaultPanic)
 else
     std.debug.FullPanic(minimalPanic);

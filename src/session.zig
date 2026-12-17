@@ -824,7 +824,6 @@ noinline fn nativeToCsv(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Val
     return array_mod.fromSlice(heap, .u8, out.items);
 }
 
-/// Pure-Zig zero-dep JSON serializer: `tojson[val]` -> `u8` JSON string (reuses `` `j@x ``).
 fn nativeToJson(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     if (args.len != 1) return error.Arity;
     return verbs_mod.encodeJsonValue(vm, args[0]);
@@ -1757,54 +1756,139 @@ fn nativeWindowJoin1(ctx: ?*anyopaque, vm: *Vm, args: []const Value) KError!Valu
     return nativeWindowJoinDispatch(ctx, vm, args, false);
 }
 
-/// Pure-Zig zero-dep JSON parser -> K scalars, arrays, and dicts!
 fn nativeFromJson(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     if (args.len != 1 or !table_mod.isArray(args[0]) or args[0].asObj().dtype != .u8) return error.Type;
     const dense = try array_mod.ensureDense(vm.heap, @constCast(args[0].asObj()));
     defer vm.heap.releaseHeader(&dense.header);
 
-    const json_min = @import("json_min.zig");
-    var arena = std.heap.ArenaAllocator.init(vm.allocator);
-    defer arena.deinit();
-    const parsed = try json_min.parseLeaky(arena.allocator(), dense.payloadConst(.u8));
-    return jsonToKiwi(vm, parsed);
+    // Failed documents must not permanently intern their keys.
+    const symbols = vm.symbols;
+    const mark = symbols.names.items.len;
+    errdefer while (symbols.names.items.len > mark) {
+        const name = symbols.names.pop().?;
+        _ = symbols.map.remove(name);
+        symbols.allocator.free(name);
+    };
+    return try decodeJson(vm, dense.payloadConst(.u8));
 }
 
-noinline fn jsonToKiwi(vm: *Vm, jv: @import("json_min.zig").Value) KError!Value {
+const JsonFrame = struct {
+    object: bool,
+    values: usize,
+    keys: usize,
+    seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
+
+    noinline fn checkKey(self: *JsonFrame, a: std.mem.Allocator, keys: []const u32, id: u32) KError!void {
+        // Keep small records allocation-free without quadratic work on wide objects.
+        if (keys.len < 12) {
+            for (keys) |key| if (key == id) return error.Parse;
+            return;
+        }
+        if (keys.len == 12) {
+            for (keys) |key| try self.seen.put(a, key, {});
+        }
+        try self.seen.put(a, id, {});
+        if (self.seen.count() == keys.len) return error.Parse;
+    }
+
+    noinline fn finish(f: *JsonFrame, heap: *Heap, items: []const Value, keys: []const u32) KError!Value {
+        const list = try table_mod.packAtoms(heap, items) orelse try array_mod.fromSlice(heap, .val, items);
+        if (!f.object) return list;
+        defer heap.release(list);
+        const names = try array_mod.fromSlice(heap, .sym, keys);
+        defer heap.release(names);
+        const dict = try heap.allocDict(names, list);
+        return Value.obj(&dict.header);
+    }
+};
+
+fn decodeJson(vm: *Vm, input: []const u8) KError!Value {
+    const a = vm.allocator;
     const heap = vm.heap;
-    return switch (jv) {
-        .null => Value.nil(),
-        .bool => |b| Value.fromBool(b),
-        .integer => |i| heap.intValue(i),
-        .float => |f| Value.float(f),
-        .string => |s| array_mod.fromSlice(heap, .u8, s),
-        .array => |arr| blk: {
-            const out = try array_mod.initDense(heap, .val, arr.len);
-            errdefer heap.release(out);
-            const slots = @as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.val);
-            @memset(slots, Value.nil());
-            for (arr, 0..) |it, i| slots[i] = try jsonToKiwi(vm, it);
-            break :blk table_mod.tightenList(heap, out);
-        },
-        .object => |obj| blk: {
-            const n = obj.fields.len;
-            const keys = try array_mod.initDense(heap, .sym, n);
-            errdefer heap.release(keys);
-            const vals = try array_mod.initDense(heap, .val, n);
-            errdefer heap.release(vals);
-            const kslots = @as(*DenseHeader, @fieldParentPtr("header", keys.asObj())).payloadMut(.sym);
-            const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals.asObj())).payloadMut(.val);
-            @memset(vslots, Value.nil());
-            for (obj.fields, 0..) |entry, i| {
-                kslots[i] = try vm.symbols.intern(entry.key);
-                vslots[i] = try jsonToKiwi(vm, entry.val);
+    var scanner = std.json.Scanner.initCompleteInput(a, input);
+    defer scanner.deinit();
+    // Open containers share scratch space. Each value on the stack owns one reference.
+    var frames: std.ArrayList(JsonFrame) = .empty;
+    defer {
+        for (frames.items) |*f| f.seen.deinit(a);
+        frames.deinit(a);
+    }
+    var keys: std.ArrayList(u32) = .empty;
+    defer keys.deinit(a);
+    var values: std.ArrayList(Value) = .empty;
+    defer {
+        for (values.items) |v| heap.release(v);
+        values.deinit(a);
+    }
+
+    // Complete input lets us borrow numbers and unescaped strings. Reuse
+    // one buffer for the fragments the scanner emits around escapes.
+    var text: std.ArrayList(u8) = .empty;
+    defer text.deinit(a);
+    while (true) {
+        var token = scanner.next() catch |err|
+            return if (err == error.OutOfMemory) error.OutOfMemory else error.Parse;
+        defer if (token == .string) text.clearRetainingCapacity();
+        switch (token) {
+            .partial_string => |s| {
+                try appendJsonText(a, &text, s);
+                continue;
+            },
+            inline .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => |bytes| {
+                try appendJsonText(a, &text, &bytes);
+                continue;
+            },
+            .string => |s| if (text.items.len != 0) {
+                try appendJsonText(a, &text, s);
+                token = .{ .string = text.items };
+            },
+            .end_of_document => return values.pop() orelse error.Parse,
+            .array_end, .object_end => {
+                var f = frames.pop().?;
+                defer f.seen.deinit(a);
+                const items = values.items[f.values..];
+                const result = try f.finish(heap, items, keys.items[f.keys..]);
+                for (items) |v| heap.release(v);
+                values.shrinkRetainingCapacity(f.values);
+                keys.shrinkRetainingCapacity(f.keys);
+                values.appendAssumeCapacity(result);
+                continue;
+            },
+            else => {},
+        }
+        if (frames.items.len > 256) return error.Parse;
+        if (frames.items.len != 0) {
+            const f = &frames.items[frames.items.len - 1];
+            if (f.object and keys.items.len - f.keys == values.items.len - f.values) {
+                if (token != .string) return error.Parse;
+                const id = try vm.symbols.intern(token.string);
+                try f.checkKey(a, keys.items[f.keys..], id);
+                try keys.append(a, id);
+                continue;
             }
-            const tight_v = try table_mod.tightenList(heap, vals);
-            errdefer heap.release(tight_v);
-            const d = try heap.allocDict(keys, tight_v);
-            heap.release(keys);
-            heap.release(tight_v);
-            break :blk Value.obj(&d.header);
-        },
-    };
+        }
+        // Reserve even for empty containers so closing one cannot fail to push.
+        try values.ensureUnusedCapacity(a, 1);
+        const value = switch (token) {
+            .array_begin, .object_begin => {
+                try frames.append(a, .{ .object = token == .object_begin, .values = values.items.len, .keys = keys.items.len });
+                continue;
+            },
+            .null => Value.nil(),
+            .true, .false => Value.fromBool(token == .true),
+            .string => |str| try array_mod.fromSlice(heap, .u8, str),
+            .number => |s| switch (std.json.Value.parseFromNumberSlice(s)) {
+                .integer => |i| try heap.intValue(i),
+                .float => |f| Value.float(f),
+                .number_string => Value.float(std.fmt.parseFloat(f64, s) catch return error.Parse),
+                else => unreachable,
+            },
+            else => unreachable,
+        };
+        values.appendAssumeCapacity(value);
+    }
+}
+
+noinline fn appendJsonText(a: std.mem.Allocator, text: *std.ArrayList(u8), bytes: []const u8) KError!void {
+    try text.appendSlice(a, bytes);
 }

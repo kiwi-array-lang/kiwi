@@ -100,7 +100,7 @@ const FbTable = struct {
 };
 
 // Runtime zero-dep `dlopen("libzstd")` fast path (same pattern as `blas.zig`), with pure-Zig
-// `std.compress.zstd` fallback on freestanding Wasm targets.
+// `std.compress.zstd` fallback when the library is absent, including on Wasm.
 pub const ZstdCompressFn = *const fn ([*]u8, usize, [*]const u8, usize, c_int) callconv(.c) usize;
 const ZstdDecompressFn = *const fn (*anyopaque, usize, *const anyopaque, usize) callconv(.c) usize;
 const ZstdGetFrameSizeFn = *const fn (*const anyopaque, usize) callconv(.c) u64;
@@ -176,31 +176,48 @@ pub fn zstdCompressAdapter(dst: [*]u8, dst_cap: usize, src: [*]const u8, src_len
 
 fn decompressZstdFallback(alloc: std.mem.Allocator, src: []const u8, known_len: ?usize) KError![]u8 {
     @branchHint(.cold);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    if (known_len) |kl| out.ensureTotalCapacity(kl) catch {};
     var in: std.Io.Reader = .fixed(src);
     var dec: std.compress.zstd.Decompress = .init(&in, &.{}, .{});
-    _ = dec.reader.streamRemaining(&out.writer) catch return error.Parse;
+    if (known_len) |len| {
+        // Zig requests room for a full block even at the short final block.
+        // Leave that room up front to avoid growing by a whole history window.
+        const cap = std.math.add(usize, len, std.compress.zstd.block_size_max) catch return error.OutOfMemory;
+        const buf = try alloc.alloc(u8, cap);
+        errdefer alloc.free(buf);
+        var writer = std.Io.Writer.fixed(buf);
+        const n = dec.reader.streamRemaining(&writer) catch return error.Parse;
+        if (n != len) return error.Parse;
+        return alloc.realloc(buf, len);
+    }
+    var out: std.Io.Writer.Allocating = .init(alloc);
+    errdefer out.deinit();
+    _ = dec.reader.streamRemaining(&out.writer) catch |err| return if (err == error.WriteFailed) error.OutOfMemory else error.Parse;
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
 pub noinline fn decompressZstdKnown(alloc: std.mem.Allocator, src: []const u8, known_len: ?usize) KError![]u8 {
-    if (src.len == 0) return alloc.alloc(u8, 0);
+    if (src.len == 0) return if ((known_len orelse 0) == 0) alloc.alloc(u8, 0) else error.Parse;
     if (comptime builtin.os.tag != .freestanding and builtin.os.tag != .windows) {
-        const syms = loadZstd();
-        const zdec = syms.decompress orelse return error.Unsupported;
+        return decompressZstdWith(alloc, src, known_len, loadZstd());
+    }
+    return decompressZstdFallback(alloc, src, known_len);
+}
+
+fn decompressZstdWith(alloc: std.mem.Allocator, src: []const u8, known_len: ?usize, syms: *const ZstdSyms) KError![]u8 {
+    if (syms.decompress) |zdec| {
         const gfs = syms.get_frame_size.?;
         const is_err = syms.is_error.?;
-        const frame_sz = gfs(src.ptr, src.len);
-        const cap: usize = if (frame_sz < std.math.maxInt(u64) - 2)
-            @intCast(frame_sz)
-        else
-            (known_len orelse return error.Parse);
+        // A container length covers all frames, while getFrameContentSize
+        // only describes the first one.
+        const cap = known_len orelse blk: {
+            const size = gfs(src.ptr, src.len);
+            if (size >= std.math.maxInt(u64) - 1) return decompressZstdFallback(alloc, src, null);
+            break :blk std.math.cast(usize, size) orelse return error.OutOfMemory;
+        };
         const out = try alloc.alloc(u8, cap);
         errdefer alloc.free(out);
         const ret = zdec(out.ptr, cap, src.ptr, src.len);
-        if (is_err(ret) != 0) return error.Parse;
+        if (is_err(ret) != 0 or (known_len != null and ret != known_len.?)) return error.Parse;
         return if (ret == cap) out else try alloc.realloc(out, ret);
     } else {
         return @call(.never_inline, decompressZstdFallback, .{ alloc, src, known_len });
@@ -565,33 +582,7 @@ const BatchRef = struct {
     num_rows: usize,
 };
 
-const DictMap = struct {
-    const Entry = struct { id: i64, syms: []u32 };
-    items: std.ArrayListUnmanaged(Entry) = .empty,
-
-    noinline fn deinit(self: *DictMap, alloc: std.mem.Allocator) void {
-        for (self.items.items) |e| alloc.free(e.syms);
-        self.items.deinit(alloc);
-    }
-
-    noinline fn get(self: *const DictMap, id: i64) ?[]u32 {
-        for (self.items.items) |e| {
-            if (e.id == id) return e.syms;
-        }
-        return null;
-    }
-
-    noinline fn putReplace(self: *DictMap, alloc: std.mem.Allocator, id: i64, syms: []u32) KError!void {
-        for (self.items.items) |*e| {
-            if (e.id == id) {
-                alloc.free(e.syms);
-                e.syms = syms;
-                return;
-            }
-        }
-        try self.items.append(alloc, .{ .id = id, .syms = syms });
-    }
-};
+const DictMap = std.AutoHashMapUnmanaged(i64, []u32);
 
 noinline fn fieldTargetDType(f: IpcField, has_nulls: bool) DType {
     if (f.has_dict) return .sym;
@@ -684,7 +675,9 @@ noinline fn decodeDictBatch(
             syms[base_len + i] = try session.symbols.intern("");
         }
     }
-    try dict_map.putReplace(alloc, dict_id, syms);
+    const entry = try dict_map.getOrPut(alloc, dict_id);
+    if (entry.found_existing) alloc.free(entry.value_ptr.*);
+    entry.value_ptr.* = syms;
 }
 
 noinline fn collectMessageMeta(
@@ -974,7 +967,11 @@ pub noinline fn decodeIpc(session: *Session, bytes: []const u8) KError!Value {
     var fields: std.ArrayListUnmanaged(IpcField) = .empty;
     defer fields.deinit(alloc);
     var dict_map: DictMap = .{};
-    defer dict_map.deinit(alloc);
+    defer {
+        var it = dict_map.valueIterator();
+        while (it.next()) |syms| alloc.free(syms.*);
+        dict_map.deinit(alloc);
+    }
     var batches: std.ArrayListUnmanaged(BatchRef) = .empty;
     defer batches.deinit(alloc);
     var col_has_nulls: std.ArrayListUnmanaged(bool) = .empty;
@@ -1676,4 +1673,26 @@ pub noinline fn encodeIpcStream(session: *Session, val: Value) KError!Value {
     std.mem.writeInt(u32, eos_dst[0..4], 0xFFFFFFFF, .little);
     std.mem.writeInt(u32, eos_dst[4..8], 0, .little);
     return res;
+}
+
+test "Zstandard decode without libzstd handles compressed blocks and checks lengths" {
+    const a = std.testing.allocator;
+    const frame = "\x28\xb5\x2f\xfd\x20\x64\x65\x00\x00\x28\x6b\x69\x77\x69\x20\x01\x00\x8c\xa9\x68\x01";
+    const bytes = try decompressZstdWith(a, frame, 100, &.{});
+    defer a.free(bytes);
+    try std.testing.expectEqual(100, bytes.len);
+    for (0..20) |i| try std.testing.expectEqualStrings("kiwi ", bytes[i * 5 ..][0..5]);
+    try std.testing.expectError(error.Parse, decompressZstdWith(a, frame, 101, &.{}));
+    try std.testing.expectError(error.Parse, decompressZstdWith(a, frame[0..12], 100, &.{}));
+}
+
+test "Zstandard fallback finishes a short second block within a 512 KiB budget" {
+    const frame = "\x28\xb5\x2f\xfd\xa0\xf0\x49\x02\x00\x6c\x00\x00\x28\x6b\x69\x77\x69\x20\x01\x00\xf8\xff\xc8\x8b\x16\x45\x00\x00\x08\x77\x01\x00\xec\xc9\x0e\x84";
+    var acct = accounting.AccountingAllocator.initWithLimit(std.testing.allocator, 512 * 1024);
+    const a = acct.allocator();
+    const bytes = try decompressZstdWith(a, frame, 150000, &.{});
+    defer a.free(bytes);
+    try std.testing.expectEqual(150000, bytes.len);
+    try std.testing.expectEqualStrings("kiwi ", bytes[149995..]);
+    try std.testing.expectEqual(0, acct.stats.oom_reject_count);
 }

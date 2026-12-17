@@ -79,3 +79,16 @@ test "safetensors in-memory and parallel pread file loader with selective projec
     }
     try acct.expectZeroLeaks();
 }
+
+test "safetensors rejects duplicate tensor names even with disjoint offsets" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    const header =
+        \\{"x":{"dtype":"U8","shape":[1],"data_offsets":[0,1]},
+        \\"x":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}
+    ;
+    var blob: [8 + header.len + 2]u8 = @splat(0);
+    std.mem.writeInt(u64, blob[0..8], header.len, .little);
+    @memcpy(blob[8..][0..header.len], header);
+    try std.testing.expectError(error.Parse, decodeSafetensors(s, &blob, null));
+}

@@ -29,9 +29,10 @@ pub noinline fn putBytes(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator,
 }
 
 pub noinline fn putPlainFloat(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: f64) KError!void {
-    try out.ensureUnusedCapacity(a, 64);
-    const s = std.fmt.bufPrint(out.unusedCapacitySlice(), "{d}", .{v}) catch unreachable;
-    out.items.len += s.len;
+    // JSON and CSV also use plain decimal for subnormals and very large values.
+    var buf: [std.fmt.float.bufferSize(.decimal, f64)]u8 = undefined;
+    const digits = std.fmt.float.render(&buf, v, .{ .mode = .decimal }) catch unreachable;
+    try out.appendSlice(a, digits);
 }
 
 /// Formats `val` in canonical K / Growler syntax (no trailing newline).
