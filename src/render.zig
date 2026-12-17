@@ -28,8 +28,14 @@ pub noinline fn putBytes(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator,
     try out.appendSlice(a, b);
 }
 
+pub noinline fn putPlainFloat(out: *std.ArrayListUnmanaged(u8), a: std.mem.Allocator, v: f64) KError!void {
+    try out.ensureUnusedCapacity(a, 64);
+    const s = std.fmt.bufPrint(out.unusedCapacitySlice(), "{d}", .{v}) catch unreachable;
+    out.items.len += s.len;
+}
+
 /// Formats `val` in canonical K / Growler syntax (no trailing newline).
-pub fn formatValue(
+pub noinline fn formatValue(
     allocator: std.mem.Allocator,
     heap: *Heap,
     symbols: *const SymbolTable,
@@ -41,14 +47,14 @@ pub fn formatValue(
     return out.toOwnedSlice(allocator);
 }
 
-pub fn appendLine(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), heap: *Heap, symbols: *const SymbolTable, val: Value) KError!void {
+pub noinline fn appendLine(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), heap: *Heap, symbols: *const SymbolTable, val: Value) KError!void {
     const start = out.items.len;
     errdefer out.items.len = start;
     try writeValue(allocator, out, heap, symbols, val, false);
     try putByte(out, allocator, '\n');
 }
 
-fn writeValue(
+noinline fn writeValue(
     allocator: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
     heap: *Heap,
@@ -66,9 +72,9 @@ fn writeValue(
         .char => {
             const c = val.asChar();
             if (c >= 0x80) {
-                var buf: [4]u8 = undefined;
-                const s = std.fmt.bufPrint(&buf, "0x{x:0>2}", .{c}) catch unreachable;
-                try putBytes(out, allocator, s);
+                const hex = "0123456789abcdef";
+                const s = [4]u8{ '0', 'x', hex[c >> 4], hex[c & 15] };
+                try putBytes(out, allocator, &s);
             } else {
                 try putByte(out, allocator, '"');
                 try writeEscapedByte(allocator, out, c);
@@ -100,7 +106,7 @@ fn writeValue(
     }
 }
 
-fn writeInt(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: i64) KError!void {
+noinline fn writeInt(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: i64) KError!void {
     if (v == value_mod.int_null) {
         try putBytes(out, allocator, "0N");
         return;
@@ -116,7 +122,7 @@ fn writeInt(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: i
     try putDecimal(out, allocator, v);
 }
 
-fn writeFloat(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: f64, ensure_dot: bool) KError!void {
+noinline fn writeFloat(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: f64, ensure_dot: bool) KError!void {
     if (std.math.isNan(v)) {
         try putBytes(out, allocator, "0n");
         return;
@@ -138,19 +144,21 @@ fn writeFloat(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v:
         }
         return;
     }
-    var buf: [64]u8 = undefined;
+    const start = out.items.len;
     const abs_v = @abs(v);
-    const s = if (abs_v >= 1e16 or (abs_v > 0 and abs_v < 1e-3))
-        std.fmt.bufPrint(&buf, "{e}", .{v}) catch unreachable
-    else
-        std.fmt.bufPrint(&buf, "{d}", .{v}) catch unreachable;
-    try putBytes(out, allocator, s);
-    if (ensure_dot and std.mem.indexOfAny(u8, s, ".eE") == null) {
+    if (abs_v >= 1e16 or (abs_v > 0 and abs_v < 1e-3)) {
+        var buf: [64]u8 = undefined;
+        const s = std.fmt.bufPrint(&buf, "{e}", .{v}) catch unreachable;
+        try putBytes(out, allocator, s);
+    } else {
+        try putPlainFloat(out, allocator, v);
+    }
+    if (ensure_dot and std.mem.indexOfAny(u8, out.items[start..], ".eE") == null) {
         try putBytes(out, allocator, ".0");
     }
 }
 
-fn writeEscapedByte(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), b: u8) KError!void {
+noinline fn writeEscapedByte(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), b: u8) KError!void {
     switch (b) {
         '\\' => try putBytes(out, allocator, "\\\\"),
         '"' => try putBytes(out, allocator, "\\\""),
@@ -162,15 +170,15 @@ fn writeEscapedByte(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u
             if (b >= 0x20 and b <= 0x7e) {
                 try putByte(out, allocator, b);
             } else {
-                var buf: [4]u8 = undefined;
-                const s = std.fmt.bufPrint(&buf, "\\x{x:0>2}", .{b}) catch unreachable;
-                try putBytes(out, allocator, s);
+                const hex = "0123456789abcdef";
+                const s = [4]u8{ '\\', 'x', hex[b >> 4], hex[b & 15] };
+                try putBytes(out, allocator, &s);
             }
         },
     }
 }
 
-fn writeSym(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), name: []const u8) KError!void {
+noinline fn writeSym(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), name: []const u8) KError!void {
     try putByte(out, allocator, '`');
     if (name.len == 0) return;
     var needs_quote = false;
@@ -190,7 +198,7 @@ fn writeSym(allocator: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), name
     }
 }
 
-fn writeArray(
+noinline fn writeArray(
     allocator: std.mem.Allocator,
     out: *std.ArrayListUnmanaged(u8),
     heap: *Heap,
@@ -429,24 +437,6 @@ fn writeClosure(
             try putByte(out, allocator, ']');
         },
         .native => try putBytes(out, allocator, "{native}"),
-    }
-}
-
-fn writeFlatElem(
-    allocator: std.mem.Allocator,
-    out: *std.ArrayListUnmanaged(u8),
-    heap: *Heap,
-    symbols: *const SymbolTable,
-    dt: heap_mod.DType,
-    elem: Value,
-) KError!void {
-    switch (dt) {
-        .i8, .i16, .i32, .i64 => try writeInt(allocator, out, elem.asInt()),
-        .f16, .bf16, .f32, .f64 => try writeFloat(allocator, out, elem.asFloat(), false),
-        .bit => try putByte(out, allocator, if (elem.asBool()) '1' else '0'),
-        .u8 => try writeEscapedByte(allocator, out, elem.asChar()),
-        .sym => try writeSym(allocator, out, symbols.nameOf(elem.asSym())),
-        .val => try writeValue(allocator, out, heap, symbols, elem, true),
     }
 }
 

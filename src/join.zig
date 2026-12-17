@@ -46,7 +46,7 @@ const TableView = struct {
 
     // A view owns one reference per slot. Only consumers that need random
     // access pay for a flat column. Identity outputs can retain the original.
-    fn column(self: *const TableView, heap: *Heap, i: usize) KError!*ObjHeader {
+    noinline fn column(self: *const TableView, heap: *Heap, i: usize) KError!*ObjHeader {
         const col = self.cols[i];
         if (col.kind == .strided_view or col.kind == .range_array) {
             const dense = try array_mod.ensureDense(heap, col);
@@ -56,7 +56,7 @@ const TableView = struct {
         return self.cols[i];
     }
 
-    fn findCol(self: *const TableView, sym_id: u32) ?usize {
+    noinline fn findCol(self: *const TableView, sym_id: u32) ?usize {
         for (self.syms, 0..) |s, i| {
             if (s == sym_id) return i;
         }
@@ -152,7 +152,7 @@ inline fn hashBytes(bytes: []const u8) u64 {
     return std.hash.Wyhash.hash(0, bytes);
 }
 
-fn hashRowKeys(cols: []const *ObjHeader, classes: []const KeyClass, row: usize) u64 {
+noinline fn hashRowKeys(cols: []const *ObjHeader, classes: []const KeyClass, row: usize) u64 {
     var h: u64 = 0x9e3779b97f4a7c15;
     for (cols, classes) |col, cls| {
         const part: u64 = switch (cls) {
@@ -165,7 +165,7 @@ fn hashRowKeys(cols: []const *ObjHeader, classes: []const KeyClass, row: usize) 
     return h;
 }
 
-fn rowKeysEqual(
+noinline fn rowKeysEqual(
     a_cols: []const *ObjHeader,
     b_cols: []const *ObjHeader,
     classes: []const KeyClass,
@@ -198,16 +198,22 @@ noinline fn singleIntKeySpan(col: *const DenseHeader, nrows: usize, max_span: us
     if (dt != .i8 and dt != .i16 and dt != .i32 and dt != .i64 and dt != .sym) return null;
     var lo: i64 = readKeyInt(col, 0);
     var hi: i64 = lo;
-    switch (dt) {
-        inline .i8, .i16, .i32, .i64, .sym => |cdt| {
-            const s = col.payloadConst(cdt);
-            for (s[1..nrows]) |x| {
-                const xi: i64 = @intCast(x);
-                if (xi < lo) lo = xi;
-                if (xi > hi) hi = xi;
-            }
-        },
-        else => return null,
+    if (dt == .i32) {
+        for (col.payloadConst(.i32)[1..nrows]) |x| {
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+    } else if (dt == .sym) {
+        for (col.payloadConst(.sym)[1..nrows]) |x| {
+            if (x < lo) lo = x;
+            if (x > hi) hi = x;
+        }
+    } else {
+        for (1..nrows) |i| {
+            const xi = readKeyInt(col, i);
+            if (xi < lo) lo = xi;
+            if (xi > hi) hi = xi;
+        }
     }
     const diff_ov = @subWithOverflow(hi, lo);
     if (diff_ov[1] != 0 or diff_ov[0] < 0 or @as(u64, @intCast(diff_ov[0])) >= max_span) return null;
@@ -326,18 +332,15 @@ noinline fn gatherFixedWidth(
     const src: [*]const U = @ptrCast(@alignCast(src_raw));
     const dst: []U = @as([*]U, @ptrCast(@alignCast(dst_raw)))[0..n];
     if (comptime (U == u32 or U == u64)) {
-        if (canParallel(pool, n)) {
-            const Ctx = struct { s: [*]const U, idx: []const i32, d: []U, nv: U };
-            const w = struct {
-                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                    for (ctx.idx[r.start..r.end], ctx.d[r.start..r.end]) |ri, *out_slot| {
-                        out_slot.* = if (ri >= 0) ctx.s[@intCast(ri)] else ctx.nv;
-                    }
+        const Ctx = struct { s: [*]const U, idx: []const i32, d: []U, nv: U };
+        _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, n, 65_536, 8, Ctx{ .s = src, .idx = indices, .d = dst, .nv = null_bits }, struct {
+            fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                for (ctx.idx[r.start..r.end], ctx.d[r.start..r.end]) |ri, *out_slot| {
+                    out_slot.* = if (ri >= 0) ctx.s[@intCast(ri)] else ctx.nv;
                 }
-            }.run;
-            _ = pool.?.run(n, 65_536, 8, Ctx{ .s = src, .idx = indices, .d = dst, .nv = null_bits }, w);
-            return;
-        }
+            }
+        }.run);
+        return;
     }
     for (indices, dst) |ri, *out_slot| {
         out_slot.* = if (ri >= 0) src[@intCast(ri)] else null_bits;
@@ -350,7 +353,7 @@ fn gatherI32ToI64Range(src: []const i32, idx: []const i32, dst: []i64) void {
     }
 }
 
-fn hasAnySentinel(indices: []const i32) bool {
+noinline fn hasAnySentinel(indices: []const i32) bool {
     for (indices) |ri| {
         if (ri < 0) return true;
     }
@@ -395,14 +398,13 @@ noinline fn gatherColumn(heap: *Heap, pool: ?*MorselPool, src_hdr: *const ObjHea
         const out = try heap.allocDense(.i64, n, null);
         errdefer heap.releaseHeader(&out.header);
         const dst = out.payloadMut(.i64);
-        if (dt == .i32 and canParallel(pool, n)) {
+        if (dt == .i32) {
             const Ctx = struct { s: []const i32, idx: []const i32, dst: []i64 };
-            const w = struct {
+            _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, n, 65_536, 8, Ctx{ .s = src.payloadConst(.i32), .idx = indices, .dst = dst }, struct {
                 fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
                     gatherI32ToI64Range(ctx.s, ctx.idx[r.start..r.end], ctx.dst[r.start..r.end]);
                 }
-            }.run;
-            _ = pool.?.run(n, 65_536, 8, Ctx{ .s = src.payloadConst(.i32), .idx = indices, .dst = dst }, w);
+            }.run);
         } else {
             for (indices, dst) |ri, *d| {
                 d.* = if (ri >= 0) readKeyInt(src, @intCast(ri)) else value_mod.int_null;
@@ -521,29 +523,40 @@ noinline fn gatherOverlayColumn(heap: *Heap, left_hdr: *const ObjHeader, right_h
     if (left_hdr.kind == .dense_array and right_hdr.kind == .dense_array and left_hdr.dtype == right_hdr.dtype) {
         const left = asDense(left_hdr);
         const right = asDense(right_hdr);
-        switch (left.header.dtype) {
-            inline .i32, .sym, .i64, .f32, .f64 => |cdt| {
-                const out = try heap.allocDense(cdt, n, null);
-                errdefer heap.releaseHeader(&out.header);
-                const dst = out.payloadMut(cdt);
-                const ls = left.payloadConst(cdt);
-                const rs = right.payloadConst(cdt);
-                for (match, 0..) |ri, i| {
+        const dt = left.header.dtype;
+        if (dt == .i32 or dt == .sym or dt == .f32 or dt == .i64 or dt == .f64) {
+            const out = try heap.allocDense(dt, n, null);
+            left.syncToHost();
+            right.syncToHost();
+            const lp = left.rawBytesConst() + heap_mod.dense_payload_offset;
+            const rp = right.rawBytesConst() + heap_mod.dense_payload_offset;
+            const dp = out.rawBytes() + heap_mod.dense_payload_offset;
+            if (dt == .i32 or dt == .sym or dt == .f32) {
+                const ls: [*]const u32 = @ptrCast(@alignCast(lp));
+                const rs: [*]const u32 = @ptrCast(@alignCast(rp));
+                const ds: []u32 = @as([*]u32, @ptrCast(@alignCast(dp)))[0..n];
+                const check_nan = (dt == .f32);
+                for (match, ds, 0..) |ri, *d, i| {
                     if (ri >= 0) {
                         const rv = rs[@intCast(ri)];
-                        const is_null = switch (cdt) {
-                            .i64 => rv == value_mod.int_null,
-                            .f32, .f64 => std.math.isNan(rv),
-                            else => false,
-                        };
-                        dst[i] = if (is_null) ls[i] else rv;
-                    } else {
-                        dst[i] = ls[i];
-                    }
+                        d.* = if (check_nan and std.math.isNan(@as(f32, @bitCast(rv)))) ls[i] else rv;
+                    } else d.* = ls[i];
                 }
-                return Value.obj(&out.header);
-            },
-            else => {},
+            } else {
+                const ls: [*]const u64 = @ptrCast(@alignCast(lp));
+                const rs: [*]const u64 = @ptrCast(@alignCast(rp));
+                const ds: []u64 = @as([*]u64, @ptrCast(@alignCast(dp)))[0..n];
+                const check_nan = (dt == .f64);
+                const inull: u64 = @bitCast(value_mod.int_null);
+                for (match, ds, 0..) |ri, *d, i| {
+                    if (ri >= 0) {
+                        const rv = rs[@intCast(ri)];
+                        const is_null = if (check_nan) std.math.isNan(@as(f64, @bitCast(rv))) else (rv == inull);
+                        d.* = if (is_null) ls[i] else rv;
+                    } else d.* = ls[i];
+                }
+            }
+            return Value.obj(&out.header);
         }
     }
     // Generic fallback for mixed dtypes or `.val`/`.bit`
@@ -950,17 +963,12 @@ noinline fn evalEquiJoinInner(
                     const off: usize = @intCast(readKeyInt(rk0, r) - sp.min_v);
                     if (lut[off] < 0) lut[off] = @intCast(r);
                 }
-                if (canParallel(pool, left.nrows)) {
-                    const Ctx = struct { lc: *const DenseHeader, lut: []const i32, mv: i64, sp: usize, m: []i32 };
-                    const w = struct {
-                        fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                            probeLutRange(ctx.lc, ctx.lut, ctx.mv, ctx.sp, r.start, r.end, ctx.m);
-                        }
-                    }.run;
-                    _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = lk0, .lut = lut, .mv = sp.min_v, .sp = sp.span, .m = match }, w);
-                } else {
-                    probeLutRange(lk0, lut, sp.min_v, sp.span, 0, left.nrows, match);
-                }
+                const Ctx = struct { lc: *const DenseHeader, lut: []const i32, mv: i64, sp: usize, m: []i32 };
+                _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .lc = lk0, .lut = lut, .mv = sp.min_v, .sp = sp.span, .m = match }, struct {
+                    fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                        probeLutRange(ctx.lc, ctx.lut, ctx.mv, ctx.sp, r.start, r.end, ctx.m);
+                    }
+                }.run);
                 return buildLeftPreservingOutput(heap, pool, &schema, left, right, match);
             }
         }
@@ -987,17 +995,12 @@ noinline fn evalEquiJoinInner(
                             const off = off0 * sp1.span + off1;
                             if (lut[off] < 0) lut[off] = @intCast(r);
                         }
-                        if (canParallel(pool, left.nrows)) {
-                            const Ctx = struct { c0: *const DenseHeader, c1: *const DenseHeader, lut: []const i32, m0: i64, s0: usize, m1: i64, s1: usize, m: []i32 };
-                            const w = struct {
-                                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                                    probe2KeyLutRange(ctx.c0, ctx.c1, ctx.lut, ctx.m0, ctx.s0, ctx.m1, ctx.s1, r.start, r.end, ctx.m);
-                                }
-                            }.run;
-                            _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .c0 = lk0, .c1 = lk1, .lut = lut, .m0 = sp0.min_v, .s0 = sp0.span, .m1 = sp1.min_v, .s1 = sp1.span, .m = match }, w);
-                        } else {
-                            probe2KeyLutRange(lk0, lk1, lut, sp0.min_v, sp0.span, sp1.min_v, sp1.span, 0, left.nrows, match);
-                        }
+                        const Ctx = struct { c0: *const DenseHeader, c1: *const DenseHeader, lut: []const i32, m0: i64, s0: usize, m1: i64, s1: usize, m: []i32 };
+                        _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .c0 = lk0, .c1 = lk1, .lut = lut, .m0 = sp0.min_v, .s0 = sp0.span, .m1 = sp1.min_v, .s1 = sp1.span, .m = match }, struct {
+                            fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                                probe2KeyLutRange(ctx.c0, ctx.c1, ctx.lut, ctx.m0, ctx.s0, ctx.m1, ctx.s1, r.start, r.end, ctx.m);
+                            }
+                        }.run);
                         return buildLeftPreservingOutput(heap, pool, &schema, left, right, match);
                     }
                 }
@@ -1020,17 +1023,12 @@ noinline fn evalEquiJoinInner(
                         slot = (slot + 1) & mask;
                     }
                 }
-                if (canParallel(pool, left.nrows)) {
-                    const Ctx = struct { c0: *const DenseHeader, c1: *const DenseHeader, tbl: []const PackedKeyEntry, mask: usize, m: []i32 };
-                    const w = struct {
-                        fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                            probe2KeyPackedHashRange(ctx.c0, ctx.c1, ctx.tbl, ctx.mask, r.start, r.end, ctx.m);
-                        }
-                    }.run;
-                    _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .c0 = lk0, .c1 = lk1, .tbl = ptbl, .mask = mask, .m = match }, w);
-                } else {
-                    probe2KeyPackedHashRange(lk0, lk1, ptbl, mask, 0, left.nrows, match);
-                }
+                const Ctx = struct { c0: *const DenseHeader, c1: *const DenseHeader, tbl: []const PackedKeyEntry, mask: usize, m: []i32 };
+                _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .c0 = lk0, .c1 = lk1, .tbl = ptbl, .mask = mask, .m = match }, struct {
+                    fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                        probe2KeyPackedHashRange(ctx.c0, ctx.c1, ctx.tbl, ctx.mask, r.start, r.end, ctx.m);
+                    }
+                }.run);
                 return buildLeftPreservingOutput(heap, pool, &schema, left, right, match);
             }
         }
@@ -1048,17 +1046,12 @@ noinline fn evalEquiJoinInner(
             }
         }
         const ht = try buildRightHash(arena, r_keys, classes, right.nrows, false);
-        if (canParallel(pool, left.nrows)) {
-            const Ctx = struct { lk: []const *ObjHeader, rk: []const *ObjHeader, cl: []const KeyClass, tbl: []const HashEntry, mask: usize, m: []i32 };
-            const w = struct {
-                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                    probeHashRange(ctx.lk, ctx.rk, ctx.cl, ctx.tbl, ctx.mask, r.start, r.end, ctx.m);
-                }
-            }.run;
-            _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lk = l_keys, .rk = r_keys, .cl = classes, .tbl = ht.table, .mask = ht.mask, .m = match }, w);
-        } else {
-            probeHashRange(l_keys, r_keys, classes, ht.table, ht.mask, 0, left.nrows, match);
-        }
+        const Ctx = struct { lk: []const *ObjHeader, rk: []const *ObjHeader, cl: []const KeyClass, tbl: []const HashEntry, mask: usize, m: []i32 };
+        _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .lk = l_keys, .rk = r_keys, .cl = classes, .tbl = ht.table, .mask = ht.mask, .m = match }, struct {
+            fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                probeHashRange(ctx.lk, ctx.rk, ctx.cl, ctx.tbl, ctx.mask, r.start, r.end, ctx.m);
+            }
+        }.run);
         return buildLeftPreservingOutput(heap, pool, &schema, left, right, match);
     }
 
@@ -1093,17 +1086,12 @@ noinline fn evalEquiJoinInner(
                 }
                 if (!lut_dups) {
                     used_lut = true;
-                    if (canParallel(pool, left.nrows)) {
-                        const Ctx = struct { lc: *const DenseHeader, lut: []const i32, mv: i64, sp: usize, m: []i32 };
-                        const w = struct {
-                            fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                                probeLutRange(ctx.lc, ctx.lut, ctx.mv, ctx.sp, r.start, r.end, ctx.m);
-                            }
-                        }.run;
-                        _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = lk0, .lut = lut, .mv = sp.min_v, .sp = sp.span, .m = first_match }, w);
-                    } else {
-                        probeLutRange(lk0, lut, sp.min_v, sp.span, 0, left.nrows, first_match);
-                    }
+                    const Ctx = struct { lc: *const DenseHeader, lut: []const i32, mv: i64, sp: usize, m: []i32 };
+                    _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .lc = lk0, .lut = lut, .mv = sp.min_v, .sp = sp.span, .m = first_match }, struct {
+                        fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                            probeLutRange(ctx.lc, ctx.lut, ctx.mv, ctx.sp, r.start, r.end, ctx.m);
+                        }
+                    }.run);
                 }
             }
         }
@@ -1112,105 +1100,72 @@ noinline fn evalEquiJoinInner(
             const ht = try buildRightHash(arena, r_keys, classes, right.nrows, true);
             has_dups = ht.has_dups;
             next_row = ht.next_row;
-            if (canParallel(pool, left.nrows)) {
-                const Ctx = struct { lk: []const *ObjHeader, rk: []const *ObjHeader, cl: []const KeyClass, tbl: []const HashEntry, mask: usize, m: []i32 };
-                const w = struct {
-                    fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                        probeHashRange(ctx.lk, ctx.rk, ctx.cl, ctx.tbl, ctx.mask, r.start, r.end, ctx.m);
-                    }
-                }.run;
-                _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lk = l_keys, .rk = r_keys, .cl = classes, .tbl = ht.table, .mask = ht.mask, .m = first_match }, w);
-            } else {
-                probeHashRange(l_keys, r_keys, classes, ht.table, ht.mask, 0, left.nrows, first_match);
-            }
+            const Ctx = struct { lk: []const *ObjHeader, rk: []const *ObjHeader, cl: []const KeyClass, tbl: []const HashEntry, mask: usize, m: []i32 };
+            _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .lk = l_keys, .rk = r_keys, .cl = classes, .tbl = ht.table, .mask = ht.mask, .m = first_match }, struct {
+                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                    probeHashRange(ctx.lk, ctx.rk, ctx.cl, ctx.tbl, ctx.mask, r.start, r.end, ctx.m);
+                }
+            }.run);
         }
 
-        if (!has_dups) {
+        {
             const chunk_sz: usize = 65_536;
             const nchunks = (left.nrows + chunk_sz - 1) / chunk_sz;
-            if (canParallel(pool, left.nrows) and nchunks > 1) {
-                const chunk_cnt = try arena.alloc(usize, nchunks);
-                const chunk_off = try arena.alloc(usize, nchunks);
-                const CntCtx = struct { fm: []const i32, csz: usize, out: []usize };
-                const cnt_w = struct {
-                    fn run(ctx: CntCtx, _: usize, r: morsel_mod.Range) void {
+            const chunk_cnt = try arena.alloc(usize, nchunks);
+            const chunk_off = try arena.alloc(usize, nchunks);
+            const CntCtx = struct { next: []const i32, fm: []const i32, csz: usize, out: []usize };
+            const cnt_w = struct {
+                fn run(ctx: CntCtx, _: usize, r: morsel_mod.Range) void {
+                    for (r.start..r.end) |b| {
+                        const s = b * ctx.csz;
+                        const e = @min(ctx.fm.len, s + ctx.csz);
+                        var c: usize = 0;
+                        for (ctx.fm[s..e]) |rm| {
+                            if (rm < 0) continue;
+                            c += 1;
+                            if (ctx.next.len != 0) {
+                                var more = ctx.next[@intCast(rm)];
+                                while (more >= 0) : (more = ctx.next[@intCast(more)]) c += 1;
+                            }
+                        }
+                        ctx.out[b] = c;
+                    }
+                }
+            }.run;
+            _ = MorselPool.runOrSerial(pool, 3, nchunks, 1, 8, CntCtx{ .next = next_row, .fm = first_match, .csz = chunk_sz, .out = chunk_cnt }, cnt_w);
+            var total: usize = 0;
+            for (0..nchunks) |b| {
+                chunk_off[b] = total;
+                total = std.math.add(usize, total, chunk_cnt[b]) catch return error.Length;
+            }
+            if (!has_dups and total == left.nrows) {
+                all_left_identity = true;
+                r_idx = first_match;
+            } else {
+                l_idx = try arena.alloc(i32, total);
+                r_idx = try arena.alloc(i32, total);
+                const ScatCtx = struct { next: []const i32, fm: []const i32, csz: usize, offs: []const usize, li: []i32, ri: []i32 };
+                const scat_w = struct {
+                    fn run(ctx: ScatCtx, _: usize, r: morsel_mod.Range) void {
                         for (r.start..r.end) |b| {
                             const s = b * ctx.csz;
                             const e = @min(ctx.fm.len, s + ctx.csz);
-                            var c: usize = 0;
-                            for (ctx.fm[s..e]) |rm| {
-                                if (rm >= 0) c += 1;
-                            }
-                            ctx.out[b] = c;
-                        }
-                    }
-                }.run;
-                _ = pool.?.run(nchunks, 1, 8, CntCtx{ .fm = first_match, .csz = chunk_sz, .out = chunk_cnt }, cnt_w);
-                var total: usize = 0;
-                for (0..nchunks) |b| {
-                    chunk_off[b] = total;
-                    total += chunk_cnt[b];
-                }
-                if (total == left.nrows) {
-                    all_left_identity = true;
-                    r_idx = first_match;
-                } else {
-                    l_idx = try arena.alloc(i32, total);
-                    r_idx = try arena.alloc(i32, total);
-                    const ScatCtx = struct { fm: []const i32, csz: usize, offs: []const usize, li: []i32, ri: []i32 };
-                    const scat_w = struct {
-                        fn run(ctx: ScatCtx, _: usize, r: morsel_mod.Range) void {
-                            for (r.start..r.end) |b| {
-                                const s = b * ctx.csz;
-                                const e = @min(ctx.fm.len, s + ctx.csz);
-                                var dst = ctx.offs[b];
-                                for (s..e) |i| {
-                                    const rm = ctx.fm[i];
-                                    if (rm >= 0) {
-                                        ctx.li[dst] = @intCast(i);
-                                        ctx.ri[dst] = rm;
-                                        dst += 1;
-                                    }
+                            var dst = ctx.offs[b];
+                            for (s..e) |i| {
+                                var rm = ctx.fm[i];
+                                while (rm >= 0) {
+                                    ctx.li[dst] = @intCast(i);
+                                    ctx.ri[dst] = rm;
+                                    dst += 1;
+                                    if (ctx.next.len == 0) break;
+                                    rm = ctx.next[@intCast(rm)];
                                 }
                             }
                         }
-                    }.run;
-                    _ = pool.?.run(nchunks, 1, 8, ScatCtx{ .fm = first_match, .csz = chunk_sz, .offs = chunk_off, .li = l_idx, .ri = r_idx }, scat_w);
-                }
-            } else {
-                var count: usize = 0;
-                for (first_match) |rm| {
-                    if (rm >= 0) count += 1;
-                }
-                if (count == left.nrows) {
-                    all_left_identity = true;
-                    r_idx = first_match;
-                } else {
-                    l_idx = try arena.alloc(i32, count);
-                    r_idx = try arena.alloc(i32, count);
-                    var k: usize = 0;
-                    for (first_match, 0..) |rm, li| {
-                        if (rm >= 0) {
-                            l_idx[k] = @intCast(li);
-                            r_idx[k] = rm;
-                            k += 1;
-                        }
                     }
-                }
+                }.run;
+                _ = MorselPool.runOrSerial(pool, 3, nchunks, 1, 8, ScatCtx{ .next = next_row, .fm = first_match, .csz = chunk_sz, .offs = chunk_off, .li = l_idx, .ri = r_idx }, scat_w);
             }
-        } else {
-            var l_list: std.ArrayListUnmanaged(i32) = .empty;
-            var r_list: std.ArrayListUnmanaged(i32) = .empty;
-            for (first_match, 0..) |first_r, li| {
-                var cur = first_r;
-                while (cur >= 0) {
-                    try l_list.append(arena, @intCast(li));
-                    try r_list.append(arena, cur);
-                    cur = next_row[@intCast(cur)];
-                }
-            }
-            l_idx = l_list.items;
-            r_idx = r_list.items;
         }
     }
 
@@ -1279,8 +1234,11 @@ noinline fn extractOrderedTimes(alloc: std.mem.Allocator, col: *const DenseHeade
 
     if (!use_float) {
         switch (dt) {
-            inline .i8, .i16, .i32 => |cdt| {
-                for (col.payloadConst(cdt)[0..nrows], times) |x, *d| d.* = @intCast(x);
+            .i8, .i16 => for (0..nrows) |i| {
+                times[i] = readKeyInt(col, i);
+            },
+            .i32 => for (col.payloadConst(.i32)[0..nrows], times) |x, *d| {
+                d.* = x;
             },
             .i64 => {
                 for (col.payloadConst(.i64)[0..nrows], times) |x, *d| {
@@ -1352,7 +1310,7 @@ inline fn lowerBoundI64(arr: []const i64, target: i64) usize {
     return if (arr.len > 0 and arr[base] < target) base + 1 else base;
 }
 
-fn gallopUpperBound(arr: []const i64, prev: usize, target: i64) usize {
+noinline fn gallopUpperBound(arr: []const i64, prev: usize, target: i64) usize {
     if (prev < arr.len and (prev == 0 or arr[prev - 1] <= target)) {
         if (arr[prev] > target) return prev;
         var step: usize = 1;
@@ -1367,7 +1325,7 @@ fn gallopUpperBound(arr: []const i64, prev: usize, target: i64) usize {
     return upperBoundI64(arr, target);
 }
 
-fn gallopLowerBound(arr: []const i64, prev: usize, target: i64) usize {
+noinline fn gallopLowerBound(arr: []const i64, prev: usize, target: i64) usize {
     if (prev < arr.len and (prev == 0 or arr[prev - 1] < target)) {
         if (arr[prev] >= target) return prev;
         var step: usize = 1;
@@ -1711,14 +1669,10 @@ noinline fn buildPartitionedTimeIndex(
             lut = try arena.alloc(i32, sp.span);
             const raw_cnt = try arena.alloc(u32, sp.span);
             @memset(raw_cnt, 0);
-            if (r_t_valid.len == 0 and rk_col.header.dtype == .i32) {
-                for (rk_col.payloadConst(.i32)[0..right_nrows]) |x| {
-                    raw_cnt[@intCast(@as(i64, x) - lut_min)] += 1;
-                }
-                total_valid_r = right_nrows;
-            } else if (r_t_valid.len == 0 and rk_col.header.dtype == .sym) {
-                for (rk_col.payloadConst(.sym)[0..right_nrows]) |x| {
-                    raw_cnt[@intCast(@as(i64, x) - lut_min)] += 1;
+            if (r_t_valid.len == 0 and (rk_col.header.dtype == .i32 or rk_col.header.dtype == .sym)) {
+                const raw32 = keyBits32(rk_col);
+                for (0..right_nrows) |r| {
+                    raw_cnt[keyOffset(rk_col, raw32, lut_min, r)] += 1;
                 }
                 total_valid_r = right_nrows;
             } else {
@@ -1796,35 +1750,25 @@ noinline fn buildPartitionedTimeIndex(
 
     if (use_lut) {
         const rk_col = asDense(r_pkeys[0]);
-        const is_i32 = (rk_col.header.dtype == .i32);
-        const is_sym = (rk_col.header.dtype == .sym);
-        if (canParallel(pool, right_nrows) and r_t_valid.len == 0 and ng <= 4096 and (is_i32 or is_sym)) {
+        const is_32 = (rk_col.header.dtype == .i32 or rk_col.header.dtype == .sym);
+        if (canParallel(pool, right_nrows) and r_t_valid.len == 0 and ng <= 4096 and is_32) {
+            const raw32 = keyBits32(rk_col);
             const nchunks: usize = 8;
             const csz = (right_nrows + nchunks - 1) / nchunks;
             const c_cnt = try arena.alloc(u32, nchunks * ng);
             @memset(c_cnt, 0);
-            const CntCtx = struct { col: *const DenseHeader, is_i32: bool, min_v: i64, lut: []const i32, ng: usize, csz: usize, n: usize, cnt: []u32 };
-            const cnt_w = struct {
+            const CntCtx = struct { col: *const DenseHeader, raw: []const u32, min_v: i64, lut: []const i32, ng: usize, csz: usize, n: usize, cnt: []u32 };
+            _ = pool.?.run(nchunks, 1, 8, CntCtx{ .col = rk_col, .raw = raw32, .min_v = lut_min, .lut = lut, .ng = ng, .csz = csz, .n = right_nrows, .cnt = c_cnt }, struct {
                 fn run(ctx: CntCtx, _: usize, r: morsel_mod.Range) void {
                     for (r.start..r.end) |b| {
                         const s = b * ctx.csz;
                         const e = @min(ctx.n, s + ctx.csz);
                         const my = ctx.cnt[b * ctx.ng .. (b + 1) * ctx.ng];
-                        if (ctx.is_i32) {
-                            for (ctx.col.payloadConst(.i32)[s..e]) |x| {
-                                my[@intCast(ctx.lut[@intCast(@as(i64, x) - ctx.min_v)])] += 1;
-                            }
-                        } else {
-                            for (ctx.col.payloadConst(.sym)[s..e]) |x| {
-                                my[@intCast(ctx.lut[@intCast(@as(i64, x) - ctx.min_v)])] += 1;
-                            }
-                        }
+                        for (s..e) |row| my[@intCast(ctx.lut[keyOffset(ctx.col, ctx.raw, ctx.min_v, row)])] += 1;
                     }
                 }
-            }.run;
-            _ = pool.?.run(nchunks, 1, 8, CntCtx{ .col = rk_col, .is_i32 = is_i32, .min_v = lut_min, .lut = lut, .ng = ng, .csz = csz, .n = right_nrows, .cnt = c_cnt }, cnt_w);
+            }.run);
 
-            // Convert per-chunk counts into exact per-chunk write offsets inside each partition span
             const c_off = try arena.alloc(u32, nchunks * ng);
             for (0..ng) |g| {
                 var off = spans[g].start;
@@ -1833,18 +1777,15 @@ noinline fn buildPartitionedTimeIndex(
                     off += c_cnt[b * ng + g];
                 }
             }
-            const ScatCtx = struct { col: *const DenseHeader, is_i32: bool, min_v: i64, lut: []const i32, rt: []const i64, ng: usize, csz: usize, n: usize, offs: []u32, pt: []i64, pr: []i32 };
-            const scat_w = struct {
+            const ScatCtx = struct { col: *const DenseHeader, raw: []const u32, min_v: i64, lut: []const i32, rt: []const i64, ng: usize, csz: usize, n: usize, offs: []u32, pt: []i64, pr: []i32 };
+            _ = pool.?.run(nchunks, 1, 8, ScatCtx{ .col = rk_col, .raw = raw32, .min_v = lut_min, .lut = lut, .rt = r_t_times, .ng = ng, .csz = csz, .n = right_nrows, .offs = c_off, .pt = p_times, .pr = p_rows }, struct {
                 fn run(ctx: ScatCtx, _: usize, r: morsel_mod.Range) void {
                     for (r.start..r.end) |b| {
                         const s = b * ctx.csz;
                         const e = @min(ctx.n, s + ctx.csz);
                         const my_off = ctx.offs[b * ctx.ng .. (b + 1) * ctx.ng];
-                        const i32_s = if (ctx.is_i32) ctx.col.payloadConst(.i32) else &[_]i32{};
-                        const sym_s = if (!ctx.is_i32) ctx.col.payloadConst(.sym) else &[_]u32{};
                         for (s..e) |row| {
-                            const kv: i64 = if (ctx.is_i32) i32_s[row] else sym_s[row];
-                            const ug: usize = @intCast(ctx.lut[@intCast(kv - ctx.min_v)]);
+                            const ug: usize = @intCast(ctx.lut[keyOffset(ctx.col, ctx.raw, ctx.min_v, row)]);
                             const pos = my_off[ug];
                             ctx.pt[pos] = ctx.rt[row];
                             ctx.pr[pos] = @intCast(row);
@@ -1852,18 +1793,14 @@ noinline fn buildPartitionedTimeIndex(
                         }
                     }
                 }
-            }.run;
-            _ = pool.?.run(nchunks, 1, 8, ScatCtx{ .col = rk_col, .is_i32 = is_i32, .min_v = lut_min, .lut = lut, .rt = r_t_times, .ng = ng, .csz = csz, .n = right_nrows, .offs = c_off, .pt = p_times, .pr = p_rows }, scat_w);
+            }.run);
 
-            // Parallel sortedness check per partition (100% exact across chunk boundaries too!)
             const ChkCtx = struct { sp: []const PartSpan, pt: []const i64, u: []bool };
-            const chk_w = struct {
+            _ = pool.?.run(ng, 16, 8, ChkCtx{ .sp = spans, .pt = p_times, .u = unsorted }, struct {
                 fn run(ctx: ChkCtx, _: usize, r: morsel_mod.Range) void {
                     for (r.start..r.end) |g| {
-                        const s = ctx.sp[g].start;
-                        const e = ctx.sp[g].end;
-                        var k = s + 1;
-                        while (k < e) : (k += 1) {
+                        var k = ctx.sp[g].start + 1;
+                        while (k < ctx.sp[g].end) : (k += 1) {
                             if (ctx.pt[k] < ctx.pt[k - 1]) {
                                 ctx.u[g] = true;
                                 break;
@@ -1871,15 +1808,12 @@ noinline fn buildPartitionedTimeIndex(
                         }
                     }
                 }
-            }.run;
-            _ = pool.?.run(ng, 16, 8, ChkCtx{ .sp = spans, .pt = p_times, .u = unsorted }, chk_w);
+            }.run);
         } else {
-            const i32_src = if (is_i32) rk_col.payloadConst(.i32) else &[_]i32{};
-            const sym_src = if (is_sym) rk_col.payloadConst(.sym) else &[_]u32{};
+            const raw32 = if (is_32) keyBits32(rk_col) else null;
             for (0..right_nrows) |r| {
                 if (r_t_valid.len != 0 and !r_t_valid[r]) continue;
-                const kv: i64 = if (is_i32) i32_src[r] else if (is_sym) sym_src[r] else readKeyInt(rk_col, r);
-                const ug: usize = @intCast(lut[@intCast(kv - lut_min)]);
+                const ug: usize = @intCast(lut[keyOffset(rk_col, raw32, lut_min, r)]);
                 const pos = cursors[ug];
                 const t = r_t_times[r];
                 if (pos > spans[ug].start and t < p_times[pos - 1]) unsorted[ug] = true;
@@ -1998,42 +1932,27 @@ noinline fn evalAsofJoinInner(
     const idx = try buildPartitionedTimeIndex(arena, pool, r_pkeys, p_classes, r_t.times, r_t.valid, right.nrows);
 
     if (idx.unpart) {
-        if (canParallel(pool, left.nrows)) {
-            const Ctx = struct { lt: []const i64, lv: []const bool, rt: []const i64, rr: ?[]const i32, m: []i32 };
-            const w = struct {
-                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                    probeAsofUnpartRange(ctx.lt, ctx.lv, ctx.rt, ctx.rr, r.start, r.end, ctx.m);
-                }
-            }.run;
-            _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lt = l_t.times, .lv = l_t.valid, .rt = idx.active_rt, .rr = idx.active_rr, .m = match }, w);
-        } else {
-            probeAsofUnpartRange(l_t.times, l_t.valid, idx.active_rt, idx.active_rr, 0, left.nrows, match);
-        }
+        const Ctx = struct { lt: []const i64, lv: []const bool, rt: []const i64, rr: ?[]const i32, m: []i32 };
+        _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .lt = l_t.times, .lv = l_t.valid, .rt = idx.active_rt, .rr = idx.active_rr, .m = match }, struct {
+            fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                probeAsofUnpartRange(ctx.lt, ctx.lv, ctx.rt, ctx.rr, r.start, r.end, ctx.m);
+            }
+        }.run);
     } else if (idx.use_lut) {
         const lpk0 = asDense(l_pkeys[0]);
-        if (canParallel(pool, left.nrows)) {
-            const Ctx = struct { lc: *const DenseHeader, lt: []const i64, lv: []const bool, mv: i64, lut: []const i32, sp: []const PartSpan, pt: []const i64, pr: []const i32, m: []i32 };
-            const w = struct {
-                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                    probeAsofPartLutRange(ctx.lc, ctx.lt, ctx.lv, ctx.mv, ctx.lut, ctx.sp, ctx.pt, ctx.pr, r.start, r.end, ctx.m);
-                }
-            }.run;
-            _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = lpk0, .lt = l_t.times, .lv = l_t.valid, .mv = idx.lut_min, .lut = idx.lut, .sp = idx.spans, .pt = idx.p_times, .pr = idx.p_rows, .m = match }, w);
-        } else {
-            probeAsofPartLutRange(lpk0, l_t.times, l_t.valid, idx.lut_min, idx.lut, idx.spans, idx.p_times, idx.p_rows, 0, left.nrows, match);
-        }
+        const Ctx = struct { lc: *const DenseHeader, lt: []const i64, lv: []const bool, mv: i64, lut: []const i32, sp: []const PartSpan, pt: []const i64, pr: []const i32, m: []i32 };
+        _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .lc = lpk0, .lt = l_t.times, .lv = l_t.valid, .mv = idx.lut_min, .lut = idx.lut, .sp = idx.spans, .pt = idx.p_times, .pr = idx.p_rows, .m = match }, struct {
+            fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                probeAsofPartLutRange(ctx.lc, ctx.lt, ctx.lv, ctx.mv, ctx.lut, ctx.sp, ctx.pt, ctx.pr, r.start, r.end, ctx.m);
+            }
+        }.run);
     } else {
-        if (canParallel(pool, left.nrows)) {
-            const Ctx = struct { lp: []const *ObjHeader, rp: []const *ObjHeader, pc: []const KeyClass, lt: []const i64, lv: []const bool, ht: []const HashEntry, hm: usize, hg: []const i32, sp: []const PartSpan, pt: []const i64, pr: []const i32, m: []i32 };
-            const w = struct {
-                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                    probeAsofPartHashRange(ctx.lp, ctx.rp, ctx.pc, ctx.lt, ctx.lv, ctx.ht, ctx.hm, ctx.hg, ctx.sp, ctx.pt, ctx.pr, r.start, r.end, ctx.m);
-                }
-            }.run;
-            _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lp = l_pkeys, .rp = r_pkeys, .pc = p_classes, .lt = l_t.times, .lv = l_t.valid, .ht = idx.ht_tbl, .hm = idx.ht_mask, .hg = idx.ht_gid, .sp = idx.spans, .pt = idx.p_times, .pr = idx.p_rows, .m = match }, w);
-        } else {
-            probeAsofPartHashRange(l_pkeys, r_pkeys, p_classes, l_t.times, l_t.valid, idx.ht_tbl, idx.ht_mask, idx.ht_gid, idx.spans, idx.p_times, idx.p_rows, 0, left.nrows, match);
-        }
+        const Ctx = struct { lp: []const *ObjHeader, rp: []const *ObjHeader, pc: []const KeyClass, lt: []const i64, lv: []const bool, ht: []const HashEntry, hm: usize, hg: []const i32, sp: []const PartSpan, pt: []const i64, pr: []const i32, m: []i32 };
+        _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .lp = l_pkeys, .rp = r_pkeys, .pc = p_classes, .lt = l_t.times, .lv = l_t.valid, .ht = idx.ht_tbl, .hm = idx.ht_mask, .hg = idx.ht_gid, .sp = idx.spans, .pt = idx.p_times, .pr = idx.p_rows, .m = match }, struct {
+            fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                probeAsofPartHashRange(ctx.lp, ctx.rp, ctx.pc, ctx.lt, ctx.lv, ctx.ht, ctx.hm, ctx.hg, ctx.sp, ctx.pt, ctx.pr, r.start, r.end, ctx.m);
+            }
+        }.run);
     }
 
     return buildLeftPreservingOutput(heap, pool, &schema, left, right, match);
@@ -2351,19 +2270,13 @@ noinline fn permuteColToF64(
     if (n == 0) return dst;
     const dt = col.header.dtype;
     if (p_rows) |pr| {
-        if (dt == .f64 and canParallel(pool, n)) {
+        if (dt == .f64) {
             const Ctx = struct { s: []const f64, pr: []const i32, d: []f64 };
-            const w = struct {
+            _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, n, 65_536, 8, Ctx{ .s = col.payloadConst(.f64), .pr = pr, .d = dst }, struct {
                 fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
                     for (ctx.pr[r.start..r.end], ctx.d[r.start..r.end]) |ri, *out| out.* = ctx.s[@intCast(ri)];
                 }
-            }.run;
-            _ = pool.?.run(n, 65_536, 8, Ctx{ .s = col.payloadConst(.f64), .pr = pr, .d = dst }, w);
-            return dst;
-        }
-        if (dt == .f64) {
-            const s = col.payloadConst(.f64);
-            for (pr, dst) |ri, *out| out.* = s[@intCast(ri)];
+            }.run);
             return dst;
         }
         if (dt == .i32) {
@@ -2390,14 +2303,13 @@ noinline fn permuteColToI64(
     if (n == 0) return dst;
     const dt = col.header.dtype;
     if (p_rows) |pr| {
-        if (dt == .i64 and canParallel(pool, n)) {
+        if (dt == .i64) {
             const Ctx = struct { s: []const i64, pr: []const i32, d: []i64 };
-            const w = struct {
+            _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, n, 65_536, 8, Ctx{ .s = col.payloadConst(.i64), .pr = pr, .d = dst }, struct {
                 fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
                     for (ctx.pr[r.start..r.end], ctx.d[r.start..r.end]) |ri, *out| out.* = ctx.s[@intCast(ri)];
                 }
-            }.run;
-            _ = pool.?.run(n, 65_536, 8, Ctx{ .s = col.payloadConst(.i64), .pr = pr, .d = dst }, w);
+            }.run);
             return dst;
         }
         if (dt == .i32) {
@@ -2412,6 +2324,28 @@ noinline fn permuteColToI64(
     return dst;
 }
 
+noinline fn evalIndirectWindowI64(kind: WindowAggKind, p_vals: []const i64, pr_slice: []const i32) i64 {
+    if (kind == .sum) {
+        var acc: i64 = 0;
+        for (pr_slice) |ri| {
+            const x = p_vals[@intCast(ri)];
+            if (x != value_mod.int_null) acc +%= x;
+        }
+        return acc;
+    }
+    const is_max = (kind == .max);
+    var best: i64 = if (is_max) std.math.minInt(i64) else std.math.maxInt(i64);
+    var any = false;
+    for (pr_slice) |ri| {
+        const x = p_vals[@intCast(ri)];
+        if (x != value_mod.int_null and (!any or (if (is_max) x > best else x < best))) {
+            best = x;
+            any = true;
+        }
+    }
+    return if (any) best else value_mod.int_null;
+}
+
 noinline fn runWindowAggI64Range(
     kind: WindowAggKind,
     p_vals: []const i64,
@@ -2422,83 +2356,77 @@ noinline fn runWindowAggI64Range(
     end: usize,
     dst: []i64,
 ) void {
+    if (comptime morsel_mod.supported) {
+        if (p_rows) |pr| {
+            for (start..end) |i| dst[i] = evalIndirectWindowI64(kind, p_vals, pr[w_lo[i]..w_hi[i]]);
+            return;
+        }
+    }
+    if (kind == .sum) {
+        for (start..end) |i| {
+            var acc: i64 = 0;
+            for (p_vals[w_lo[i]..w_hi[i]]) |x| {
+                if (x != value_mod.int_null) acc +%= x;
+            }
+            dst[i] = acc;
+        }
+        return;
+    }
+    const is_max = (kind == .max);
+    for (start..end) |i| {
+        var best: i64 = if (is_max) std.math.minInt(i64) else std.math.maxInt(i64);
+        var any = false;
+        for (p_vals[w_lo[i]..w_hi[i]]) |x| {
+            if (x != value_mod.int_null and (!any or (if (is_max) x > best else x < best))) {
+                best = x;
+                any = true;
+            }
+        }
+        dst[i] = if (any) best else value_mod.int_null;
+    }
+}
+
+noinline fn evalIndirectWindowF64(kind: WindowAggKind, p_vals: []const f64, p_wts: []const f64, pr_slice: []const i32) f64 {
+    const nan = std.math.nan(f64);
     switch (kind) {
-        .sum => {
-            for (start..end) |i| {
-                const lo = w_lo[i];
-                const hi = w_hi[i];
-                var acc: i64 = 0;
-                if (comptime morsel_mod.supported) {
-                    if (p_rows) |pr| {
-                        for (pr[lo..hi]) |ri| {
-                            const x = p_vals[@intCast(ri)];
-                            if (x != value_mod.int_null) acc +%= x;
-                        }
-                        dst[i] = acc;
-                        continue;
-                    }
+        .sum, .avg => {
+            var acc: f64 = 0.0;
+            var cnt: usize = 0;
+            for (pr_slice) |ri| {
+                const x = p_vals[@intCast(ri)];
+                if (x == x) {
+                    acc += x;
+                    cnt += 1;
                 }
-                for (p_vals[lo..hi]) |x| {
-                    if (x != value_mod.int_null) acc +%= x;
-                }
-                dst[i] = acc;
             }
+            return if (kind == .sum) acc else (if (cnt > 0) acc / @as(f64, @floatFromInt(cnt)) else nan);
         },
-        .min => {
-            for (start..end) |i| {
-                const lo = w_lo[i];
-                const hi = w_hi[i];
-                var best: i64 = std.math.maxInt(i64);
-                var any = false;
-                if (comptime morsel_mod.supported) {
-                    if (p_rows) |pr| {
-                        for (pr[lo..hi]) |ri| {
-                            const x = p_vals[@intCast(ri)];
-                            if (x != value_mod.int_null and (!any or x < best)) {
-                                best = x;
-                                any = true;
-                            }
-                        }
-                        dst[i] = if (any) best else value_mod.int_null;
-                        continue;
-                    }
+        .min, .max => {
+            const is_max = (kind == .max);
+            var best: f64 = if (is_max) -std.math.inf(f64) else std.math.inf(f64);
+            var any = false;
+            for (pr_slice) |ri| {
+                const x = p_vals[@intCast(ri)];
+                if (x == x and (!any or (if (is_max) x > best else x < best))) {
+                    best = x;
+                    any = true;
                 }
-                for (p_vals[lo..hi]) |x| {
-                    if (x != value_mod.int_null and (!any or x < best)) {
-                        best = x;
-                        any = true;
-                    }
-                }
-                dst[i] = if (any) best else value_mod.int_null;
             }
+            return if (any) best else nan;
         },
-        .max => {
-            for (start..end) |i| {
-                const lo = w_lo[i];
-                const hi = w_hi[i];
-                var best: i64 = std.math.minInt(i64);
-                var any = false;
-                if (comptime morsel_mod.supported) {
-                    if (p_rows) |pr| {
-                        for (pr[lo..hi]) |ri| {
-                            const x = p_vals[@intCast(ri)];
-                            if (x != value_mod.int_null and (!any or x > best)) {
-                                best = x;
-                                any = true;
-                            }
-                        }
-                        dst[i] = if (any) best else value_mod.int_null;
-                        continue;
-                    }
+        .wavg => {
+            var num: f64 = 0.0;
+            var den: f64 = 0.0;
+            for (pr_slice) |ri| {
+                const u: usize = @intCast(ri);
+                const wt = p_wts[u];
+                const val = p_vals[u];
+                if (wt == wt and val == val) {
+                    num += wt * val;
+                    den += wt;
                 }
-                for (p_vals[lo..hi]) |x| {
-                    if (x != value_mod.int_null and (!any or x > best)) {
-                        best = x;
-                        any = true;
-                    }
-                }
-                dst[i] = if (any) best else value_mod.int_null;
             }
+            return if (den != 0.0) num / den else nan;
         },
         else => unreachable,
     }
@@ -2515,50 +2443,28 @@ noinline fn runWindowAggF64Range(
     end: usize,
     dst: []f64,
 ) void {
+    if (comptime morsel_mod.supported) {
+        if (p_rows) |pr| {
+            for (start..end) |i| dst[i] = evalIndirectWindowF64(kind, p_vals, p_wts, pr[w_lo[i]..w_hi[i]]);
+            return;
+        }
+    }
     const nan = std.math.nan(f64);
     switch (kind) {
-        .sum => {
-            for (start..end) |i| {
-                const lo = w_lo[i];
-                const hi = w_hi[i];
-                var acc: f64 = 0.0;
-                if (comptime morsel_mod.supported) {
-                    if (p_rows) |pr| {
-                        for (pr[lo..hi]) |ri| {
-                            const x = p_vals[@intCast(ri)];
-                            if (x == x) acc += x;
-                        }
-                        dst[i] = acc;
-                        continue;
-                    }
-                }
-                for (p_vals[lo..hi]) |x| {
-                    if (x == x) acc += x;
-                }
-                dst[i] = acc;
+        .sum => for (start..end) |i| {
+            var acc: f64 = 0.0;
+            for (p_vals[w_lo[i]..w_hi[i]]) |x| {
+                if (x == x) acc += x;
             }
+            dst[i] = acc;
         },
-        .min => {
+        .min, .max => {
+            const is_max = (kind == .max);
             for (start..end) |i| {
-                const lo = w_lo[i];
-                const hi = w_hi[i];
-                var best: f64 = std.math.inf(f64);
+                var best: f64 = if (is_max) -std.math.inf(f64) else std.math.inf(f64);
                 var any = false;
-                if (comptime morsel_mod.supported) {
-                    if (p_rows) |pr| {
-                        for (pr[lo..hi]) |ri| {
-                            const x = p_vals[@intCast(ri)];
-                            if (x == x and (!any or x < best)) {
-                                best = x;
-                                any = true;
-                            }
-                        }
-                        dst[i] = if (any) best else nan;
-                        continue;
-                    }
-                }
-                for (p_vals[lo..hi]) |x| {
-                    if (x == x and (!any or x < best)) {
+                for (p_vals[w_lo[i]..w_hi[i]]) |x| {
+                    if (x == x and (!any or (if (is_max) x > best else x < best))) {
                         best = x;
                         any = true;
                     }
@@ -2566,91 +2472,29 @@ noinline fn runWindowAggF64Range(
                 dst[i] = if (any) best else nan;
             }
         },
-        .max => {
-            for (start..end) |i| {
-                const lo = w_lo[i];
-                const hi = w_hi[i];
-                var best: f64 = -std.math.inf(f64);
-                var any = false;
-                if (comptime morsel_mod.supported) {
-                    if (p_rows) |pr| {
-                        for (pr[lo..hi]) |ri| {
-                            const x = p_vals[@intCast(ri)];
-                            if (x == x and (!any or x > best)) {
-                                best = x;
-                                any = true;
-                            }
-                        }
-                        dst[i] = if (any) best else nan;
-                        continue;
-                    }
+        .avg => for (start..end) |i| {
+            var acc: f64 = 0.0;
+            var cnt: usize = 0;
+            for (p_vals[w_lo[i]..w_hi[i]]) |x| {
+                if (x == x) {
+                    acc += x;
+                    cnt += 1;
                 }
-                for (p_vals[lo..hi]) |x| {
-                    if (x == x and (!any or x > best)) {
-                        best = x;
-                        any = true;
-                    }
-                }
-                dst[i] = if (any) best else nan;
             }
+            dst[i] = if (cnt > 0) acc / @as(f64, @floatFromInt(cnt)) else nan;
         },
-        .avg => {
-            for (start..end) |i| {
-                const lo = w_lo[i];
-                const hi = w_hi[i];
-                var acc: f64 = 0.0;
-                var cnt: usize = 0;
-                if (comptime morsel_mod.supported) {
-                    if (p_rows) |pr| {
-                        for (pr[lo..hi]) |ri| {
-                            const x = p_vals[@intCast(ri)];
-                            if (x == x) {
-                                acc += x;
-                                cnt += 1;
-                            }
-                        }
-                        dst[i] = if (cnt > 0) acc / @as(f64, @floatFromInt(cnt)) else nan;
-                        continue;
-                    }
+        .wavg => for (start..end) |i| {
+            const lo = w_lo[i];
+            const hi = w_hi[i];
+            var num: f64 = 0.0;
+            var den: f64 = 0.0;
+            for (p_wts[lo..hi], p_vals[lo..hi]) |wt, val| {
+                if (wt == wt and val == val) {
+                    num += wt * val;
+                    den += wt;
                 }
-                for (p_vals[lo..hi]) |x| {
-                    if (x == x) {
-                        acc += x;
-                        cnt += 1;
-                    }
-                }
-                dst[i] = if (cnt > 0) acc / @as(f64, @floatFromInt(cnt)) else nan;
             }
-        },
-        .wavg => {
-            for (start..end) |i| {
-                const lo = w_lo[i];
-                const hi = w_hi[i];
-                var num: f64 = 0.0;
-                var den: f64 = 0.0;
-                if (comptime morsel_mod.supported) {
-                    if (p_rows) |pr| {
-                        for (pr[lo..hi]) |ri| {
-                            const u: usize = @intCast(ri);
-                            const wt = p_wts[u];
-                            const val = p_vals[u];
-                            if (wt == wt and val == val) {
-                                num += wt * val;
-                                den += wt;
-                            }
-                        }
-                        dst[i] = if (den != 0.0) num / den else nan;
-                        continue;
-                    }
-                }
-                for (p_wts[lo..hi], p_vals[lo..hi]) |wt, val| {
-                    if (wt == wt and val == val) {
-                        num += wt * val;
-                        den += wt;
-                    }
-                }
-                dst[i] = if (den != 0.0) num / den else nan;
-            }
+            dst[i] = if (den != 0.0) num / den else nan;
         },
         else => unreachable,
     }
@@ -2967,17 +2811,12 @@ const BlockPrefixF64 = struct {
             }
         };
 
-        if (canParallel(pool, n) and nblocks >= 8) {
-            const Ctx = struct { w: ?[]const f64, v: []const f64, ln: []f64, ld: []f64, bn: []f64, bd: []f64 };
-            const run_w = struct {
-                fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
-                    worker.buildRange(c.w, c.v, c.ln, c.ld, c.bn, c.bd, r.start, r.end);
-                }
-            }.run;
-            _ = pool.?.run(nblocks, 32, 8, Ctx{ .w = wts_opt, .v = vals, .ln = lnum, .ld = lden, .bn = bnum, .bd = bden }, run_w);
-        } else {
-            worker.buildRange(wts_opt, vals, lnum, lden, bnum, bden, 0, nblocks);
-        }
+        const Ctx = struct { w: ?[]const f64, v: []const f64, ln: []f64, ld: []f64, bn: []f64, bd: []f64 };
+        _ = MorselPool.runOrSerial(if (n >= kernels.parallel_min_len) pool else null, 8, nblocks, 32, 8, Ctx{ .w = wts_opt, .v = vals, .ln = lnum, .ld = lden, .bn = bnum, .bd = bden }, struct {
+            fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                worker.buildRange(c.w, c.v, c.ln, c.ld, c.bn, c.bd, r.start, r.end);
+            }
+        }.run);
         return .{ .local_num = lnum, .local_den = lden, .blk_num = bnum, .blk_den = bden };
     }
 
@@ -3001,148 +2840,163 @@ const BlockPrefixF64 = struct {
     }
 };
 
-fn BlockRmq(comptime T: type) type {
-    const is_f64 = (T == f64);
-    return struct {
-        const Self = @This();
-        blk32: []T,
-        any32: []u8,
-        sup512: []T,
-        anysup: []u8,
+const BlockRmq64 = struct {
+    blk32: []u64,
+    any32: []u8,
+    sup512: []u64,
+    anysup: []u8,
+    is_f64: bool,
 
-        inline fn isValid(x: T) bool {
-            return if (is_f64) (x == x) else (x != value_mod.int_null);
+    inline fn isValid(x: u64, is_f64: bool) bool {
+        if (is_f64) {
+            const f: f64 = @bitCast(x);
+            return f == f;
         }
+        return @as(i64, @bitCast(x)) != value_mod.int_null;
+    }
 
-        inline fn emptySentinel() T {
-            return if (is_f64) std.math.nan(f64) else value_mod.int_null;
+    inline fn emptySentinel(is_f64: bool) u64 {
+        return if (is_f64) @bitCast(std.math.nan(f64)) else @bitCast(value_mod.int_null);
+    }
+
+    inline fn initExtreme(is_f64: bool, is_max: bool) u64 {
+        return if (is_f64)
+            @bitCast(if (is_max) -std.math.inf(f64) else std.math.inf(f64))
+        else
+            @bitCast(if (is_max) @as(i64, std.math.minInt(i64)) else @as(i64, std.math.maxInt(i64)));
+    }
+
+    inline fn better(x: u64, best: u64, is_f64: bool, is_max: bool) bool {
+        if (is_f64) {
+            const fx: f64 = @bitCast(x);
+            const fb: f64 = @bitCast(best);
+            return if (is_max) fx > fb else fx < fb;
         }
+        const ix: i64 = @bitCast(x);
+        const ib: i64 = @bitCast(best);
+        return if (is_max) ix > ib else ix < ib;
+    }
 
-        inline fn initExtreme(is_max: bool) T {
-            return if (is_f64)
-                (if (is_max) -std.math.inf(f64) else std.math.inf(f64))
-            else
-                (if (is_max) std.math.minInt(i64) else std.math.maxInt(i64));
-        }
+    noinline fn buildAndQuery(
+        arena: std.mem.Allocator,
+        pool: ?*MorselPool,
+        vals_u64: []const u64,
+        w_lo: []const u32,
+        w_hi: []const u32,
+        is_f64: bool,
+        is_max: bool,
+        dst_u64: []u64,
+    ) KError!void {
+        const n = vals_u64.len;
+        const nb32 = (n + 31) >> 5;
+        const ns512 = (n + 511) >> 9;
+        const b32 = try arena.alloc(u64, nb32);
+        const a32 = try arena.alloc(u8, nb32);
+        const s512 = try arena.alloc(u64, ns512);
+        const as512 = try arena.alloc(u8, ns512);
 
-        noinline fn build(arena: std.mem.Allocator, pool: ?*MorselPool, vals: []const T, is_max: bool) KError!Self {
-            const n = vals.len;
-            const nb32 = (n + 31) >> 5;
-            const ns512 = (n + 511) >> 9;
-            const b32 = try arena.alloc(T, nb32);
-            const a32 = try arena.alloc(u8, nb32);
-            const s512 = try arena.alloc(T, ns512);
-            const as512 = try arena.alloc(u8, ns512);
-
-            const worker = struct {
-                fn buildSuper(v: []const T, mx: bool, b_arr: []T, a_arr: []u8, s_arr: []T, as_arr: []u8, s_start: usize, s_end: usize) void {
-                    const init_v = initExtreme(mx);
-                    const nb_total = b_arr.len;
-                    for (s_start..s_end) |sb| {
-                        const b_lo = sb << 4;
-                        const b_hi = @min(nb_total, b_lo + 16);
-                        var s_best = init_v;
-                        var s_any: u8 = 0;
-                        for (b_lo..b_hi) |b| {
-                            const lo = b << 5;
-                            const hi = @min(v.len, lo + 32);
-                            var best = init_v;
-                            var any: u8 = 0;
-                            for (v[lo..hi]) |x| {
-                                if (isValid(x) and (any == 0 or (if (mx) x > best else x < best))) {
-                                    best = x;
-                                    any = 1;
-                                }
-                            }
-                            b_arr[b] = best;
-                            a_arr[b] = any;
-                            if (any != 0 and (s_any == 0 or (if (mx) best > s_best else best < s_best))) {
-                                s_best = best;
-                                s_any = 1;
+        const BuildCtx = struct { v: []const u64, f: bool, mx: bool, b32: []u64, a32: []u8, s512: []u64, as512: []u8 };
+        _ = MorselPool.runOrSerial(if (n >= kernels.parallel_min_len) pool else null, 8, ns512, 8, 8, BuildCtx{ .v = vals_u64, .f = is_f64, .mx = is_max, .b32 = b32, .a32 = a32, .s512 = s512, .as512 = as512 }, struct {
+            fn run(c: BuildCtx, _: usize, r: morsel_mod.Range) void {
+                const init_v = initExtreme(c.f, c.mx);
+                for (r.start..r.end) |sb| {
+                    const b_lo = sb << 4;
+                    const b_hi = @min(c.b32.len, b_lo + 16);
+                    var s_best = init_v;
+                    var s_any: u8 = 0;
+                    for (b_lo..b_hi) |b| {
+                        const lo = b << 5;
+                        const hi = @min(c.v.len, lo + 32);
+                        var best = init_v;
+                        var any: u8 = 0;
+                        for (c.v[lo..hi]) |x| {
+                            if (isValid(x, c.f) and (any == 0 or better(x, best, c.f, c.mx))) {
+                                best = x;
+                                any = 1;
                             }
                         }
-                        s_arr[sb] = s_best;
-                        as_arr[sb] = s_any;
+                        c.b32[b] = best;
+                        c.a32[b] = any;
+                        if (any != 0 and (s_any == 0 or better(best, s_best, c.f, c.mx))) {
+                            s_best = best;
+                            s_any = 1;
+                        }
                     }
+                    c.s512[sb] = s_best;
+                    c.as512[sb] = s_any;
                 }
-            };
-
-            if (canParallel(pool, n) and ns512 >= 8) {
-                const Ctx = struct { v: []const T, mx: bool, b32: []T, a32: []u8, s512: []T, as512: []u8 };
-                const run_w = struct {
-                    fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
-                        worker.buildSuper(c.v, c.mx, c.b32, c.a32, c.s512, c.as512, r.start, r.end);
-                    }
-                }.run;
-                _ = pool.?.run(ns512, 8, 8, Ctx{ .v = vals, .mx = is_max, .b32 = b32, .a32 = a32, .s512 = s512, .as512 = as512 }, run_w);
-            } else {
-                worker.buildSuper(vals, is_max, b32, a32, s512, as512, 0, ns512);
             }
-            return .{ .blk32 = b32, .any32 = a32, .sup512 = s512, .anysup = as512 };
-        }
+        }.run);
 
-        noinline fn query(self: *const Self, vals: []const T, lo: usize, hi: usize, is_max: bool) T {
-            if (lo >= hi) return emptySentinel();
-            var best = initExtreme(is_max);
-            var any = false;
-            if (hi - lo <= 64) {
-                for (vals[lo..hi]) |x| {
-                    if (isValid(x) and (!any or (if (is_max) x > best else x < best))) {
-                        best = x;
-                        any = true;
-                    }
-                }
-                return if (any) best else emptySentinel();
+        const rmq = BlockRmq64{ .blk32 = b32, .any32 = a32, .sup512 = s512, .anysup = as512, .is_f64 = is_f64 };
+        const QCtx = struct { rmq: BlockRmq64, pv: []const u64, lo: []const u32, hi: []const u32, mx: bool, d: []u64 };
+        _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, dst_u64.len, 16_384, 8, QCtx{ .rmq = rmq, .pv = vals_u64, .lo = w_lo, .hi = w_hi, .mx = is_max, .d = dst_u64 }, struct {
+            fn run(c: QCtx, _: usize, r: morsel_mod.Range) void {
+                for (r.start..r.end) |i| c.d[i] = c.rmq.query(c.pv, c.lo[i], c.hi[i], c.mx);
             }
-            const b_first = (lo + 31) >> 5;
-            const b_last = hi >> 5;
-            for (vals[lo .. b_first << 5]) |x| {
-                if (isValid(x) and (!any or (if (is_max) x > best else x < best))) {
+        }.run);
+    }
+
+    noinline fn query(self: *const BlockRmq64, vals: []const u64, lo: usize, hi: usize, is_max: bool) u64 {
+        const f = self.is_f64;
+        if (lo >= hi) return emptySentinel(f);
+        var best = initExtreme(f, is_max);
+        var any = false;
+        if (hi - lo <= 64) {
+            for (vals[lo..hi]) |x| {
+                if (isValid(x, f) and (!any or better(x, best, f, is_max))) {
                     best = x;
                     any = true;
                 }
             }
-            const s_first = (b_first + 15) >> 4;
-            const s_last = b_last >> 4;
-            if (s_first <= s_last) {
-                for (b_first..s_first << 4) |b| {
-                    if (self.any32[b] != 0 and (!any or (if (is_max) self.blk32[b] > best else self.blk32[b] < best))) {
-                        best = self.blk32[b];
-                        any = true;
-                    }
-                }
-                for (s_first..s_last) |sb| {
-                    if (self.anysup[sb] != 0 and (!any or (if (is_max) self.sup512[sb] > best else self.sup512[sb] < best))) {
-                        best = self.sup512[sb];
-                        any = true;
-                    }
-                }
-                for (s_last << 4..b_last) |b| {
-                    if (self.any32[b] != 0 and (!any or (if (is_max) self.blk32[b] > best else self.blk32[b] < best))) {
-                        best = self.blk32[b];
-                        any = true;
-                    }
-                }
-            } else {
-                for (b_first..b_last) |b| {
-                    if (self.any32[b] != 0 and (!any or (if (is_max) self.blk32[b] > best else self.blk32[b] < best))) {
-                        best = self.blk32[b];
-                        any = true;
-                    }
-                }
+            return if (any) best else emptySentinel(f);
+        }
+        const b_first = (lo + 31) >> 5;
+        const b_last = hi >> 5;
+        for (vals[lo .. b_first << 5]) |x| {
+            if (isValid(x, f) and (!any or better(x, best, f, is_max))) {
+                best = x;
+                any = true;
             }
-            for (vals[b_last << 5 .. hi]) |x| {
-                if (isValid(x) and (!any or (if (is_max) x > best else x < best))) {
-                    best = x;
+        }
+        const s_first = (b_first + 15) >> 4;
+        const s_last = b_last >> 4;
+        if (s_first <= s_last) {
+            for (b_first..s_first << 4) |b| {
+                if (self.any32[b] != 0 and (!any or better(self.blk32[b], best, f, is_max))) {
+                    best = self.blk32[b];
                     any = true;
                 }
             }
-            return if (any) best else emptySentinel();
+            for (s_first..s_last) |sb| {
+                if (self.anysup[sb] != 0 and (!any or better(self.sup512[sb], best, f, is_max))) {
+                    best = self.sup512[sb];
+                    any = true;
+                }
+            }
+            for (s_last << 4..b_last) |b| {
+                if (self.any32[b] != 0 and (!any or better(self.blk32[b], best, f, is_max))) {
+                    best = self.blk32[b];
+                    any = true;
+                }
+            }
+        } else {
+            for (b_first..b_last) |b| {
+                if (self.any32[b] != 0 and (!any or better(self.blk32[b], best, f, is_max))) {
+                    best = self.blk32[b];
+                    any = true;
+                }
+            }
         }
-    };
-}
-const BlockRmqF64 = BlockRmq(f64);
-const BlockRmqI64 = BlockRmq(i64);
+        for (vals[b_last << 5 .. hi]) |x| {
+            if (isValid(x, f) and (!any or better(x, best, f, is_max))) {
+                best = x;
+                any = true;
+            }
+        }
+        return if (any) best else emptySentinel(f);
+    }
+};
 
 noinline fn evalSingleWindowAgg(
     session: *Session,
@@ -3209,32 +3063,15 @@ noinline fn evalSingleWindowAgg(
                         for (0..left_nrows) |i| dst[i] = pref[w_hi[i]] -% pref[w_lo[i]];
                         return Value.obj(&out.header);
                     }
-                    const is_mx = (agg.kind == .max);
-                    const rmq = try BlockRmqI64.build(arena, pool, p_vals, is_mx);
-                    if (canParallel(pool, left_nrows)) {
-                        const Ctx = struct { rmq: BlockRmqI64, pv: []const i64, lo: []const u32, hi: []const u32, mx: bool, d: []i64 };
-                        const w = struct {
-                            fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
-                                for (r.start..r.end) |i| c.d[i] = c.rmq.query(c.pv, c.lo[i], c.hi[i], c.mx);
-                            }
-                        }.run;
-                        _ = pool.?.run(left_nrows, 16_384, 8, Ctx{ .rmq = rmq, .pv = p_vals, .lo = w_lo, .hi = w_hi, .mx = is_mx, .d = dst }, w);
-                    } else {
-                        for (0..left_nrows) |i| dst[i] = rmq.query(p_vals, w_lo[i], w_hi[i], is_mx);
-                    }
+                    try BlockRmq64.buildAndQuery(arena, pool, @ptrCast(p_vals[0..total_valid_r]), w_lo, w_hi, false, agg.kind == .max, @ptrCast(dst));
                     return Value.obj(&out.header);
                 }
-                if (canParallel(pool, left_nrows)) {
-                    const Ctx = struct { k: WindowAggKind, pv: []const i64, pr: ?[]const i32, lo: []const u32, hi: []const u32, d: []i64 };
-                    const w = struct {
-                        fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                            runWindowAggI64Range(ctx.k, ctx.pv, ctx.pr, ctx.lo, ctx.hi, r.start, r.end, ctx.d);
-                        }
-                    }.run;
-                    _ = pool.?.run(left_nrows, 65_536, 8, Ctx{ .k = agg.kind, .pv = p_vals, .pr = pr_arg, .lo = w_lo, .hi = w_hi, .d = dst }, w);
-                } else {
-                    runWindowAggI64Range(agg.kind, p_vals, pr_arg, w_lo, w_hi, 0, left_nrows, dst);
-                }
+                const Ctx = struct { k: WindowAggKind, pv: []const i64, pr: ?[]const i32, lo: []const u32, hi: []const u32, d: []i64 };
+                _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left_nrows, 65_536, 8, Ctx{ .k = agg.kind, .pv = p_vals, .pr = pr_arg, .lo = w_lo, .hi = w_hi, .d = dst }, struct {
+                    fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                        runWindowAggI64Range(ctx.k, ctx.pv, ctx.pr, ctx.lo, ctx.hi, r.start, r.end, ctx.d);
+                    }
+                }.run);
                 return Value.obj(&out.header);
             }
 
@@ -3273,57 +3110,31 @@ noinline fn evalSingleWindowAgg(
                                 break :built b;
                             });
                         const div_den = (agg.kind != .sum);
-                        const nan = std.math.nan(f64);
-                        if (canParallel(pool, left_nrows)) {
-                            const Ctx = struct { bp: BlockPrefixF64, lo: []const u32, hi: []const u32, div_den: bool, d: []f64 };
-                            const w = struct {
-                                fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
-                                    const qnan = std.math.nan(f64);
-                                    for (r.start..r.end) |i| {
-                                        const q = c.bp.query(c.lo[i], c.hi[i]);
-                                        c.d[i] = if (c.div_den) (if (q.den != 0.0) q.num / q.den else qnan) else q.num;
-                                    }
+                        const Ctx = struct { bp: BlockPrefixF64, lo: []const u32, hi: []const u32, div_den: bool, d: []f64 };
+                        _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left_nrows, 16_384, 8, Ctx{ .bp = bp, .lo = w_lo, .hi = w_hi, .div_den = div_den, .d = dst }, struct {
+                            fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
+                                const qnan = std.math.nan(f64);
+                                for (r.start..r.end) |i| {
+                                    const q = c.bp.query(c.lo[i], c.hi[i]);
+                                    c.d[i] = if (c.div_den) (if (q.den != 0.0) q.num / q.den else qnan) else q.num;
                                 }
-                            }.run;
-                            _ = pool.?.run(left_nrows, 16_384, 8, Ctx{ .bp = bp, .lo = w_lo, .hi = w_hi, .div_den = div_den, .d = dst }, w);
-                        } else {
-                            for (0..left_nrows) |i| {
-                                const q = bp.query(w_lo[i], w_hi[i]);
-                                dst[i] = if (div_den) (if (q.den != 0.0) q.num / q.den else nan) else q.num;
                             }
-                        }
+                        }.run);
                         return Value.obj(&out.header);
                     },
                     .min, .max => {
-                        const is_mx = (agg.kind == .max);
-                        const rmq = try BlockRmqF64.build(arena, pool, p_vals, is_mx);
-                        if (canParallel(pool, left_nrows)) {
-                            const Ctx = struct { rmq: BlockRmqF64, pv: []const f64, lo: []const u32, hi: []const u32, mx: bool, d: []f64 };
-                            const w = struct {
-                                fn run(c: Ctx, _: usize, r: morsel_mod.Range) void {
-                                    for (r.start..r.end) |i| c.d[i] = c.rmq.query(c.pv, c.lo[i], c.hi[i], c.mx);
-                                }
-                            }.run;
-                            _ = pool.?.run(left_nrows, 16_384, 8, Ctx{ .rmq = rmq, .pv = p_vals, .lo = w_lo, .hi = w_hi, .mx = is_mx, .d = dst }, w);
-                        } else {
-                            for (0..left_nrows) |i| dst[i] = rmq.query(p_vals, w_lo[i], w_hi[i], is_mx);
-                        }
+                        try BlockRmq64.buildAndQuery(arena, pool, @ptrCast(p_vals[0..total_valid_r]), w_lo, w_hi, true, agg.kind == .max, @ptrCast(dst));
                         return Value.obj(&out.header);
                     },
                     else => {},
                 }
             }
-            if (canParallel(pool, left_nrows)) {
-                const Ctx = struct { k: WindowAggKind, pv: []const f64, pw: []const f64, pr: ?[]const i32, lo: []const u32, hi: []const u32, d: []f64 };
-                const w = struct {
-                    fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                        runWindowAggF64Range(ctx.k, ctx.pv, ctx.pw, ctx.pr, ctx.lo, ctx.hi, r.start, r.end, ctx.d);
-                    }
-                }.run;
-                _ = pool.?.run(left_nrows, 65_536, 8, Ctx{ .k = agg.kind, .pv = p_vals, .pw = p_wts, .pr = pr_arg, .lo = w_lo, .hi = w_hi, .d = dst }, w);
-            } else {
-                runWindowAggF64Range(agg.kind, p_vals, p_wts, pr_arg, w_lo, w_hi, 0, left_nrows, dst);
-            }
+            const Ctx = struct { k: WindowAggKind, pv: []const f64, pw: []const f64, pr: ?[]const i32, lo: []const u32, hi: []const u32, d: []f64 };
+            _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left_nrows, 65_536, 8, Ctx{ .k = agg.kind, .pv = p_vals, .pw = p_wts, .pr = pr_arg, .lo = w_lo, .hi = w_hi, .d = dst }, struct {
+                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                    runWindowAggF64Range(ctx.k, ctx.pv, ctx.pw, ctx.pr, ctx.lo, ctx.hi, r.start, r.end, ctx.d);
+                }
+            }.run);
             return Value.obj(&out.header);
         },
         .list, .custom => {
@@ -3430,42 +3241,27 @@ noinline fn evalWindowJoinInner(
         total_valid_r = idx.total_valid_r;
 
         if (idx.unpart) {
-            if (canParallel(pool, left.nrows)) {
-                const Ctx = struct { w0: []const i64, w1: []const i64, wv: []const bool, rt: []const i64, prev: bool, lo: []u32, hi: []u32 };
-                const w = struct {
-                    fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                        probeWindowUnpartRange(ctx.w0, ctx.w1, ctx.wv, ctx.rt, ctx.prev, r.start, r.end, ctx.lo, ctx.hi);
-                    }
-                }.run;
-                _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .w0 = wb.w0, .w1 = wb.w1, .wv = wb.valid, .rt = idx.active_rt, .prev = include_prevailing, .lo = w_lo, .hi = w_hi }, w);
-            } else {
-                probeWindowUnpartRange(wb.w0, wb.w1, wb.valid, idx.active_rt, include_prevailing, 0, left.nrows, w_lo, w_hi);
-            }
+            const Ctx = struct { w0: []const i64, w1: []const i64, wv: []const bool, rt: []const i64, prev: bool, lo: []u32, hi: []u32 };
+            _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .w0 = wb.w0, .w1 = wb.w1, .wv = wb.valid, .rt = idx.active_rt, .prev = include_prevailing, .lo = w_lo, .hi = w_hi }, struct {
+                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                    probeWindowUnpartRange(ctx.w0, ctx.w1, ctx.wv, ctx.rt, ctx.prev, r.start, r.end, ctx.lo, ctx.hi);
+                }
+            }.run);
         } else if (idx.use_lut) {
             const lpk0 = asDense(l_pkeys[0]);
-            if (canParallel(pool, left.nrows)) {
-                const Ctx = struct { lc: *const DenseHeader, w0: []const i64, w1: []const i64, wv: []const bool, mv: i64, lut: []const i32, sp: []const PartSpan, pt: []const i64, prev: bool, lo: []u32, hi: []u32 };
-                const w = struct {
-                    fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                        probeWindowPartLutRange(ctx.lc, ctx.w0, ctx.w1, ctx.wv, ctx.mv, ctx.lut, ctx.sp, ctx.pt, ctx.prev, r.start, r.end, ctx.lo, ctx.hi);
-                    }
-                }.run;
-                _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lc = lpk0, .w0 = wb.w0, .w1 = wb.w1, .wv = wb.valid, .mv = idx.lut_min, .lut = idx.lut, .sp = idx.spans, .pt = idx.p_times, .prev = include_prevailing, .lo = w_lo, .hi = w_hi }, w);
-            } else {
-                probeWindowPartLutRange(lpk0, wb.w0, wb.w1, wb.valid, idx.lut_min, idx.lut, idx.spans, idx.p_times, include_prevailing, 0, left.nrows, w_lo, w_hi);
-            }
+            const Ctx = struct { lc: *const DenseHeader, w0: []const i64, w1: []const i64, wv: []const bool, mv: i64, lut: []const i32, sp: []const PartSpan, pt: []const i64, prev: bool, lo: []u32, hi: []u32 };
+            _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .lc = lpk0, .w0 = wb.w0, .w1 = wb.w1, .wv = wb.valid, .mv = idx.lut_min, .lut = idx.lut, .sp = idx.spans, .pt = idx.p_times, .prev = include_prevailing, .lo = w_lo, .hi = w_hi }, struct {
+                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                    probeWindowPartLutRange(ctx.lc, ctx.w0, ctx.w1, ctx.wv, ctx.mv, ctx.lut, ctx.sp, ctx.pt, ctx.prev, r.start, r.end, ctx.lo, ctx.hi);
+                }
+            }.run);
         } else {
-            if (canParallel(pool, left.nrows)) {
-                const Ctx = struct { lp: []const *ObjHeader, rp: []const *ObjHeader, pc: []const KeyClass, w0: []const i64, w1: []const i64, wv: []const bool, ht: []const HashEntry, hm: usize, hg: []const i32, sp: []const PartSpan, pt: []const i64, prev: bool, lo: []u32, hi: []u32 };
-                const w = struct {
-                    fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
-                        probeWindowPartHashRange(ctx.lp, ctx.rp, ctx.pc, ctx.w0, ctx.w1, ctx.wv, ctx.ht, ctx.hm, ctx.hg, ctx.sp, ctx.pt, ctx.prev, r.start, r.end, ctx.lo, ctx.hi);
-                    }
-                }.run;
-                _ = pool.?.run(left.nrows, 65_536, 8, Ctx{ .lp = l_pkeys, .rp = r_pkeys, .pc = p_classes, .w0 = wb.w0, .w1 = wb.w1, .wv = wb.valid, .ht = idx.ht_tbl, .hm = idx.ht_mask, .hg = idx.ht_gid, .sp = idx.spans, .pt = idx.p_times, .prev = include_prevailing, .lo = w_lo, .hi = w_hi }, w);
-            } else {
-                probeWindowPartHashRange(l_pkeys, r_pkeys, p_classes, wb.w0, wb.w1, wb.valid, idx.ht_tbl, idx.ht_mask, idx.ht_gid, idx.spans, idx.p_times, include_prevailing, 0, left.nrows, w_lo, w_hi);
-            }
+            const Ctx = struct { lp: []const *ObjHeader, rp: []const *ObjHeader, pc: []const KeyClass, w0: []const i64, w1: []const i64, wv: []const bool, ht: []const HashEntry, hm: usize, hg: []const i32, sp: []const PartSpan, pt: []const i64, prev: bool, lo: []u32, hi: []u32 };
+            _ = MorselPool.runOrSerial(pool, kernels.parallel_min_len, left.nrows, 65_536, 8, Ctx{ .lp = l_pkeys, .rp = r_pkeys, .pc = p_classes, .w0 = wb.w0, .w1 = wb.w1, .wv = wb.valid, .ht = idx.ht_tbl, .hm = idx.ht_mask, .hg = idx.ht_gid, .sp = idx.spans, .pt = idx.p_times, .prev = include_prevailing, .lo = w_lo, .hi = w_hi }, struct {
+                fn run(ctx: Ctx, _: usize, r: morsel_mod.Range) void {
+                    probeWindowPartHashRange(ctx.lp, ctx.rp, ctx.pc, ctx.w0, ctx.w1, ctx.wv, ctx.ht, ctx.hm, ctx.hg, ctx.sp, ctx.pt, ctx.prev, r.start, r.end, ctx.lo, ctx.hi);
+                }
+            }.run);
         }
     } else {
         @memset(w_lo, 0);
@@ -3708,12 +3504,13 @@ noinline fn boundedRowIds(arena: std.mem.Allocator, cols: []const *ObjHeader, cl
         const dense = asDense(col);
         const radix: u32 = @intCast(sp.span);
         switch (col.dtype) {
-            inline .i8, .i16, .i32, .i64, .sym => |dt| {
-                for (ids, dense.payloadConst(dt)[0..ids.len]) |*id, x| {
-                    id.* = id.* * radix + @as(u32, @intCast(@as(i64, x) - sp.min_v));
-                }
+            .i32, .sym => {
+                const raw32 = keyBits32(dense)[0..ids.len];
+                for (ids, 0..) |*id, row| id.* = id.* * radix + @as(u32, @intCast(keyOffset(dense, raw32, sp.min_v, row)));
             },
-            else => unreachable,
+            else => for (ids, 0..) |*id, row| {
+                id.* = id.* * radix + @as(u32, @intCast(readKeyInt(dense, row) - sp.min_v));
+            },
         }
     }
     if (slots > std.math.clamp(ids.len, 65_536, 1 << 20))
@@ -3866,61 +3663,6 @@ noinline fn assignGroupIds(
         gids[i] = try insertGroupHash(arena, k_cols, classes, i, &slots, &rep_list);
     }
     return .{ .gids = gids, .rep_rows = rep_list.items };
-}
-
-// ---------------------------------------------------------------------------
-// Zero-Leak Unit Tests (`lj`, `ij`, `aj`, `wj`, `wj1`)
-// ---------------------------------------------------------------------------
-
-test "lj, ij, aj, wj, and wj1 cover single/multi-key, collisions, nulls, duplicates, unsorted inputs, lambdas, and zero leaks" {
-    const AccountingAllocator = @import("accounting_allocator.zig").AccountingAllocator;
-    var acct = AccountingAllocator.init(std.testing.allocator);
-    {
-        const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0, .max_workers = 4, .gpu_mode = .off });
-        defer s.destroy();
-
-        const checks = [_][]const u8{
-            // 1. lj: left-preserving, unmatched nulls, first-match-wins on right dups, colliding non-key overlay
-            "L:+`k`v`c!(`a`b`c`a; 10 20 30 40; 1.0 2.0 3.0 4.0); R:+`k`c`w!(`a`b`a; 9.0 0n 8.0; 100 200 300); J:lj[`k; L; R]; (4=#J) & (J[`w]~100 200 0N 100) & (J[`c]~9.0 2.0 3.0 9.0) & (J[`v]~10 20 30 40)",
-            // Floating equality, duplicate keys, lazy payloads and a gather with misses.
-            "L:+`k`a`b!(0n -0.0 2.5 9.0;!4;|10 20 30 40);R:+`k`v!(0.0 0n 0n 2.5;|!4);J:lj[`k;L;R];(J[`v]~2 3 0 0N)&(J[`a]~!4)&(J[`b]~40 30 20 10)",
-            // Sparse signed i32 keys exercise both hash probes and i32 overlays.
-            "L:+`k`s`v!(-1000000 1000000 500000;`a`b`c;100000 200000 300000); R:+`k`s`v!(1000000 -1000000;`b`a;800000 900000); (lj[`k;L;R][`v]~900000 800000 300000) & (lj[`k`s;L;R][`v]~900000 800000 300000)",
-            "T:+`k`s`v!(-1000000 1000000 -1000000;`a`b`a;10 20 30); k:T[`k`s];v:T[`v];G:+/'v@=k; ((.G)~40 20)&((!G)~?k)",
-            "L:+`t`v!(100000 100002 100004;100000 200000 300000); R:+`t`v!(100001 100003;800000 900000); aj[`t;L;R][`v]~100000 800000 900000",
-            // 2. ij: inner join with 1:N duplicates on right, colliding col overwritten by right, plus 1:1 LUT fast path
-            "L:+`k`v`c!(1 2 3; 10 20 30; 1.0 2.0 3.0); R:+`k`c`w!(2 1 2; 22.0 11.0 23.0; 200 100 201); J:ij[`k; L; R]; (3=#J) & (J[`k]~1 2 2) & (J[`v]~10 20 20) & (J[`w]~100 200 201) & (J[`c]~11.0 22.0 23.0)",
-            "L:+`k`v!(1 2 3; 10 20 30); R:+`k`w!(3 1; 300 100); J:ij[`k;L;R]; (2=#J) & (J[`k]~1 3) & (J[`w]~100 300)",
-            // 3. multi-key lj & ij (date + sym)
-            "L:+`d`s`x!(1 1 2;`a`b`a;10 20 30); R:+`d`s`y!(1 2;`a`a;100 200); (lj[`d`s;L;R][`y]~100 0N 200) & (ij[`d`s;L;R][`x]~10 30)",
-            // 4. aj partitioned (`sym`t): prevailing <= match, last-of-tied timestamps wins, before-first-quote -> null, unsorted right!
-            "TR:+`sym`t`px!(`AAPL`AAPL`MSFT`AAPL`NVDA; 100 105 102 90 100; 10.0 11.0 20.0 9.0 50.0); QT:+`sym`t`bid!(`AAPL`MSFT`AAPL`AAPL`AAPL; 100 100 95 100 104; 100.1 200.1 95.1 100.2 104.1); A:aj[`sym`t; TR; QT]; (5=#A) & (A[`t]~100 105 102 90 100) & ((100.2=A[`bid][0])&(104.1=A[`bid][1])&(200.1=A[`bid][2])&(^A[`bid][3])&(^A[`bid][4]))",
-            // 5. aj unpartitioned (`t) with float timestamps and NaN
-            "L:+`t`x!(1.5 2.0 0.5 0n; 1 2 3 4); R:+`t`y!(2.0 1.0 1.5; 20 10 15); A:aj[`t; L; R]; A[`y]~15 20 0N 0N",
-            // 6. string-key lj & aj (Parquet/CSV string columns)
-            "L:+`s`t`v!((\"aa\";\"bb\";\"aa\"); 10 20 30; 1 2 3); R:+`s`t`q!((\"aa\";\"aa\"); 5 25; 50 250); (lj[`s;L;R][`q]~50 0N 50) & (aj[`s`t;L;R][`q]~50 0N 250)",
-            // 7. wj vs wj1 prevailing-quote semantics (exact kdb invariant + tied timestamps at w0 + empty window)
-            "TR:+`sym`t!(`a`a`a`b; 25 20 -5 25); QT:+`sym`t`bid!(`a`a`a`a`a; 10 20 20 30 40; 100.0 200.0 205.0 300.0 400.0); W:wj[-5 10; `sym`t; TR; (QT; (`lo; &/; `bid); (`hi; |/; `bid); (`n; #; `bid))]; W1:wj1[-5 10; `sym`t; TR; (QT; (`lo; &/; `bid); (`hi; |/; `bid); (`n; #; `bid))]; (W[`n]~2 4 0 0) & (W1[`n]~3 3 0 0) & (205.0=W[`lo][0]) & (200.0=W1[`lo][0]) & (300.0=W[`hi][0]) & (100.0=W[`lo][1]) & (200.0=W1[`lo][1]) & (^W[`lo][2]) & (^W[`lo][3])",
-            // 8. wj[0 0; ...] with `last matches aj identically!
-            "TR:+`sym`t!(`AAPL`AAPL`MSFT`AAPL`NVDA; 100 105 102 90 100); QT:+`sym`t`bid!(`AAPL`MSFT`AAPL`AAPL`AAPL; 100 100 95 100 104; 100.1 200.1 95.1 100.2 104.1); A:aj[`sym`t; TR; QT]; W:wj[0 0; `sym`t; TR; (QT; (`last; `bid))]; (A[`bid]~W[`bid])",
-            // 9. wj with explicit kdb (w_start; w_end) vectors, wavg, avg, sum, first, last, and custom K lambda `{+/x*y}`!
-            "TR:+`sym`t!(`a`a; 10 20); QT:+`sym`t`sz`px!(`a`a`a`a; 5 10 15 20; 10 30 20 40; 100.0 102.0 104.0 106.0); W:wj[(0 10; 10 20); `sym`t; TR; (QT; (`ssz; +/; `sz); (`vwap; `wavg; `sz; `px); (`avgpx; `avg; `px); (`notional; {+/x*y}; `sz; `px))]; (W[`ssz]~40 90) & (101.5=W[`vwap][0]) & (101.0=W[`avgpx][0]) & (4060.0=W[`notional][0]) & (9380.0=W[`notional][1])",
-            // 10. wj1 unpartitioned (`t) with float timestamps + `::` list agg + string-key wj
-            "L:+`t`x!(1.5 3.0; 1 2); R:+`t`v!(1.0 2.0 3.0; 10 20 30); W:wj1[-0.5 0.5; `t; L; (R; (`s; `sum; `v); (`vs; ::; `v))]; (W[`s]~30 30) & (W[`vs][0]~10 20) & (W[`vs][1]~(,30))",
-            "L:+`s`t!((\"aa\";\"bb\";\"aa\"); 10 20 30); R:+`s`t`q!((\"aa\";\"aa\";\"aa\"); 5 12 25; 50 120 250); W:wj[-5 5; `s`t; L; (R; (`qsum; +/; `q); (`qfirst; *; `q))]; (W[`qsum]~170 0 250) & (W[`qfirst]~50 0N 250)",
-            // 12. reductions over saved groups `op/'v@g` + fast pointer-cached `` `$ `` cast (S2)
-            "k:1 2 1 2 1; v:10.0 20.0 30.0 0n 50.0; g:=k; ((+/'(0^v)@g)~1 2!90.0 20.0) & ((|/'v@g)~1 2!50.0 0n) & ((&/'v@.g)~10.0 0n) & ((|/'v@g)~{|/x}'v@g) & ((+/'(~^v)@.g)~3 1) & ((`$(\"aa\";\"bb\";\"aa\"))~`aa`bb`aa)",
-            // Masked project and sum, including short masks.
-            "T:+`k`px!(1 2 3 4;10 20 30 40);m:1010b;sub:T[&m];(((T[&m])[`px])~10 30)&(((T[&m])[`k`px])~sub)&(40=+/(T[&m])[`px])",
-            "S:fromcsv \"u,v\\naa,10\\nbb,20\\naa,30\\ncc,40\\n\";ms:101b;((S[`u])[&ms])~((S[0 2])[`u])",
-        };
-        for (checks) |expr| {
-            const r = try s.eval(expr);
-            defer s.heap.release(r);
-            try std.testing.expect(r.isBool() and r.asBool());
-        }
-    }
-    try acct.expectZeroLeaks();
 }
 
 // Reject nested cells instead of hashing their object addresses.

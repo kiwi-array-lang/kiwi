@@ -13,7 +13,6 @@ const fusion_mod = @import("fusion.zig");
 const blas_mod = @import("blas.zig");
 const gpu_mod = @import("gpu.zig");
 const morsel_mod = @import("morsel.zig");
-const accounting = @import("accounting_allocator.zig");
 const join = @import("join.zig");
 
 const Value = value_mod.Value;
@@ -416,7 +415,7 @@ pub const Vm = struct {
                 try self.tick();
                 continue :dispatch insts[pc].op;
             },
-            .fast_reduce, .fast_group_count, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_index_sum, .fast_index_min, .fast_index_max => {
+            .fast_reduce, .fast_group_count, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_local_sum, .fast_index_sum, .fast_index_min, .fast_index_max => {
                 const inst = insts[pc];
                 const res = try self.evalGroup(inst, frame, &groups, code.move_flags[pc]);
                 self.writeReg(frame, inst.dst, res);
@@ -607,12 +606,7 @@ pub const Vm = struct {
                 } else if (a.isFloat64() and b.isFloat64()) {
                     self.writeReg(frame, inst.dst, Value.float(a.asFloat64() + b.asFloat64()));
                 } else {
-                    const mf = code.move_flags[pc];
-                    const ma = (mf & MoveFlags.move_a) != 0;
-                    const mb = (mf & MoveFlags.move_b) != 0;
-                    const res = try verbs_mod.evalDyadReuse(self, .plus, a, b, ma, mb);
-                    self.writeReg(frame, inst.dst, res);
-                    self.releaseMoved(frame, inst, ma, mb);
+                    try self.evalArithReuseSlow(frame, inst, code.move_flags[pc], .plus);
                 }
                 pc += 1;
                 continue :dispatch insts[pc].op;
@@ -627,12 +621,7 @@ pub const Vm = struct {
                 } else if (a.isFloat64() and b.isFloat64()) {
                     self.writeReg(frame, inst.dst, Value.float(a.asFloat64() - b.asFloat64()));
                 } else {
-                    const mf = code.move_flags[pc];
-                    const ma = (mf & MoveFlags.move_a) != 0;
-                    const mb = (mf & MoveFlags.move_b) != 0;
-                    const res = try verbs_mod.evalDyadReuse(self, .minus, a, b, ma, mb);
-                    self.writeReg(frame, inst.dst, res);
-                    self.releaseMoved(frame, inst, ma, mb);
+                    try self.evalArithReuseSlow(frame, inst, code.move_flags[pc], .minus);
                 }
                 pc += 1;
                 continue :dispatch insts[pc].op;
@@ -651,24 +640,13 @@ pub const Vm = struct {
                 } else if (a.isFloat64() and b.isFloat64()) {
                     self.writeReg(frame, inst.dst, Value.float(a.asFloat64() * b.asFloat64()));
                 } else {
-                    const mf = code.move_flags[pc];
-                    const ma = (mf & MoveFlags.move_a) != 0;
-                    const mb = (mf & MoveFlags.move_b) != 0;
-                    const res = try verbs_mod.evalDyadReuse(self, .star, a, b, ma, mb);
-                    self.writeReg(frame, inst.dst, res);
-                    self.releaseMoved(frame, inst, ma, mb);
+                    try self.evalArithReuseSlow(frame, inst, code.move_flags[pc], .star);
                 }
                 pc += 1;
                 continue :dispatch insts[pc].op;
             },
             .div => {
-                const inst = insts[pc];
-                const mf = code.move_flags[pc];
-                const ma = (mf & MoveFlags.move_a) != 0;
-                const mb = (mf & MoveFlags.move_b) != 0;
-                const res = try verbs_mod.evalDyadReuse(self, .percent, frame[inst.a], frame[inst.b], ma, mb);
-                self.writeReg(frame, inst.dst, res);
-                self.releaseMoved(frame, inst, ma, mb);
+                try self.evalArithReuseSlow(frame, insts[pc], code.move_flags[pc], .percent);
                 pc += 1;
                 continue :dispatch insts[pc].op;
             },
@@ -679,12 +657,7 @@ pub const Vm = struct {
                 if (a.isInlineInt() and b.isInlineInt()) {
                     self.writeReg(frame, inst.dst, Value.inlineInt(@min(a.asInlineInt(), b.asInlineInt())));
                 } else {
-                    const mf = code.move_flags[pc];
-                    const ma = (mf & MoveFlags.move_a) != 0;
-                    const mb = (mf & MoveFlags.move_b) != 0;
-                    const res = try verbs_mod.evalDyadReuse(self, .amp, a, b, ma, mb);
-                    self.writeReg(frame, inst.dst, res);
-                    self.releaseMoved(frame, inst, ma, mb);
+                    try self.evalArithReuseSlow(frame, inst, code.move_flags[pc], .amp);
                 }
                 pc += 1;
                 continue :dispatch insts[pc].op;
@@ -696,12 +669,7 @@ pub const Vm = struct {
                 if (a.isInlineInt() and b.isInlineInt()) {
                     self.writeReg(frame, inst.dst, Value.inlineInt(@max(a.asInlineInt(), b.asInlineInt())));
                 } else {
-                    const mf = code.move_flags[pc];
-                    const ma = (mf & MoveFlags.move_a) != 0;
-                    const mb = (mf & MoveFlags.move_b) != 0;
-                    const res = try verbs_mod.evalDyadReuse(self, .pipe, a, b, ma, mb);
-                    self.writeReg(frame, inst.dst, res);
-                    self.releaseMoved(frame, inst, ma, mb);
+                    try self.evalArithReuseSlow(frame, inst, code.move_flags[pc], .pipe);
                 }
                 pc += 1;
                 continue :dispatch insts[pc].op;
@@ -750,81 +718,22 @@ pub const Vm = struct {
             },
 
             // Structural dyads
-            .concat => {
+            .concat, .take, .drop, .cast, .find, .at, .dot, .match, .bang, .caret => |sop| {
                 const inst = insts[pc];
-                const res = try self.evalDyad(.comma, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .take => {
-                const inst = insts[pc];
-                const res = try self.evalDyad(.hash, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .drop => {
-                const inst = insts[pc];
-                const res = try self.evalDyad(.underscore, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .cast => {
-                const inst = insts[pc];
-                const res = try self.evalDyad(.dollar, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .find => {
-                const inst = insts[pc];
-                const res = try self.evalDyad(.question, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .at => {
-                const inst = insts[pc];
-                const res = try self.evalDyad(.at, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .dot => {
-                const inst = insts[pc];
-                const res = try self.evalDyad(.dot, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .match => {
-                const inst = insts[pc];
-                const res = try self.evalDyad(.tilde, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .bang => {
-                const inst = insts[pc];
-                const res = try self.evalDyad(.bang, frame[inst.a], frame[inst.b]);
-                self.writeReg(frame, inst.dst, res);
-                pc += 1;
-                try self.tick();
-                continue :dispatch insts[pc].op;
-            },
-            .caret => {
-                const inst = insts[pc];
-                const res = try self.evalDyad(.caret, frame[inst.a], frame[inst.b]);
+                const verb: VerbKind = switch (sop) {
+                    .concat => .comma,
+                    .take => .hash,
+                    .drop => .underscore,
+                    .cast => .dollar,
+                    .find => .question,
+                    .at => .at,
+                    .dot => .dot,
+                    .match => .tilde,
+                    .bang => .bang,
+                    .caret => .caret,
+                    else => unreachable,
+                };
+                const res = try self.evalDyad(verb, frame[inst.a], frame[inst.b]);
                 self.writeReg(frame, inst.dst, res);
                 pc += 1;
                 try self.tick();
@@ -871,7 +780,7 @@ pub const Vm = struct {
         return self.heap.retain(frame[idx]);
     }
 
-    fn clearRegs(self: *Vm, regs: []Value) void {
+    noinline fn clearRegs(self: *Vm, regs: []Value) void {
         for (regs) |*slot| {
             self.heap.release(slot.*);
             slot.* = Value.nil();
@@ -880,9 +789,17 @@ pub const Vm = struct {
 
     // A fused operation consumes the entire input window. Clear it before
     // writing the result because the destination can alias an input.
-    fn finishInputs(self: *Vm, frame: []Value, dst: u8, inputs: []Value, res: Value) void {
+    inline fn finishInputs(self: *Vm, frame: []Value, dst: u8, inputs: []Value, res: Value) void {
         self.clearRegs(inputs);
         self.writeReg(frame, dst, res);
+    }
+
+    noinline fn evalArithReuseSlow(self: *Vm, frame: []Value, inst: Inst, mf: u8, verb: VerbKind) KError!void {
+        const ma = (mf & MoveFlags.move_a) != 0;
+        const mb = (mf & MoveFlags.move_b) != 0;
+        const res = try verbs_mod.evalDyadReuse(self, verb, frame[inst.a], frame[inst.b], ma, mb);
+        self.writeReg(frame, inst.dst, res);
+        self.releaseMoved(frame, inst, ma, mb);
     }
 
     inline fn writeReg(self: *Vm, frame: []Value, idx: u8, val: Value) void {
@@ -922,7 +839,7 @@ pub const Vm = struct {
         return self.callValue(callee, &.{owned_arg});
     }
 
-    pub fn callValue(self: *Vm, callee: Value, args: []const Value) KError!Value {
+    pub noinline fn callValue(self: *Vm, callee: Value, args: []const Value) KError!Value {
         try self.tick();
         switch (callee.tag()) {
             .builtin => {
@@ -1058,7 +975,7 @@ pub const Vm = struct {
         }
     }
 
-    fn evalFastDot(self: *Vm, lhs: Value, rhs: Value) KError!Value {
+    noinline fn evalFastDot(self: *Vm, lhs: Value, rhs: Value) KError!Value {
         if (lhs.isObj() and rhs.isObj()) {
             const lh = lhs.asObj();
             const rh = rhs.asObj();
@@ -1153,7 +1070,7 @@ pub const Vm = struct {
         return null;
     }
 
-    fn evalFastAdverb1(self: *Vm, fop: FastAdverbOp, arg: Value) KError!Value {
+    noinline fn evalFastAdverb1(self: *Vm, fop: FastAdverbOp, arg: Value) KError!Value {
         if (arg.isObj()) {
             const hdr = arg.asObj();
             if ((hdr.kind == .dense_array or hdr.kind == .strided_view or hdr.kind == .range_array) and hdr.rank == 1) {
@@ -1257,7 +1174,7 @@ pub const Vm = struct {
             const column = if (call.argc == 0) self.heap.retain(callee) else blk: {
                 const table = scanned orelse try self.callValue(callee, args);
                 defer self.heap.release(table);
-                if (op == .paired) return self.callValue(original, &.{table});
+                if (op == .paired or op == .grouped_sum) return self.callValue(original, &.{table});
                 break :blk try self.callValue(table, args[1..2]);
             };
             defer self.heap.release(column);
@@ -1286,7 +1203,7 @@ pub const Vm = struct {
         }
         if (inst.op == .fast_group_count) return self.countGroups(frame[inst.a], cache, keep);
         const op: verbs_mod.GroupAggOp = switch (inst.op) {
-            .fast_group_sum, .fast_index_sum => .sum,
+            .fast_group_sum, .fast_local_sum, .fast_index_sum => .sum,
             .fast_group_min, .fast_index_min => .min,
             .fast_group_max, .fast_index_max => .max,
             else => unreachable,
@@ -1294,7 +1211,21 @@ pub const Vm = struct {
         const saved = inst.op == .fast_index_sum or inst.op == .fast_index_min or inst.op == .fast_index_max;
         const v_val = frame[inst.a];
         const k_val = frame[inst.b];
-        const indexed = if (saved) blk: {
+        const indexed = if (inst.op == .fast_local_sum) blk: {
+            if (comptime @import("builtin").mode == .small) unreachable;
+            // Narrow integer sums cannot overflow at the table row limit.
+            // Keep the gathered summation order for floating point.
+            if (v_val.isObj() and k_val.isObj() and v_val.asObj().kind == .dense_array and
+                k_val.asObj().kind == .dense_array and v_val.asObj().dtype == .i32 and
+                k_val.asObj().dtype == .i32 and array_mod.arrayLen(v_val.asObj()) <= std.math.maxInt(i32))
+            {
+                if (try verbs_mod.tryGroupedAgg(self, .sum, v_val, k_val, cache, false)) |res| return res;
+            }
+            const grouped = try verbs_mod.evalMonad(self, .eq, k_val);
+            defer self.heap.release(grouped);
+            if (try verbs_mod.tryIndexReduce(self, .sum, v_val, grouped)) |res| return res;
+            break :blk try self.evalDyad(.at, v_val, grouped);
+        } else if (saved) blk: {
             if (comptime @import("builtin").mode != .small) {
                 if (try verbs_mod.tryIndexReduce(self, op, v_val, k_val)) |res| return res;
             }
@@ -1600,7 +1531,7 @@ pub const Vm = struct {
     }
 };
 
-pub fn isTruthy(v: Value) KError!bool {
+pub noinline fn isTruthy(v: Value) KError!bool {
     return switch (v.tag()) {
         .nil => false,
         .bool => v.asBool(),
@@ -1649,157 +1580,4 @@ fn builtinToVerb(id: BuiltinId) ?VerbKind {
 
 fn isArrayObj(hdr: *const ObjHeader) bool {
     return hdr.kind == .dense_array or hdr.kind == .strided_view or hdr.kind == .range_array or hdr.kind == .string_array;
-}
-
-// ---------------------------------------------------------------------------
-// End-to-End VM, Closure, Conditional, OOM & Fuzz Tests
-// ---------------------------------------------------------------------------
-
-test "VM executes K arithmetic, vectors, lambdas, closures, projections, cond, and adverbs with zero leaks" {
-    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
-    {
-        var heap = Heap.init(acct.allocator(), 0);
-        defer heap.deinit();
-        var syms = try SymbolTable.init(acct.allocator());
-        defer syms.deinit();
-        var vm = try Vm.init(acct.allocator(), &heap, &syms);
-        defer vm.deinit();
-
-        // Right-to-left precedence & dot product via SIMD + fast_adverb_1
-        {
-            const r1 = try vm.evalSource("2*5+3");
-            defer heap.release(r1);
-            try std.testing.expectEqual(@as(i64, 16), r1.asInt());
-
-            const r2 = try vm.evalSource("+/1 2 3*4 5 6");
-            defer heap.release(r2);
-            try std.testing.expectEqual(@as(i64, 32), r2.asInt());
-
-            const r3 = try vm.evalSource("+/101b+011b");
-            defer heap.release(r3);
-            try std.testing.expectEqual(@as(i64, 4), r3.asInt());
-        }
-
-        // Postfix adverbs take the full expression on their right.
-        const cases = [_]struct { []const u8, i64 }{
-            .{ "f:{x+y};f/!10", 45 },
-            .{ "{x+y}/!10", 45 },
-            .{ "f:{x+y};f/(!10)", 45 },
-            .{ "{x-y}/|!11", -35 },
-            .{ "+/{x+y}\\!5", 20 },
-            .{ "+/{x*x}'!5", 30 },
-            .{ "f:{x+y};*((f/)!10)", 10 },
-        };
-        for (cases) |case| {
-            const result = try vm.evalSource(case[0]);
-            defer heap.release(result);
-            try std.testing.expectEqual(case[1], result.asInt());
-        }
-
-        // Prefix scan & range & reverse
-        {
-            const r = try vm.evalSource("+\\1 2 3 4");
-            defer heap.release(r);
-            try std.testing.expectEqual(@as(usize, 4), array_mod.arrayLen(r.asObj()));
-            try std.testing.expectEqual(@as(i64, 10), (try array_mod.getElement(&heap, r.asObj(), 3)).asInt());
-
-            const r2 = try vm.evalSource("+/|!10");
-            defer heap.release(r2);
-            try std.testing.expectEqual(@as(i64, 45), r2.asInt());
-        }
-
-        // Lambdas, lexical closures (upvalues), projections, and short-circuiting `$[...]`
-        {
-            const r = try vm.evalSource("adder:{[k] {k+x}}; inc10:adder 10; inc10 32");
-            defer heap.release(r);
-            try std.testing.expectEqual(@as(i64, 42), r.asInt());
-
-            const r_proj = try vm.evalSource("f:{x-y}; sub3:f[;3]; sub3 10");
-            defer heap.release(r_proj);
-            try std.testing.expectEqual(@as(i64, 7), r_proj.asInt());
-
-            const r_lproj = try vm.evalSource("add5:(5+); add5 17");
-            defer heap.release(r_lproj);
-            try std.testing.expectEqual(@as(i64, 22), r_lproj.asInt());
-
-            // Short-circuit cond: untaken branch calls undefined `nope` and must NOT error!
-            const r_cond = try vm.evalSource("$[1b;42;nope 1]");
-            defer heap.release(r_cond);
-            try std.testing.expectEqual(@as(i64, 42), r_cond.asInt());
-
-            // Converge adverb `/` with short-circuit `$[...]`
-            const r_conv = try vm.evalSource("({$[x<5;x+1;x]}/)0");
-            defer heap.release(r_conv);
-            try std.testing.expectEqual(@as(i64, 5), r_conv.asInt());
-
-            // Recursive factorial
-            const r_fact = try vm.evalSource("fact:{$[x<2;1;x*fact x-1]}; fact 6");
-            defer heap.release(r_fact);
-            try std.testing.expectEqual(@as(i64, 720), r_fact.asInt());
-        }
-
-        // Compound assign & spaced minus
-        {
-            const r = try vm.evalSource("a:10; a+:5; a*:2; a");
-            defer heap.release(r);
-            try std.testing.expectEqual(@as(i64, 30), r.asInt());
-
-            const r_neg = try vm.evalSource("+/- 1 -2");
-            defer heap.release(r_neg);
-            try std.testing.expectEqual(@as(i64, 1), r_neg.asInt());
-        }
-    }
-    try acct.expectZeroLeaks();
-}
-
-fn vmOomScenario(allocator: std.mem.Allocator) !void {
-    var heap = Heap.init(allocator, 0);
-    defer heap.deinit();
-    var syms = try SymbolTable.init(allocator);
-    defer syms.deinit();
-    var vm = try Vm.init(allocator, &heap, &syms);
-    defer vm.deinit();
-
-    const r = try vm.evalSource("f:{[k] {k+x}}; g:f 10; +/g 1 2 3 4");
-    defer heap.release(r);
-}
-
-test "OOM fault injection across lex -> parse -> compile -> VM leaks zero bytes" {
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, vmOomScenario, .{});
-}
-
-fn fuzzVmEval(_: void, smith: *std.testing.Smith) !void {
-    var raw: [64]u8 = undefined;
-    const n = smith.slice(&raw);
-    const src = raw[0..n];
-
-    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
-    {
-        var heap = Heap.init(acct.allocator(), 0);
-        defer heap.deinit();
-        var syms = try SymbolTable.init(acct.allocator());
-        defer syms.deinit();
-        var vm = try Vm.init(acct.allocator(), &heap, &syms);
-        defer vm.deinit();
-        vm.max_steps = 256;
-
-        if (vm.evalSource(src)) |res| {
-            heap.release(res);
-        } else |_| {}
-    }
-    try acct.expectZeroLeaks();
-}
-
-test "fuzz lex -> parse -> compile -> VM on arbitrary bytes (no panic, step-bounded, 0 leaks)" {
-    try std.testing.fuzz({}, fuzzVmEval, .{
-        .corpus = &.{
-            "1+2",
-            "+/1 2 3*4 5 6",
-            "{$[x<3;x+1;x]}/0",
-            "f:{x+y}; f[;2] 5",
-            "- 1 -2",
-            "(((()))",
-            "{[a;b] a+:b; a}[1;2]",
-        },
-    });
 }

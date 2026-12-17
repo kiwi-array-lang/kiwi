@@ -36,10 +36,11 @@ pub fn build(b: *std.Build) void {
     test_step.dependOn(&run_unit_tests.step);
 
     // 2. Native CLI / REPL (`zig build cli`, installed as `zig-out/bin/kiwi`)
+    const entry_optimize: std.builtin.OptimizeMode = optimize;
     const cli_mod = b.createModule(.{
         .root_source_file = b.path("src/main.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = entry_optimize,
         .strip = is_release,
         .unwind_tables = release_unwind,
     });
@@ -61,7 +62,7 @@ pub fn build(b: *std.Build) void {
     const bridge_mod = b.createModule(.{
         .root_source_file = b.path("src/kiwi_bridge.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = entry_optimize,
         .strip = is_release,
         .unwind_tables = release_unwind,
     });
@@ -79,7 +80,7 @@ pub fn build(b: *std.Build) void {
     const bridge_shared_mod = b.createModule(.{
         .root_source_file = b.path("src/kiwi_bridge.zig"),
         .target = target,
-        .optimize = optimize,
+        .optimize = entry_optimize,
         .strip = is_release,
         .unwind_tables = release_unwind,
     });

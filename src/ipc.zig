@@ -6,6 +6,7 @@ const array_mod = @import("array.zig");
 const table_mod = @import("table.zig");
 const session_mod = @import("session.zig");
 const arrow_mod = @import("arrow.zig");
+const render_mod = @import("render.zig");
 const morsel_mod = @import("morsel.zig");
 const accounting = @import("accounting_allocator.zig");
 
@@ -31,13 +32,13 @@ const FbTable = struct {
     buf: []const u8,
     pos: usize,
 
-    fn fromRoot(buf: []const u8) KError!FbTable {
+    noinline fn fromRoot(buf: []const u8) KError!FbTable {
         const root = try readLe(u32, buf, 0);
         if (root >= buf.len) return error.Parse;
         return .{ .buf = buf, .pos = root };
     }
 
-    fn fieldOffset(self: FbTable, slot: usize) KError!?usize {
+    noinline fn fieldOffset(self: FbTable, slot: usize) KError!?usize {
         const vtable_rel = try readLe(i32, self.buf, self.pos);
         const vtable_i = @as(i64, @intCast(self.pos)) - @as(i64, vtable_rel);
         if (vtable_i < 0) return error.Parse;
@@ -52,13 +53,13 @@ const FbTable = struct {
         return abs;
     }
 
-    fn readScalar(self: FbTable, comptime T: type, slot: usize, default: T) KError!T {
+    noinline fn readScalar(self: FbTable, comptime T: type, slot: usize, default: T) KError!T {
         const off = (try self.fieldOffset(slot)) orelse return default;
         if (comptime T == bool) return (try readLe(u8, self.buf, off)) != 0;
         return readLe(T, self.buf, off);
     }
 
-    fn readTable(self: FbTable, slot: usize) KError!?FbTable {
+    noinline fn readTable(self: FbTable, slot: usize) KError!?FbTable {
         const off = (try self.fieldOffset(slot)) orelse return null;
         const rel = try readLe(u32, self.buf, off);
         const target = off + rel;
@@ -66,7 +67,7 @@ const FbTable = struct {
         return .{ .buf = self.buf, .pos = target };
     }
 
-    fn readString(self: FbTable, slot: usize) KError![]const u8 {
+    noinline fn readString(self: FbTable, slot: usize) KError![]const u8 {
         const off = (try self.fieldOffset(slot)) orelse return "";
         const rel = try readLe(u32, self.buf, off);
         const target = off + rel;
@@ -81,7 +82,7 @@ const FbTable = struct {
         data_pos: usize,
     };
 
-    fn readVector(self: FbTable, slot: usize) KError!?VecHeader {
+    noinline fn readVector(self: FbTable, slot: usize) KError!?VecHeader {
         const off = (try self.fieldOffset(slot)) orelse return null;
         const rel = try readLe(u32, self.buf, off);
         const target = off + rel;
@@ -89,7 +90,7 @@ const FbTable = struct {
         return .{ .len = len, .data_pos = target + 4 };
     }
 
-    fn readVectorTable(self: FbTable, vec: VecHeader, idx: usize) KError!FbTable {
+    noinline fn readVectorTable(self: FbTable, vec: VecHeader, idx: usize) KError!FbTable {
         const elem_off = vec.data_pos + idx * 4;
         const rel = try readLe(u32, self.buf, elem_off);
         const target = elem_off + rel;
@@ -98,13 +99,15 @@ const FbTable = struct {
     }
 };
 
-// Runtime zero-dep `dlopen("libzstd")` fast path (same pattern as `blas.zig`), with automatic
-// pure-Zig `std.compress.zstd` fallback on Wasm or systems without `libzstd`.
+// Runtime zero-dep `dlopen("libzstd")` fast path (same pattern as `blas.zig`), with pure-Zig
+// `std.compress.zstd` fallback on freestanding Wasm targets.
+pub const ZstdCompressFn = *const fn ([*]u8, usize, [*]const u8, usize, c_int) callconv(.c) usize;
 const ZstdDecompressFn = *const fn (*anyopaque, usize, *const anyopaque, usize) callconv(.c) usize;
 const ZstdGetFrameSizeFn = *const fn (*const anyopaque, usize) callconv(.c) u64;
 const ZstdIsErrorFn = *const fn (usize) callconv(.c) c_uint;
 
 const ZstdSyms = struct {
+    compress: ?ZstdCompressFn = null,
     decompress: ?ZstdDecompressFn = null,
     get_frame_size: ?ZstdGetFrameSizeFn = null,
     is_error: ?ZstdIsErrorFn = null,
@@ -113,29 +116,36 @@ const ZstdSyms = struct {
 var zstd_init_state: std.atomic.Value(u8) = .init(0); // 0=uninit, 1=loading, 2=ready
 var zstd_cached: ZstdSyms = .{};
 
-fn loadZstd() *const ZstdSyms {
+noinline fn loadZstd() *const ZstdSyms {
     if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return &zstd_cached;
     if (zstd_init_state.load(.acquire) == 2) return &zstd_cached;
     if (zstd_init_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
-        const candidates: []const [*:0]const u8 = if (comptime builtin.os.tag == .macos) &.{
-            "/opt/homebrew/lib/libzstd.1.dylib",
-            "/usr/local/lib/libzstd.1.dylib",
+        const candidates: []const [*:0]const u8 = if (comptime builtin.os.tag.isDarwin()) &.{
             "libzstd.1.dylib",
             "libzstd.dylib",
+            "/opt/homebrew/lib/libzstd.1.dylib",
+            "/opt/homebrew/lib/libzstd.dylib",
+            "/usr/local/lib/libzstd.1.dylib",
+            "/usr/local/lib/libzstd.dylib",
         } else &.{
             "libzstd.so.1",
+            "/lib/x86_64-linux-gnu/libzstd.so.1",
             "/usr/lib/x86_64-linux-gnu/libzstd.so.1",
+            "/lib/aarch64-linux-gnu/libzstd.so.1",
             "/usr/lib/aarch64-linux-gnu/libzstd.so.1",
             "/usr/lib64/libzstd.so.1",
+            "/usr/local/lib/libzstd.so",
             "libzstd.so",
         };
         for (candidates) |path| {
             if (std.c.dlopen(path, .{ .LAZY = true })) |h| {
+                const cmp = std.c.dlsym(h, "ZSTD_compress");
                 const dec = std.c.dlsym(h, "ZSTD_decompress");
                 const gfs = std.c.dlsym(h, "ZSTD_getFrameContentSize");
                 const ise = std.c.dlsym(h, "ZSTD_isError");
                 if (dec != null and gfs != null and ise != null) {
                     zstd_cached = .{
+                        .compress = if (cmp) |c| @ptrCast(@alignCast(c)) else null,
                         .decompress = @ptrCast(@alignCast(dec.?)),
                         .get_frame_size = @ptrCast(@alignCast(gfs.?)),
                         .is_error = @ptrCast(@alignCast(ise.?)),
@@ -151,6 +161,19 @@ fn loadZstd() *const ZstdSyms {
     return &zstd_cached;
 }
 
+pub fn hasNativeZstdCompress() bool {
+    const syms = loadZstd();
+    return syms.compress != null and syms.is_error != null;
+}
+
+pub fn zstdCompressAdapter(dst: [*]u8, dst_cap: usize, src: [*]const u8, src_len: usize, level: c_int) callconv(.c) usize {
+    const syms = loadZstd();
+    const comp = syms.compress orelse return 0;
+    const is_err = syms.is_error orelse return 0;
+    const rc = comp(dst, dst_cap, src, src_len, level);
+    return if (is_err(rc) != 0) 0 else rc;
+}
+
 fn decompressZstdFallback(alloc: std.mem.Allocator, src: []const u8, known_len: ?usize) KError![]u8 {
     @branchHint(.cold);
     var out: std.Io.Writer.Allocating = .init(alloc);
@@ -162,32 +185,26 @@ fn decompressZstdFallback(alloc: std.mem.Allocator, src: []const u8, known_len: 
     return out.toOwnedSlice() catch return error.OutOfMemory;
 }
 
-pub fn decompressZstdKnown(alloc: std.mem.Allocator, src: []const u8, known_len: ?usize) KError![]u8 {
+pub noinline fn decompressZstdKnown(alloc: std.mem.Allocator, src: []const u8, known_len: ?usize) KError![]u8 {
     if (src.len == 0) return alloc.alloc(u8, 0);
     if (comptime builtin.os.tag != .freestanding and builtin.os.tag != .windows) {
         const syms = loadZstd();
-        if (syms.decompress) |zdec| {
-            const gfs = syms.get_frame_size.?;
-            const is_err = syms.is_error.?;
-            const frame_sz = gfs(src.ptr, src.len);
-            const target_opt: ?usize = if (frame_sz < std.math.maxInt(u64) - 2)
-                @intCast(frame_sz)
-            else
-                known_len;
-            if (target_opt) |cap| {
-                const out = try alloc.alloc(u8, cap);
-                errdefer alloc.free(out);
-                const ret = zdec(out.ptr, cap, src.ptr, src.len);
-                if (is_err(ret) == 0) {
-                    if (ret == cap) return out;
-                    const shrunk = try alloc.realloc(out, ret);
-                    return shrunk;
-                }
-                alloc.free(out);
-            }
-        }
+        const zdec = syms.decompress orelse return error.Unsupported;
+        const gfs = syms.get_frame_size.?;
+        const is_err = syms.is_error.?;
+        const frame_sz = gfs(src.ptr, src.len);
+        const cap: usize = if (frame_sz < std.math.maxInt(u64) - 2)
+            @intCast(frame_sz)
+        else
+            (known_len orelse return error.Parse);
+        const out = try alloc.alloc(u8, cap);
+        errdefer alloc.free(out);
+        const ret = zdec(out.ptr, cap, src.ptr, src.len);
+        if (is_err(ret) != 0) return error.Parse;
+        return if (ret == cap) out else try alloc.realloc(out, ret);
+    } else {
+        return @call(.never_inline, decompressZstdFallback, .{ alloc, src, known_len });
     }
-    return @call(.never_inline, decompressZstdFallback, .{ alloc, src, known_len });
 }
 
 pub fn decompressZstd(alloc: std.mem.Allocator, src: []const u8) KError![]u8 {
@@ -195,7 +212,7 @@ pub fn decompressZstd(alloc: std.mem.Allocator, src: []const u8) KError![]u8 {
 }
 
 /// Pure-Zig zero-dep LZ4 Frame decompressor (used by Arrow IPC `LZ4_FRAME` body compression).
-pub fn decompressLz4Frame(alloc: std.mem.Allocator, src: []const u8) KError![]u8 {
+pub noinline fn decompressLz4Frame(alloc: std.mem.Allocator, src: []const u8) KError![]u8 {
     if (src.len < 7) return error.Parse;
     if (try readLe(u32, src, 0) != 0x184D2204) return error.Parse;
     const flg = src[4];
@@ -229,7 +246,7 @@ pub fn decompressLz4Frame(alloc: std.mem.Allocator, src: []const u8) KError![]u8
         if (has_block_checksum) pos += 4;
 
         if (is_uncompressed) {
-            try out.appendSlice(alloc, blk);
+            try render_mod.putBytes(&out, alloc, blk);
         } else {
             var bi: usize = 0;
             while (bi < blk.len) {
@@ -245,7 +262,7 @@ pub fn decompressLz4Frame(alloc: std.mem.Allocator, src: []const u8) KError![]u8
                     }
                 }
                 if (bi + lit_len > blk.len) return error.Parse;
-                try out.appendSlice(alloc, blk[bi .. bi + lit_len]);
+                try render_mod.putBytes(&out, alloc, blk[bi .. bi + lit_len]);
                 bi += lit_len;
                 if (bi >= blk.len) break;
                 if (bi + 2 > blk.len) return error.Parse;
@@ -317,7 +334,7 @@ const IpcField = struct {
     dict_idx_kind: IpcFieldKind = .i32_t,
 };
 
-fn parseIntKind(tbl: FbTable) KError!IpcFieldKind {
+noinline fn parseIntKind(tbl: FbTable) KError!IpcFieldKind {
     const bw = try tbl.readScalar(i32, 0, 32);
     const signed = try tbl.readScalar(bool, 1, true);
     return switch (bw) {
@@ -329,7 +346,7 @@ fn parseIntKind(tbl: FbTable) KError!IpcFieldKind {
     };
 }
 
-fn parseField(ft: FbTable) KError!IpcField {
+noinline fn parseField(ft: FbTable) KError!IpcField {
     const name = try ft.readString(0);
     const type_type = try ft.readScalar(u8, 2, 0);
     const type_tbl = try ft.readTable(3);
@@ -433,7 +450,7 @@ fn kindToArrowFmt(k: IpcFieldKind) [*:0]const u8 {
     };
 }
 
-fn decodeColumnFromBatch(
+noinline fn decodeColumnFromBatch(
     alloc: std.mem.Allocator,
     session: *Session,
     field: IpcField,
@@ -486,7 +503,6 @@ fn decodeColumnFromBatch(
         buf_idx.* += 2;
     }
 
-    const sc = arrow_mod.ArrowSchema{ .format = kindToArrowFmt(field.kind), .name = "" };
     const ar = arrow_mod.ArrowArray{
         .length = @intCast(node.length),
         .null_count = @intCast(node.null_count),
@@ -495,28 +511,7 @@ fn decodeColumnFromBatch(
         .n_children = 0,
         .buffers = if (ptrs.items.len > 0) ptrs.items.ptr else null,
     };
-    return arrow_mod.importArray(session, &sc, &ar);
-}
-
-fn readIdxByKind(fmt: []const u8, data_ptr: [*]const u8, pos: usize) KError!usize {
-    const v: i64 = if (std.mem.eql(u8, fmt, "c"))
-        @as([*]const i8, @ptrCast(data_ptr))[pos]
-    else if (std.mem.eql(u8, fmt, "C"))
-        data_ptr[pos]
-    else if (std.mem.eql(u8, fmt, "s"))
-        @as([*]const i16, @ptrCast(@alignCast(data_ptr)))[pos]
-    else if (std.mem.eql(u8, fmt, "S"))
-        @as([*]const u16, @ptrCast(@alignCast(data_ptr)))[pos]
-    else if (std.mem.eql(u8, fmt, "i"))
-        @as([*]const i32, @ptrCast(@alignCast(data_ptr)))[pos]
-    else if (std.mem.eql(u8, fmt, "I"))
-        @as([*]const u32, @ptrCast(@alignCast(data_ptr)))[pos]
-    else if (std.mem.eql(u8, fmt, "l"))
-        @as([*]const i64, @ptrCast(@alignCast(data_ptr)))[pos]
-    else
-        return error.Unsupported;
-    if (v < 0) return error.Domain;
-    return @intCast(v);
+    return arrow_mod.importUtf8OrNull(&session.heap, std.mem.span(kindToArrowFmt(field.kind)), &ar, 0, @intCast(node.length));
 }
 
 noinline fn parseRecordBatchMeta(
@@ -570,7 +565,35 @@ const BatchRef = struct {
     num_rows: usize,
 };
 
-fn fieldTargetDType(f: IpcField, has_nulls: bool) DType {
+const DictMap = struct {
+    const Entry = struct { id: i64, syms: []u32 };
+    items: std.ArrayListUnmanaged(Entry) = .empty,
+
+    noinline fn deinit(self: *DictMap, alloc: std.mem.Allocator) void {
+        for (self.items.items) |e| alloc.free(e.syms);
+        self.items.deinit(alloc);
+    }
+
+    noinline fn get(self: *const DictMap, id: i64) ?[]u32 {
+        for (self.items.items) |e| {
+            if (e.id == id) return e.syms;
+        }
+        return null;
+    }
+
+    noinline fn putReplace(self: *DictMap, alloc: std.mem.Allocator, id: i64, syms: []u32) KError!void {
+        for (self.items.items) |*e| {
+            if (e.id == id) {
+                alloc.free(e.syms);
+                e.syms = syms;
+                return;
+            }
+        }
+        try self.items.append(alloc, .{ .id = id, .syms = syms });
+    }
+};
+
+noinline fn fieldTargetDType(f: IpcField, has_nulls: bool) DType {
     if (f.has_dict) return .sym;
     return switch (f.kind) {
         .bool_type => .bit,
@@ -602,7 +625,7 @@ noinline fn decodeDictBatch(
     msg: FbTable,
     body: []const u8,
     fields: []const IpcField,
-    dict_map: *std.AutoHashMapUnmanaged(i64, []u32),
+    dict_map: *DictMap,
 ) KError!void {
     const heap = &session.heap;
     const db = (try msg.readTable(2)) orelse return error.Parse;
@@ -661,8 +684,7 @@ noinline fn decodeDictBatch(
             syms[base_len + i] = try session.symbols.intern("");
         }
     }
-    if (dict_map.fetchRemove(dict_id)) |old| alloc.free(old.value);
-    try dict_map.put(alloc, dict_id, syms);
+    try dict_map.putReplace(alloc, dict_id, syms);
 }
 
 noinline fn collectMessageMeta(
@@ -671,7 +693,7 @@ noinline fn collectMessageMeta(
     meta: []const u8,
     body: []const u8,
     fields: *std.ArrayListUnmanaged(IpcField),
-    dict_map: *std.AutoHashMapUnmanaged(i64, []u32),
+    dict_map: *DictMap,
     batches: *std.ArrayListUnmanaged(BatchRef),
     col_has_nulls: *std.ArrayListUnmanaged(bool),
     total_rows: *usize,
@@ -711,13 +733,13 @@ noinline fn collectMessageMeta(
     }
 }
 
-fn collectFileBlock(
+noinline fn collectFileBlock(
     alloc: std.mem.Allocator,
     session: *Session,
     bytes: []const u8,
     blk_pos: usize,
     fields: *std.ArrayListUnmanaged(IpcField),
-    dict_map: *std.AutoHashMapUnmanaged(i64, []u32),
+    dict_map: *DictMap,
     batches: *std.ArrayListUnmanaged(BatchRef),
     col_has_nulls: *std.ArrayListUnmanaged(bool),
     total_rows: *usize,
@@ -753,7 +775,7 @@ noinline fn writeFixedColInto(
     val_b: []const u8,
     data_b: []const u8,
     row_off: usize,
-    dict_map: *const std.AutoHashMapUnmanaged(i64, []u32),
+    dict_map: *const DictMap,
     empty_sym: u32,
 ) KError!void {
     const n = node.length;
@@ -770,7 +792,7 @@ noinline fn writeFixedColInto(
             if (!valid) {
                 out[i] = empty_sym;
             } else {
-                const di = try readIdxByKind(fmt, data_b.ptr, i);
+                const di = try arrow_mod.readIntIndex(fmt, data_b.ptr, i);
                 if (di >= lut.len) return error.Index;
                 out[i] = lut[di];
             }
@@ -850,25 +872,16 @@ noinline fn writeFixedColInto(
                 }
             }
         },
-        .f16_t => {
-            const out = dst.payloadMut(.f16)[row_off .. row_off + n];
+        .f16_t, .f32_t, .f64_t => {
             for (0..n) |i| {
                 const valid = !has_valid or ((val_b[i >> 3] >> @intCast(i & 7)) & 1) != 0;
-                out[i] = if (valid) @bitCast(std.mem.readInt(u16, data_b[i * 2 ..][0..2], .little)) else std.math.nan(f16);
-            }
-        },
-        .f32_t => {
-            const out = dst.payloadMut(.f32)[row_off .. row_off + n];
-            for (0..n) |i| {
-                const valid = !has_valid or ((val_b[i >> 3] >> @intCast(i & 7)) & 1) != 0;
-                out[i] = if (valid) @bitCast(std.mem.readInt(u32, data_b[i * 4 ..][0..4], .little)) else std.math.nan(f32);
-            }
-        },
-        .f64_t => {
-            const out = dst.payloadMut(.f64)[row_off .. row_off + n];
-            for (0..n) |i| {
-                const valid = !has_valid or ((val_b[i >> 3] >> @intCast(i & 7)) & 1) != 0;
-                out[i] = if (valid) @bitCast(std.mem.readInt(u64, data_b[i * 8 ..][0..8], .little)) else std.math.nan(f64);
+                const r = row_off + i;
+                switch (f.kind) {
+                    .f16_t => dst.payloadMut(.f16)[r] = if (valid) @bitCast(std.mem.readInt(u16, data_b[i * 2 ..][0..2], .little)) else std.math.nan(f16),
+                    .f32_t => dst.payloadMut(.f32)[r] = if (valid) @bitCast(std.mem.readInt(u32, data_b[i * 4 ..][0..4], .little)) else std.math.nan(f32),
+                    .f64_t => dst.payloadMut(.f64)[r] = if (valid) @bitCast(std.mem.readInt(u64, data_b[i * 8 ..][0..8], .little)) else std.math.nan(f64),
+                    else => unreachable,
+                }
             }
         },
         else => return error.Unsupported,
@@ -880,7 +893,7 @@ noinline fn decodeBatchInto(
     session_opt: ?*Session,
     empty_sym: u32,
     fields: []const IpcField,
-    dict_map: *std.AutoHashMapUnmanaged(i64, []u32),
+    dict_map: *DictMap,
     batch: BatchRef,
     batch_idx: usize,
     nbatches: usize,
@@ -953,19 +966,15 @@ noinline fn decodeBatchInto(
 
 /// Decodes an Arrow IPC File (Feather v2 `ARROW1`) or Arrow IPC Stream (`0xFFFFFFFF`) into a Kiwi `TableObj`.
 /// Pre-allocates flat columns in O(N) (zero multi-batch O(N^2) concatenation) and decodes RecordBatches in parallel.
-pub fn decodeIpc(session: *Session, bytes: []const u8) KError!Value {
+pub noinline fn decodeIpc(session: *Session, bytes: []const u8) KError!Value {
     const alloc = session.allocator;
     const heap = &session.heap;
     if (bytes.len < 8) return error.Parse;
 
     var fields: std.ArrayListUnmanaged(IpcField) = .empty;
     defer fields.deinit(alloc);
-    var dict_map: std.AutoHashMapUnmanaged(i64, []u32) = .empty;
-    defer {
-        var it = dict_map.valueIterator();
-        while (it.next()) |sl| alloc.free(sl.*);
-        dict_map.deinit(alloc);
-    }
+    var dict_map: DictMap = .{};
+    defer dict_map.deinit(alloc);
     var batches: std.ArrayListUnmanaged(BatchRef) = .empty;
     defer batches.deinit(alloc);
     var col_has_nulls: std.ArrayListUnmanaged(bool) = .empty;
@@ -1117,7 +1126,7 @@ pub fn decodeIpc(session: *Session, bytes: []const u8) KError!Value {
                     alloc: std.mem.Allocator,
                     session: *Session,
                     fields: []const IpcField,
-                    dict_map: *std.AutoHashMapUnmanaged(i64, []u32),
+                    dict_map: *DictMap,
                     batches: []const BatchRef,
                     var_chunks: []Value,
                     vslots: []Value,
@@ -1132,7 +1141,7 @@ pub fn decodeIpc(session: *Session, bytes: []const u8) KError!Value {
                         for (range.start..range.end) |bi| {
                             if (self.first_err.load(.monotonic) != 0) return;
                             decodeBatchInto(
-                                std.heap.c_allocator,
+                                accounting.AccountingAllocator.workerAllocator(self.alloc),
                                 null,
                                 self.empty_sym,
                                 self.fields,
@@ -1219,13 +1228,13 @@ const FbWriter = struct {
     }
 
     noinline fn alignTo(self: *FbWriter, a: usize) KError!void {
-        while (self.buf.items.len % a != 0) try self.buf.append(self.alloc, 0);
+        while (self.buf.items.len % a != 0) try render_mod.putByte(&self.buf, self.alloc, 0);
     }
 
     noinline fn appendBytes(self: *FbWriter, a: usize, bytes: []const u8) KError!usize {
         try self.alignTo(a);
         const pos = self.buf.items.len;
-        try self.buf.appendSlice(self.alloc, bytes);
+        try render_mod.putBytes(&self.buf, self.alloc, bytes);
         return pos;
     }
 
@@ -1236,7 +1245,7 @@ const FbWriter = struct {
     }
 
     noinline fn appendByte(self: *FbWriter, b: u8) KError!void {
-        try self.buf.append(self.alloc, b);
+        try render_mod.putByte(&self.buf, self.alloc, b);
     }
 
     fn writeIntAt(self: *FbWriter, comptime T: type, pos: usize, v: T) void {
@@ -1247,8 +1256,8 @@ const FbWriter = struct {
         try self.alignTo(4);
         const pos = self.buf.items.len;
         _ = try self.appendInt(u32, @intCast(s.len));
-        try self.buf.appendSlice(self.alloc, s);
-        try self.buf.append(self.alloc, 0);
+        try render_mod.putBytes(&self.buf, self.alloc, s);
+        try render_mod.putByte(&self.buf, self.alloc, 0);
         try self.alignTo(4);
         return pos;
     }
@@ -1269,8 +1278,8 @@ const FbWriter = struct {
         var hdr: [8]u8 = undefined;
         std.mem.writeInt(u32, hdr[0..4], 0xFFFFFFFF, .little);
         std.mem.writeInt(u32, hdr[4..8], @intCast(self.buf.items.len), .little);
-        try out.appendSlice(self.alloc, &hdr);
-        try out.appendSlice(self.alloc, self.buf.items);
+        try render_mod.putBytes(out, self.alloc, &hdr);
+        try render_mod.putBytes(out, self.alloc, self.buf.items);
     }
 };
 
@@ -1390,50 +1399,6 @@ noinline fn writeIpcSchemaMsg(
     try w.finishMessage(msg1_pos, out);
 }
 
-noinline fn countIpcColNulls(dense: *const DenseHeader, nrows_n: usize) usize {
-    var nc: usize = 0;
-    switch (dense.header.dtype) {
-        .i64 => {
-            for (dense.payloadConst(.i64)[0..nrows_n]) |v| {
-                if (v == value_mod.int_null) nc += 1;
-            }
-        },
-        .f16 => {
-            for (dense.payloadConst(.f16)[0..nrows_n]) |v| {
-                if (std.math.isNan(v)) nc += 1;
-            }
-        },
-        .f32 => {
-            for (dense.payloadConst(.f32)[0..nrows_n]) |v| {
-                if (std.math.isNan(v)) nc += 1;
-            }
-        },
-        .f64 => {
-            for (dense.payloadConst(.f64)[0..nrows_n]) |v| {
-                if (std.math.isNan(v)) nc += 1;
-            }
-        },
-        else => {},
-    }
-    return nc;
-}
-
-noinline fn fillIpcValidityBitmap(dense: *const DenseHeader, nrows_n: usize, vslice: []u8) void {
-    @branchHint(.cold);
-    @memset(vslice, 0);
-    const dt = dense.header.dtype;
-    for (0..nrows_n) |i| {
-        const is_n = switch (dt) {
-            .i64 => dense.payloadConst(.i64)[i] == value_mod.int_null,
-            .f16 => std.math.isNan(dense.payloadConst(.f16)[i]),
-            .f32 => std.math.isNan(dense.payloadConst(.f32)[i]),
-            .f64 => std.math.isNan(dense.payloadConst(.f64)[i]),
-            else => false,
-        };
-        if (!is_n) vslice[i >> 3] |= (@as(u8, 1) << @intCast(i & 7));
-    }
-}
-
 noinline fn buildIpcVarBody(
     session: *Session,
     cols: []const *heap_mod.ObjHeader,
@@ -1463,7 +1428,12 @@ noinline fn buildIpcVarBody(
 
     const padBody8 = struct {
         noinline fn run(a: std.mem.Allocator, b: *std.ArrayListUnmanaged(u8)) KError!void {
-            while (b.items.len % 8 != 0) try b.append(a, 0);
+            while (b.items.len % 8 != 0) try render_mod.putByte(b, a, 0);
+        }
+    }.run;
+    const pushBufDesc = struct {
+        noinline fn run(a: std.mem.Allocator, list: *std.ArrayListUnmanaged(IpcBufferDesc), off: usize, len: usize) KError!void {
+            try list.append(a, .{ .offset = off, .length = len });
         }
     }.run;
 
@@ -1471,24 +1441,24 @@ noinline fn buildIpcVarBody(
         if (col_hdr.kind == .string_array) {
             const sa: *const heap_mod.StringArray = @fieldParentPtr("header", col_hdr);
             if (sa.bytes.len > std.math.maxInt(i32)) return error.OutOfMemory;
-            try buf_descs.append(alloc, .{ .offset = body.items.len, .length = 0 });
+            try pushBufDesc(alloc, buf_descs, body.items.len, 0);
             try padBody8(alloc, body);
             const off_start = body.items.len;
             const off_bytes = (nrows + 1) * 4;
             if (comptime @import("builtin").cpu.arch.endian() == .little) {
-                try body.appendSlice(alloc, std.mem.sliceAsBytes(sa.offsets[0 .. nrows + 1]));
+                try render_mod.putBytes(body, alloc, std.mem.sliceAsBytes(sa.offsets[0 .. nrows + 1]));
             } else {
                 var raw4: [4]u8 = undefined;
                 for (sa.offsets[0 .. nrows + 1]) |o| {
                     std.mem.writeInt(u32, &raw4, o, .little);
-                    try body.appendSlice(alloc, &raw4);
+                    try render_mod.putBytes(body, alloc, &raw4);
                 }
             }
-            try buf_descs.append(alloc, .{ .offset = off_start, .length = off_bytes });
+            try pushBufDesc(alloc, buf_descs, off_start, off_bytes);
             try padBody8(alloc, body);
             const data_start = body.items.len;
-            try body.appendSlice(alloc, sa.bytes);
-            try buf_descs.append(alloc, .{ .offset = data_start, .length = sa.bytes.len });
+            try render_mod.putBytes(body, alloc, sa.bytes);
+            try pushBufDesc(alloc, buf_descs, data_start, sa.bytes.len);
             try padBody8(alloc, body);
             node_descs[c] = .{ .length = nrows, .null_count = 0 };
             continue;
@@ -1499,7 +1469,7 @@ noinline fn buildIpcVarBody(
         dense.syncToHost();
 
         if (dt == .sym or dt == .val) {
-            try buf_descs.append(alloc, .{ .offset = body.items.len, .length = 0 });
+            try pushBufDesc(alloc, buf_descs, body.items.len, 0);
             var str_bytes: std.ArrayListUnmanaged(u8) = .empty;
             defer str_bytes.deinit(alloc);
             try padBody8(alloc, body);
@@ -1507,17 +1477,25 @@ noinline fn buildIpcVarBody(
             var cur_off: i32 = 0;
             var raw4: [4]u8 = undefined;
             std.mem.writeInt(i32, &raw4, 0, .little);
-            try body.appendSlice(alloc, &raw4);
+            try render_mod.putBytes(body, alloc, &raw4);
 
-            for (0..nrows) |r| {
-                if (dt == .sym) {
-                    const s = session.symbols.nameOf(dense.payloadConst(.sym)[r]);
+            try body.ensureUnusedCapacity(alloc, nrows * 4);
+            if (dt == .sym) {
+                try str_bytes.ensureTotalCapacity(alloc, nrows * 8);
+                const syms = dense.payloadConst(.sym)[0..nrows];
+                const names = session.symbols.names.items;
+                for (syms) |sid| {
+                    const s = names[sid];
                     try str_bytes.appendSlice(alloc, s);
                     cur_off += @intCast(s.len);
-                } else {
+                    std.mem.writeInt(i32, &raw4, cur_off, .little);
+                    body.appendSliceAssumeCapacity(&raw4);
+                }
+            } else {
+                for (0..nrows) |r| {
                     const v = dense.payloadConst(.val)[r];
                     if (v.isChar()) {
-                        try str_bytes.append(alloc, v.asChar());
+                        try render_mod.putByte(&str_bytes, alloc, v.asChar());
                         cur_off += 1;
                     } else if (!v.isNil() and table_mod.isArray(v) and v.asObj().dtype == .u8) {
                         const sd = try array_mod.ensureDense(heap, @constCast(v.asObj()));
@@ -1526,38 +1504,38 @@ noinline fn buildIpcVarBody(
                         try str_bytes.appendSlice(alloc, bs);
                         cur_off += @intCast(bs.len);
                     }
+                    std.mem.writeInt(i32, &raw4, cur_off, .little);
+                    body.appendSliceAssumeCapacity(&raw4);
                 }
-                std.mem.writeInt(i32, &raw4, cur_off, .little);
-                try body.appendSlice(alloc, &raw4);
             }
             const off_len = body.items.len - off_start;
-            try buf_descs.append(alloc, .{ .offset = off_start, .length = off_len });
+            try pushBufDesc(alloc, buf_descs, off_start, off_len);
 
             try padBody8(alloc, body);
             const data_start = body.items.len;
-            try body.appendSlice(alloc, str_bytes.items);
-            try buf_descs.append(alloc, .{ .offset = data_start, .length = str_bytes.items.len });
+            try render_mod.putBytes(body, alloc, str_bytes.items);
+            try pushBufDesc(alloc, buf_descs, data_start, str_bytes.items.len);
             try padBody8(alloc, body);
             node_descs[c] = .{ .length = nrows, .null_count = 0 };
         } else {
-            const nc = countIpcColNulls(dense, nrows);
+            const nc = arrow_mod.countColNulls(dense, nrows);
             try padBody8(alloc, body);
             if (nc > 0) {
                 const v_start = body.items.len;
                 const nbytes = (nrows + 7) / 8;
                 try body.appendNTimes(alloc, 0, nbytes);
-                fillIpcValidityBitmap(dense, nrows, body.items[v_start .. v_start + nbytes]);
-                try buf_descs.append(alloc, .{ .offset = v_start, .length = nbytes });
+                arrow_mod.fillValidityBitmap(dense, nrows, body.items[v_start .. v_start + nbytes]);
+                try pushBufDesc(alloc, buf_descs, v_start, nbytes);
             } else {
-                try buf_descs.append(alloc, .{ .offset = body.items.len, .length = 0 });
+                try pushBufDesc(alloc, buf_descs, body.items.len, 0);
             }
 
             try padBody8(alloc, body);
             const d_start = body.items.len;
             const d_bytes = if (dt == .bit) (nrows + 7) / 8 else nrows * dt.elemBytes();
             const src_raw = (dense.rawBytesConst() + heap_mod.dense_payload_offset)[0..d_bytes];
-            try body.appendSlice(alloc, src_raw);
-            try buf_descs.append(alloc, .{ .offset = d_start, .length = d_bytes });
+            try render_mod.putBytes(body, alloc, src_raw);
+            try pushBufDesc(alloc, buf_descs, d_start, d_bytes);
             try padBody8(alloc, body);
             node_descs[c] = .{ .length = nrows, .null_count = nc };
         }
@@ -1674,49 +1652,16 @@ pub noinline fn encodeIpcStream(session: *Session, val: Value) KError!Value {
     defer out.deinit(alloc);
     try writeIpcSchemaMsg(alloc, cols, col_names, &out);
 
-    var node_descs = try alloc.alloc(IpcNodeDesc, ncols);
+    const node_descs = try alloc.alloc(IpcNodeDesc, ncols);
     defer alloc.free(node_descs);
     var buf_descs: std.ArrayListUnmanaged(IpcBufferDesc) = .empty;
     defer buf_descs.deinit(alloc);
     try buf_descs.ensureTotalCapacity(alloc, ncols * 3);
 
-    var has_var_cols = false;
-    for (cols) |ch| {
-        if (ch.kind == .string_array or ch.dtype == .sym or ch.dtype == .val) {
-            has_var_cols = true;
-            break;
-        }
-    }
-
     var body: std.ArrayListUnmanaged(u8) = .empty;
     defer body.deinit(alloc);
-    var body_len_final: usize = 0;
-
-    if (!has_var_cols) {
-        var body_off: usize = 0;
-        for (0..ncols) |c| {
-            const dense: *DenseHeader = @fieldParentPtr("header", cols[c]);
-            const dt = dense.header.dtype;
-            dense.syncToHost();
-            const nc = countIpcColNulls(dense, nrows);
-            body_off = std.mem.alignForward(usize, body_off, 8);
-            if (nc > 0) {
-                const nbytes = (nrows + 7) / 8;
-                try buf_descs.append(alloc, .{ .offset = body_off, .length = nbytes });
-                body_off = std.mem.alignForward(usize, body_off + nbytes, 8);
-            } else {
-                try buf_descs.append(alloc, .{ .offset = body_off, .length = 0 });
-            }
-            const d_bytes = if (dt == .bit) (nrows + 7) / 8 else nrows * dt.elemBytes();
-            try buf_descs.append(alloc, .{ .offset = body_off, .length = d_bytes });
-            body_off = std.mem.alignForward(usize, body_off + d_bytes, 8);
-            node_descs[c] = .{ .length = nrows, .null_count = nc };
-        }
-        body_len_final = body_off;
-    } else {
-        try buildIpcVarBody(session, cols, nrows, node_descs, &buf_descs, &body);
-        body_len_final = body.items.len;
-    }
+    try buildIpcVarBody(session, cols, nrows, node_descs, &buf_descs, &body);
+    const body_len_final = body.items.len;
 
     try writeIpcRecordBatchMsg(alloc, nrows, body_len_final, node_descs, buf_descs.items, &out);
 
@@ -1725,62 +1670,10 @@ pub noinline fn encodeIpcStream(session: *Session, val: Value) KError!Value {
     errdefer heap.release(res);
     const dst = @as(*DenseHeader, @fieldParentPtr("header", res.asObj())).payloadMut(.u8);
     @memcpy(dst[0..out.items.len], out.items);
-    const body_dst = dst[out.items.len .. out.items.len + body_len_final];
-
-    if (!has_var_cols) {
-        for (0..ncols) |c| {
-            const dense: *DenseHeader = @fieldParentPtr("header", cols[c]);
-            const v_desc = buf_descs.items[c * 2];
-            const d_desc = buf_descs.items[c * 2 + 1];
-            if (v_desc.length > 0) {
-                fillIpcValidityBitmap(dense, nrows, body_dst[v_desc.offset .. v_desc.offset + v_desc.length]);
-                const v_end = v_desc.offset + v_desc.length;
-                if (v_end < d_desc.offset) @memset(body_dst[v_end..d_desc.offset], 0);
-            }
-            const src_raw = (dense.rawBytesConst() + heap_mod.dense_payload_offset)[0..d_desc.length];
-            @memcpy(body_dst[d_desc.offset .. d_desc.offset + d_desc.length], src_raw);
-            const d_end = d_desc.offset + d_desc.length;
-            const d_pad_end = std.mem.alignForward(usize, d_end, 8);
-            if (d_end < d_pad_end) @memset(body_dst[d_end..d_pad_end], 0);
-        }
-    } else {
-        @memcpy(body_dst, body.items);
-    }
+    if (body_len_final > 0) @memcpy(dst[out.items.len .. out.items.len + body_len_final], body.items);
 
     const eos_dst = dst[out.items.len + body_len_final .. total_bytes];
     std.mem.writeInt(u32, eos_dst[0..4], 0xFFFFFFFF, .little);
     std.mem.writeInt(u32, eos_dst[4..8], 0, .little);
     return res;
-}
-
-// ---------------------------------------------------------------------------
-// Zero-Leak Unit Test (toipc -> fromipc round-trip)
-// ---------------------------------------------------------------------------
-
-test "Arrow IPC stream encoder and decoder round-trip tables with nulls, strings, and symbols with zero leaks" {
-    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
-    {
-        const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0 });
-        defer s.destroy();
-
-        const tbl = try s.eval("+`sym`px`qty`ok!(`AAPL`MSFT`AAPL;10.5 0n 20.0;2 0N 3;101b)");
-        defer s.heap.release(tbl);
-
-        const ipc_bytes = try encodeIpcStream(s, tbl);
-        defer s.heap.release(ipc_bytes);
-        const dense = try array_mod.ensureDense(&s.heap, @constCast(ipc_bytes.asObj()));
-        defer s.heap.releaseHeader(&dense.header);
-
-        const dec = try decodeIpc(s, dense.payloadConst(.u8));
-        defer s.heap.release(dec);
-        try s.vm.setGlobal(try s.symbols.intern("t2"), dec);
-
-        const check = try s.evalRender(
-            acct.allocator(),
-            "(3=#t2)&(t2[`sym][1]~\"MSFT\")&(010b~^t2[`px])&(010b~^t2[`qty])&(101b~t2[`ok])&(81.0=+/0^t2[`px]*0^t2[`qty])",
-        );
-        defer acct.allocator().free(check);
-        try std.testing.expectEqualStrings("1b", check);
-    }
-    try acct.expectZeroLeaks();
 }

@@ -447,7 +447,7 @@ pub fn emitStableHlo(buf: []u8, key: ExecKey) ![]u8 {
 
     switch (key.kind) {
         .unary => {
-            const op_name = switch (@as(UnaryOp, @enumFromInt(key.op))) {
+            const op_name = switch (@as(UnaryOp, @fromBackingInt(@intCast(key.op)))) {
                 .exp => "stablehlo.exponential",
                 .log => "stablehlo.log",
                 .sin => "stablehlo.sine",
@@ -501,7 +501,7 @@ pub fn emitStableHlo(buf: []u8, key: ExecKey) ![]u8 {
             try w.writeAll("\n  }\n}\n");
         },
         .reduce => {
-            const rop: ReduceOp = @enumFromInt(key.op);
+            const rop: ReduceOp = @fromBackingInt(@intCast(key.op));
             const init_lit = switch (rop) {
                 .sum => "0.000000e+00",
                 .min => "0x7F800000", // +Inf f32
@@ -567,7 +567,7 @@ pub fn emitStableHlo(buf: []u8, key: ExecKey) ![]u8 {
             try w.writeAll("\n  }\n}\n");
         },
         .reduce_rows => {
-            const rop: ReduceOp = @enumFromInt(key.op);
+            const rop: ReduceOp = @fromBackingInt(@intCast(key.op));
             const adt = (key.flags >> 2) & 3;
             const a_elem: []const u8 = if (adt == 2) "bf16" else if (adt == 1) "f16" else "f32";
             const init_lit = switch (rop) {
@@ -1526,7 +1526,7 @@ pub const TpuContext = struct {
     pub fn unaryF32Resident(self: *TpuContext, op: UnaryOp, a_dense: *const DenseHeader, out_dense: *DenseHeader, n: usize) bool {
         if (comptime !is_tpu_host) return false;
         const sh = denseShape2D(a_dense, n);
-        const exec = self.getOrCompile(.{ .kind = .unary, .op = @intFromEnum(op), .flags = 0, .d0 = sh.d0, .d1 = sh.d1, .d2 = 0 }) orelse return false;
+        const exec = self.getOrCompile(.{ .kind = .unary, .op = @backingInt(op), .flags = 0, .d0 = sh.d0, .d1 = sh.d1, .d2 = 0 }) orelse return false;
         const a_buf = self.ensureResident(a_dense, sh.d0, sh.d1) orelse return false;
         const out_buf = self.executeOne(exec, &.{a_buf}) orelse return false;
         return self.attachResidentOutput(out_dense, out_buf, n * @sizeOf(f32), sh.d0, sh.d1);
@@ -1558,7 +1558,7 @@ pub const TpuContext = struct {
         if (comptime !is_tpu_host) return null;
         if (n == 0) return null;
         const sh = denseShape2D(a_dense, n);
-        const exec = self.getOrCompile(.{ .kind = .reduce, .op = @intFromEnum(rop), .flags = 0, .d0 = sh.d0, .d1 = sh.d1, .d2 = 0 }) orelse return null;
+        const exec = self.getOrCompile(.{ .kind = .reduce, .op = @backingInt(rop), .flags = 0, .d0 = sh.d0, .d1 = sh.d1, .d2 = 0 }) orelse return null;
         const a_buf = self.ensureResident(a_dense, sh.d0, sh.d1) orelse return null;
         const out_buf = self.executeOne(exec, &.{a_buf}) orelse return null;
         defer self.destroyBuffer(out_buf);
@@ -1652,7 +1652,7 @@ pub const TpuContext = struct {
         if (comptime !is_tpu_host) return false;
         if (rows == 0 or cols == 0) return false;
         const adt = tpuDtCode(a_dense.header.dtype) orelse return false;
-        const exec = self.getOrCompile(.{ .kind = .reduce_rows, .op = @intFromEnum(rop), .flags = adt << 2, .d0 = rows, .d1 = cols, .d2 = 0 }) orelse return false;
+        const exec = self.getOrCompile(.{ .kind = .reduce_rows, .op = @backingInt(rop), .flags = adt << 2, .d0 = rows, .d1 = cols, .d2 = 0 }) orelse return false;
         const a_buf = self.ensureResidentAnyFloat(a_dense, rows, cols) orelse return false;
         const out_buf = self.executeOne(exec, &.{a_buf}) orelse return false;
         return self.attachResidentOutput(out_dense, out_buf, rows * @sizeOf(f32), rows, 0);
@@ -1867,19 +1867,19 @@ test "PJRT ABI layout and StableHLO emitter" {
     try std.testing.expect(std.mem.indexOf(u8, mm_nt, "contracting_dims = [1] x [1]") != null);
 
     // Verify unary, binary_scalar, and 2D reduce MLIR output.
-    const un = try emitStableHlo(&buf, .{ .kind = .unary, .op = @intFromEnum(UnaryOp.tanh), .flags = 0, .d0 = 4096, .d1 = 1024, .d2 = 0 });
+    const un = try emitStableHlo(&buf, .{ .kind = .unary, .op = @backingInt(UnaryOp.tanh), .flags = 0, .d0 = 4096, .d1 = 1024, .d2 = 0 });
     try std.testing.expect(std.mem.indexOf(u8, un, "stablehlo.tanh %a : tensor<4096x1024xf32>") != null);
 
     const bs = try emitStableHlo(&buf, .{ .kind = .binary_scalar, .op = 2, .flags = 1, .d0 = 1024, .d1 = 0, .d2 = 0 });
     try std.testing.expect(std.mem.indexOf(u8, bs, "stablehlo.broadcast_in_dim %s, dims = []") != null);
     try std.testing.expect(std.mem.indexOf(u8, bs, "stablehlo.multiply %sb, %a") != null);
 
-    const rd = try emitStableHlo(&buf, .{ .kind = .reduce, .op = @intFromEnum(ReduceOp.sum), .flags = 0, .d0 = 4096, .d1 = 10, .d2 = 0 });
+    const rd = try emitStableHlo(&buf, .{ .kind = .reduce, .op = @backingInt(ReduceOp.sum), .flags = 0, .d0 = 4096, .d1 = 10, .d2 = 0 });
     try std.testing.expect(std.mem.indexOf(u8, rd, "dimensions = array<i64: 0, 1>") != null);
 
     // Verify 2D row reduction, row argmax, and 2D row/col broadcast MLIR output.
     var big_buf: [2048]u8 = undefined;
-    const rr = try emitStableHlo(&big_buf, .{ .kind = .reduce_rows, .op = @intFromEnum(ReduceOp.max), .flags = 0, .d0 = 4096, .d1 = 10, .d2 = 0 });
+    const rr = try emitStableHlo(&big_buf, .{ .kind = .reduce_rows, .op = @backingInt(ReduceOp.max), .flags = 0, .d0 = 4096, .d1 = 10, .d2 = 0 });
     try std.testing.expect(std.mem.indexOf(u8, rr, "dimensions = array<i64: 1>") != null);
     try std.testing.expect(std.mem.indexOf(u8, rr, ") -> tensor<4096xf32>") != null);
 
@@ -1966,7 +1966,7 @@ test "PJRT ABI layout and StableHLO emitter" {
     try std.testing.expect(std.mem.indexOf(u8, out_bf_mlir, ") -> tensor<2000x10000xbf16>") != null);
     try std.testing.expect(std.mem.indexOf(u8, out_bf_mlir, "%out_c = stablehlo.convert %v3 : (tensor<2000x10000xf32>) -> tensor<2000x10000xbf16>") != null);
 
-    const rr_bf16 = try emitStableHlo(&big_buf, .{ .kind = .reduce_rows, .op = @intFromEnum(ReduceOp.sum), .flags = 2 << 2, .d0 = 1024, .d1 = 512, .d2 = 0 });
+    const rr_bf16 = try emitStableHlo(&big_buf, .{ .kind = .reduce_rows, .op = @backingInt(ReduceOp.sum), .flags = 2 << 2, .d0 = 1024, .d1 = 512, .d2 = 0 });
     try std.testing.expect(std.mem.indexOf(u8, rr_bf16, "%raw_a: tensor<1024x512xbf16>") != null);
     try std.testing.expect(std.mem.indexOf(u8, rr_bf16, "%a = stablehlo.convert %raw_a") != null);
 }

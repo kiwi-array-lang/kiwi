@@ -751,64 +751,49 @@ pub const Heap = struct {
         return t;
     }
 
-    pub fn allocClosureBytecode(self: *Heap, code: *Code, upvalues: []const Value) KError!*ClosureObj {
-        const c = try self.closure_pool.alloc(self.backing);
-        errdefer self.closure_pool.free(self.backing, c, self.poolEnabled());
-        const dup: []Value = if (upvalues.len == 0) &.{} else try self.backing.alloc(Value, upvalues.len);
-        for (upvalues, 0..) |v, i| dup[i] = self.retain(v);
+    noinline fn allocClosure(self: *Heap, payload: ClosurePayload) KError!*ClosureObj {
+        const c = self.closure_pool.alloc(self.backing) catch |err| {
+            self.releaseClosurePayload(payload);
+            return err;
+        };
         c.* = .{
             .header = ObjHeader.init(.closure, .val),
-            .payload = .{ .bytecode = .{ .code = code.retain(), .upvalues = dup } },
+            .payload = payload,
         };
         return c;
+    }
+
+    fn dupeRetainedValues(self: *Heap, vals: []const Value) KError![]Value {
+        if (vals.len == 0) return &.{};
+        const dup = try self.backing.alloc(Value, vals.len);
+        for (vals, 0..) |v, i| dup[i] = self.retain(v);
+        return dup;
+    }
+
+    pub fn allocClosureBytecode(self: *Heap, code: *Code, upvalues: []const Value) KError!*ClosureObj {
+        const dup = try self.dupeRetainedValues(upvalues);
+        return self.allocClosure(.{ .bytecode = .{ .code = code.retain(), .upvalues = dup } });
     }
 
     pub fn allocClosureProjection(self: *Heap, callee: Value, args: []const Value) KError!*ClosureObj {
-        const c = try self.closure_pool.alloc(self.backing);
-        errdefer self.closure_pool.free(self.backing, c, self.poolEnabled());
-        const dup: []Value = if (args.len == 0) &.{} else try self.backing.alloc(Value, args.len);
-        for (args, 0..) |v, i| dup[i] = self.retain(v);
-        c.* = .{
-            .header = ObjHeader.init(.closure, .val),
-            .payload = .{ .projection = .{ .callee = self.retain(callee), .args = dup } },
-        };
-        return c;
+        const dup = try self.dupeRetainedValues(args);
+        return self.allocClosure(.{ .projection = .{ .callee = self.retain(callee), .args = dup } });
     }
 
     pub fn allocClosureDerived(self: *Heap, base: Value, adverb: AdverbKind) KError!*ClosureObj {
-        const c = try self.closure_pool.alloc(self.backing);
-        c.* = .{
-            .header = ObjHeader.init(.closure, .val),
-            .payload = .{ .derived = .{ .base = self.retain(base), .adverb = adverb } },
-        };
-        return c;
+        return self.allocClosure(.{ .derived = .{ .base = self.retain(base), .adverb = adverb } });
     }
 
     pub fn allocClosureForcedMonad(self: *Heap, verb: value_mod.BuiltinId) KError!*ClosureObj {
-        const c = try self.closure_pool.alloc(self.backing);
-        c.* = .{
-            .header = ObjHeader.init(.closure, .val),
-            .payload = .{ .forced_monad = .{ .verb = verb } },
-        };
-        return c;
+        return self.allocClosure(.{ .forced_monad = .{ .verb = verb } });
     }
 
     pub fn allocClosureComposition(self: *Heap, f: Value, g: Value) KError!*ClosureObj {
-        const c = try self.closure_pool.alloc(self.backing);
-        c.* = .{
-            .header = ObjHeader.init(.closure, .val),
-            .payload = .{ .composition = .{ .f = self.retain(f), .g = self.retain(g) } },
-        };
-        return c;
+        return self.allocClosure(.{ .composition = .{ .f = self.retain(f), .g = self.retain(g) } });
     }
 
     pub fn allocClosureNative(self: *Heap, fn_ptr: *const anyopaque, user_ctx: ?*anyopaque, arity: u8) KError!*ClosureObj {
-        const c = try self.closure_pool.alloc(self.backing);
-        c.* = .{
-            .header = ObjHeader.init(.closure, .val),
-            .payload = .{ .native = .{ .fn_ptr = fn_ptr, .user_ctx = user_ctx, .arity = arity } },
-        };
-        return c;
+        return self.allocClosure(.{ .native = .{ .fn_ptr = fn_ptr, .user_ctx = user_ctx, .arity = arity } });
     }
 
     pub inline fn retain(self: *Heap, v: Value) Value {
@@ -827,14 +812,15 @@ pub const Heap = struct {
         if (v.isHeap()) self.releaseHeader(v.asHeapHeader());
     }
 
-    pub fn releaseHeader(self: *Heap, hdr: *ObjHeader) void {
+    pub noinline fn releaseHeader(self: *Heap, hdr: *ObjHeader) void {
         if (hdr.isImmortal()) return;
         std.debug.assert(hdr.ref_count > 0);
         hdr.ref_count -= 1;
         if (hdr.ref_count == 0) self.destroyHeader(hdr);
     }
 
-    fn destroyHeader(self: *Heap, hdr: *ObjHeader) void {
+    noinline fn destroyHeader(self: *Heap, hdr: *ObjHeader) void {
+        @branchHint(.cold);
         switch (hdr.kind) {
             .boxed_int => {
                 const box: *BoxedInt = @fieldParentPtr("header", hdr);
@@ -887,26 +873,30 @@ pub const Heap = struct {
             },
             .closure => {
                 const c: *ClosureObj = @fieldParentPtr("header", hdr);
-                switch (c.payload) {
-                    .bytecode => |bc| {
-                        bc.code.release(self);
-                        for (bc.upvalues) |v| self.release(v);
-                        if (bc.upvalues.len != 0) self.backing.free(bc.upvalues);
-                    },
-                    .projection => |p| {
-                        self.release(p.callee);
-                        for (p.args) |v| self.release(v);
-                        if (p.args.len != 0) self.backing.free(p.args);
-                    },
-                    .derived => |d| self.release(d.base),
-                    .composition => |comp| {
-                        self.release(comp.f);
-                        self.release(comp.g);
-                    },
-                    .forced_monad, .native => {},
-                }
+                self.releaseClosurePayload(c.payload);
                 self.closure_pool.free(self.backing, c, self.poolEnabled());
             },
+        }
+    }
+
+    fn releaseClosurePayload(self: *Heap, payload: ClosurePayload) void {
+        switch (payload) {
+            .bytecode => |bc| {
+                bc.code.release(self);
+                for (bc.upvalues) |v| self.release(v);
+                if (bc.upvalues.len != 0) self.backing.free(bc.upvalues);
+            },
+            .projection => |p| {
+                self.release(p.callee);
+                for (p.args) |v| self.release(v);
+                if (p.args.len != 0) self.backing.free(p.args);
+            },
+            .derived => |d| self.release(d.base),
+            .composition => |comp| {
+                self.release(comp.f);
+                self.release(comp.g);
+            },
+            .forced_monad, .native => {},
         }
     }
 };
@@ -917,56 +907,4 @@ pub fn rangeFitsI32(start: i64, step: i64, len: usize) bool {
     const span = @as(i128, @intCast(len - 1)) * @as(i128, step);
     const last = @as(i128, start) + span;
     return last >= std.math.minInt(i32) and last <= std.math.maxInt(i32);
-}
-
-test "LargeBufferPool reuses power-of-two blocks across dtypes and enforces budget" {
-    var heap = Heap.init(std.testing.allocator, 64 * 1024);
-    defer heap.deinit();
-
-    // 4096 i32s = 16384 B + 32 B header -> rounds to 32768 B (pooled)
-    const a = try heap.allocDense(.i32, 4096, null);
-    const addr_a = @intFromPtr(a);
-    heap.releaseHeader(&a.header);
-    try std.testing.expectEqual(@as(usize, 32768), heap.pool.pooled_bytes);
-
-    // Reusing the exact same pooled block for a different dtype (2048 f64s)
-    const b = try heap.allocDense(.f64, 2048, null);
-    try std.testing.expectEqual(addr_a, @intFromPtr(b));
-    try std.testing.expectEqual(@as(usize, 0), heap.pool.pooled_bytes);
-
-    // Three 32 KiB blocks released: only 2 fit in 64 KiB budget, 3rd frees immediately
-    const c = try heap.allocDense(.i32, 4096, null);
-    const d = try heap.allocDense(.i32, 4096, null);
-    heap.releaseHeader(&b.header);
-    heap.releaseHeader(&c.header);
-    heap.releaseHeader(&d.header);
-    try std.testing.expectEqual(@as(usize, 64 * 1024), heap.pool.pooled_bytes);
-}
-
-test "Small 64B dense pool and ObjectPool free-lists reuse headers with zero leaks" {
-    var heap = Heap.init(std.testing.allocator, 64 * 1024);
-    defer heap.deinit();
-
-    const s1 = try heap.allocDense(.u8, 5, null);
-    const addr_s1 = @intFromPtr(s1);
-    heap.releaseHeader(&s1.header);
-    try std.testing.expectEqual(@as(usize, 64), heap.pool.pooled_bytes);
-
-    const s2 = try heap.allocDense(.i32, 4, null);
-    try std.testing.expectEqual(addr_s1, @intFromPtr(s2));
-    heap.releaseHeader(&s2.header);
-
-    const r1 = try heap.allocRange(0, 1, 100);
-    const addr_r1 = @intFromPtr(r1);
-    heap.releaseHeader(&r1.header);
-    const r2 = try heap.allocRange(5, 2, 50);
-    try std.testing.expectEqual(addr_r1, @intFromPtr(r2));
-    heap.releaseHeader(&r2.header);
-
-    const c1 = try heap.allocClosureForcedMonad(.add);
-    const addr_c1 = @intFromPtr(c1);
-    heap.releaseHeader(&c1.header);
-    const c2 = try heap.allocClosureForcedMonad(.mul);
-    try std.testing.expectEqual(addr_c1, @intFromPtr(c2));
-    heap.releaseHeader(&c2.header);
 }

@@ -1469,7 +1469,7 @@ pub const CudaContext = struct {
         n: usize,
     ) bool {
         if (!self.has_unary or n == 0 or n > std.math.maxInt(u32)) return false;
-        const func = self.unary_fns[@intFromEnum(op)] orelse return false;
+        const func = self.unary_fns[@backingInt(op)] orelse return false;
         const launch = self.rt.cuLaunchKernel orelse return false;
         if (!self.makeCurrent()) return false;
 
@@ -1583,7 +1583,7 @@ pub const CudaContext = struct {
         if (!self.buf_out.ensure(self.rt, part_bytes)) return null;
         var d_part: CUdeviceptr = self.buf_out.ptr;
         var n_u32: u32 = @intCast(n);
-        var op_c: c_int = @intFromEnum(op);
+        var op_c: c_int = @backingInt(op);
         var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_part), @ptrCast(&n_u32), @ptrCast(&op_c) };
 
         if (launch(func, grid, 1, 1, block, 1, 1, 0, self.stream, &params, null) != 0) return null;
@@ -1642,7 +1642,7 @@ pub const CudaContext = struct {
         var d_o = self.allocResidentOutput(out_dense, rows * @sizeOf(f32)) orelse return false;
         var rows_u32: u32 = @intCast(rows);
         var cols_u32: u32 = @intCast(cols);
-        var op_c: c_int = (adt << 8) | @as(c_int, @intFromEnum(op));
+        var op_c: c_int = (adt << 8) | @as(c_int, @backingInt(op));
         if (cols < 64) {
             const func = self.reduce_rows_small_fn orelse return false;
             var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_o), @ptrCast(&rows_u32), @ptrCast(&cols_u32), @ptrCast(&op_c) };
@@ -2172,234 +2172,6 @@ pub const CudaContext = struct {
             self.rt.cuMemcpyHtoDAsync != null and
             self.rt.cuMemcpyDtoHAsync != null and
             self.rt.cuStreamSynchronize != null;
-    }
-
-    pub fn unaryF32NoCopy(
-        self: *CudaContext,
-        op: UnaryOp,
-        a: []const f32,
-        out: []f32,
-        _: ?NoCopySpan,
-        _: ?NoCopySpan,
-    ) bool {
-        if (!self.has_unary) return false;
-        const n = a.len;
-        if (n == 0 or n != out.len or n > std.math.maxInt(u32)) return false;
-        const func = self.unary_fns[@intFromEnum(op)] orelse return false;
-        const launch = self.rt.cuLaunchKernel orelse return false;
-
-        const rt = self.rt;
-        if (!self.makeCurrent()) return false;
-
-        const bytes = n * @sizeOf(f32);
-        if (!self.buf_a.ensure(rt, bytes)) return false;
-        if (!self.buf_out.ensure(rt, bytes)) return false;
-
-        const block: u32 = 256;
-        const grid: u32 = vec4Grid(n, block);
-        var d_a: CUdeviceptr = self.buf_a.ptr;
-        var d_o: CUdeviceptr = self.buf_out.ptr;
-        var n_u32: u32 = @intCast(n);
-        var params = [_]?*anyopaque{ @ptrCast(&d_a), @ptrCast(&d_o), @ptrCast(&n_u32) };
-
-        const pin_in = self.nextPinned();
-        if (self.useAsyncPinned() and self.ensurePinnedReady(pin_in, bytes) and self.ensurePinnedReady(&self.pin_out, bytes)) {
-            @memcpy(pin_in.ptr.?[0..bytes], std.mem.sliceAsBytes(a));
-            if (rt.cuMemcpyHtoDAsync.?(self.buf_a.ptr, pin_in.ptr.?, bytes, self.stream) != 0) return false;
-            pin_in.in_flight = true;
-            if (launch(func, grid, 1, 1, block, 1, 1, 0, self.stream, &params, null) != 0) return false;
-            if (rt.cuMemcpyDtoHAsync.?(self.pin_out.ptr.?, self.buf_out.ptr, bytes, self.stream) != 0) return false;
-            if (!self.syncStream()) return false;
-            @memcpy(std.mem.sliceAsBytes(out), self.pin_out.ptr.?[0..bytes]);
-        } else {
-            _ = self.syncStream();
-            if (rt.cuMemcpyHtoD(self.buf_a.ptr, a.ptr, bytes) != 0) return false;
-            if (launch(func, grid, 1, 1, block, 1, 1, 0, null, &params, null) != 0) return false;
-            if (rt.cuMemcpyDtoH(out.ptr, self.buf_out.ptr, bytes) != 0) return false;
-        }
-
-        self.dispatches_unary += 1;
-        return true;
-    }
-
-    fn uploadMatrix(self: *CudaContext, comptime T: type, dst: *DeviceBuf, pin: *PinnedBuf, src: []const T, rows: usize, cols: usize, ld: usize) bool {
-        const bytes = rows * cols * @sizeOf(T);
-        if (!dst.ensure(self.rt, bytes)) return false;
-
-        if (self.useAsyncPinned() and self.ensurePinnedReady(pin, bytes)) {
-            if (ld == cols) {
-                @memcpy(pin.ptr.?[0..bytes], std.mem.sliceAsBytes(src[0 .. rows * cols]));
-            } else {
-                const packed_dst: [*]T = @ptrCast(@alignCast(pin.ptr.?));
-                for (0..rows) |r| {
-                    @memcpy(packed_dst[r * cols .. (r + 1) * cols], src[r * ld .. r * ld + cols]);
-                }
-            }
-            const ok = self.rt.cuMemcpyHtoDAsync.?(dst.ptr, pin.ptr.?, bytes, self.stream) == 0;
-            if (ok) pin.in_flight = true;
-            return ok;
-        }
-
-        if (ld == cols) {
-            return self.rt.cuMemcpyHtoD(dst.ptr, src.ptr, bytes) == 0;
-        }
-        if (self.host_stage.len < bytes) {
-            if (self.host_stage.len != 0) self.allocator.free(self.host_stage);
-            self.host_stage = self.allocator.alloc(u8, bytes) catch return false;
-        }
-        const packed_dst: [*]T = @ptrCast(@alignCast(self.host_stage.ptr));
-        for (0..rows) |r| {
-            @memcpy(packed_dst[r * cols .. (r + 1) * cols], src[r * ld .. r * ld + cols]);
-        }
-        return self.rt.cuMemcpyHtoD(dst.ptr, self.host_stage.ptr, bytes) == 0;
-    }
-
-    /// Hardware-accelerated FP32 2D GEMM via cuBLAS (`C[m x n] = op(A) * op(B)` row-major).
-    pub fn matmulF32NoCopy(
-        self: *CudaContext,
-        m: usize,
-        n: usize,
-        k: usize,
-        a: []const f32,
-        lda: usize,
-        trans_a: bool,
-        b: []const f32,
-        ldb: usize,
-        trans_b: bool,
-        out: []f32,
-        ldc: usize,
-        _: ?NoCopySpan,
-        _: ?NoCopySpan,
-        _: ?NoCopySpan,
-    ) bool {
-        return self.matmulTyped(f32, m, n, k, a, lda, trans_a, b, ldb, trans_b, out, ldc);
-    }
-
-    pub fn matmulF64(
-        self: *CudaContext,
-        m: usize,
-        n: usize,
-        k: usize,
-        a: []const f64,
-        lda: usize,
-        trans_a: bool,
-        b: []const f64,
-        ldb: usize,
-        trans_b: bool,
-        out: []f64,
-        ldc: usize,
-    ) bool {
-        return self.matmulTyped(f64, m, n, k, a, lda, trans_a, b, ldb, trans_b, out, ldc);
-    }
-
-    fn matmulTyped(
-        self: *CudaContext,
-        comptime T: type,
-        m: usize,
-        n: usize,
-        k: usize,
-        a: []const T,
-        lda: usize,
-        trans_a: bool,
-        b: []const T,
-        ldb: usize,
-        trans_b: bool,
-        out: []T,
-        ldc: usize,
-    ) bool {
-        const handle = self.cublas orelse return false;
-        if (m == 0 or n == 0 or k == 0) return false;
-        const max_ci: usize = std.math.maxInt(c_int);
-        if (m > max_ci or n > max_ci or k > max_ci) return false;
-
-        const rt = self.rt;
-        if (!self.makeCurrent()) return false;
-
-        const a_rows = if (trans_a) k else m;
-        const a_cols = if (trans_a) m else k;
-        const b_rows = if (trans_b) n else k;
-        const b_cols = if (trans_b) k else n;
-
-        // Async pinned H2D overlaps CPU staging of B with PCIe DMA of A
-        if (!self.uploadMatrix(T, &self.buf_a, self.nextPinned(), a, a_rows, a_cols, lda)) return false;
-        if (!self.uploadMatrix(T, &self.buf_b, self.nextPinned(), b, b_rows, b_cols, ldb)) return false;
-        const c_bytes = m * n * @sizeOf(T);
-        if (!self.buf_out.ensure(rt, c_bytes)) return false;
-
-        // Row-major C[m x n] = op(A)[m x k] * op(B)[k x n]
-        // <=> Col-major C^T[n x m] = op(B)^T[n x k] * op(A)^T[k x m].
-        const op_a = if (trans_a) rt.blas_op_t else rt.blas_op_n;
-        const op_b = if (trans_b) rt.blas_op_t else rt.blas_op_n;
-        const alpha: T = 1.0;
-        const beta: T = 0.0;
-
-        if (T == f32) {
-            const sgemm = rt.cublasSgemm orelse return false;
-            if (sgemm(
-                handle,
-                op_b,
-                op_a,
-                @intCast(n),
-                @intCast(m),
-                @intCast(k),
-                &alpha,
-                self.buf_b.ptr,
-                @intCast(b_cols),
-                self.buf_a.ptr,
-                @intCast(a_cols),
-                &beta,
-                self.buf_out.ptr,
-                @intCast(n),
-            ) != 0) return false;
-        } else {
-            const dgemm = rt.cublasDgemm orelse return false;
-            if (dgemm(
-                handle,
-                op_b,
-                op_a,
-                @intCast(n),
-                @intCast(m),
-                @intCast(k),
-                &alpha,
-                self.buf_b.ptr,
-                @intCast(b_cols),
-                self.buf_a.ptr,
-                @intCast(a_cols),
-                &beta,
-                self.buf_out.ptr,
-                @intCast(n),
-            ) != 0) return false;
-        }
-
-        if (self.useAsyncPinned() and self.ensurePinnedReady(&self.pin_out, c_bytes)) {
-            if (rt.cuMemcpyDtoHAsync.?(self.pin_out.ptr.?, self.buf_out.ptr, c_bytes, self.stream) != 0) return false;
-            if (!self.syncStream()) return false;
-            if (ldc == n) {
-                @memcpy(std.mem.sliceAsBytes(out[0 .. m * n]), self.pin_out.ptr.?[0..c_bytes]);
-            } else {
-                const src_c: [*]const T = @ptrCast(@alignCast(self.pin_out.ptr.?));
-                for (0..m) |r| {
-                    @memcpy(out[r * ldc .. r * ldc + n], src_c[r * n .. (r + 1) * n]);
-                }
-            }
-        } else if (ldc == n) {
-            _ = self.syncStream();
-            if (rt.cuMemcpyDtoH(out.ptr, self.buf_out.ptr, c_bytes) != 0) return false;
-        } else {
-            _ = self.syncStream();
-            if (self.host_stage.len < c_bytes) {
-                if (self.host_stage.len != 0) self.allocator.free(self.host_stage);
-                self.host_stage = self.allocator.alloc(u8, c_bytes) catch return false;
-            }
-            if (rt.cuMemcpyDtoH(self.host_stage.ptr, self.buf_out.ptr, c_bytes) != 0) return false;
-            const src_c: [*]const T = @ptrCast(@alignCast(self.host_stage.ptr));
-            for (0..m) |r| {
-                @memcpy(out[r * ldc .. r * ldc + n], src_c[r * n .. (r + 1) * n]);
-            }
-        }
-
-        self.dispatches_matmul += 1;
-        return true;
     }
 };
 

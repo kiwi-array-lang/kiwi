@@ -519,6 +519,11 @@ def _load_cdll(lib_path: Path) -> ctypes.CDLL:
     if hasattr(lib, "kiwi_set_cancelled"):
         lib.kiwi_set_cancelled.argtypes = [ctypes.c_void_p, ctypes.c_bool]
         lib.kiwi_set_cancelled.restype = None
+    if hasattr(lib, "kiwi_create_cpu"):
+        lib.kiwi_create_cpu.argtypes = [ctypes.c_size_t, ctypes.c_size_t]
+        lib.kiwi_create_cpu.restype = ctypes.c_void_p
+        lib.kiwi_worker_count.argtypes = [ctypes.c_void_p]
+        lib.kiwi_worker_count.restype = ctypes.c_size_t
     if hasattr(lib, "kiwi_create_limited"):
         lib.kiwi_create_limited.argtypes = [ctypes.c_size_t]
         lib.kiwi_create_limited.restype = ctypes.c_void_p
@@ -802,9 +807,13 @@ class Session:
     """In-process Kiwi v2 session over `kiwi.h` with zero-copy NumPy and Arrow C Data Interface interop."""
 
     def __init__(self, device: str = "auto", library_path: Optional[Path | str] = None,
-                 *, memory_limit_bytes: int | None = None) -> None:
+                 *, memory_limit_bytes: int | None = None, workers: int | None = None) -> None:
         if device not in DEVICE_VALUES:
             raise ValueError(f"Unknown device {device!r}; expected one of {tuple(DEVICE_VALUES)}")
+        if workers is not None:
+            if type(workers) is not int or not 0 <= workers <= 16 or device == "gpu":
+                raise ValueError("workers requires CPU execution and an integer from 0 to 16")
+            device = "cpu"
         if memory_limit_bytes is not None:
             if type(memory_limit_bytes) is not int or not 0 < memory_limit_bytes <= ctypes.c_size_t(-1).value:
                 raise ValueError("memory_limit_bytes must be a positive size_t")
@@ -818,14 +827,18 @@ class Session:
         self.device = device
         self.library_path = Path(library_path) if library_path else find_library_path()
         self._lib = _load_cdll(self.library_path)
-        if memory_limit_bytes is None:
+        if workers is not None:
+            if not hasattr(self._lib, "kiwi_create_cpu"):
+                raise BridgeError("workers requires kiwi_create_cpu support")
+            handle = self._lib.kiwi_create_cpu(memory_limit_bytes or 0, workers)
+        elif memory_limit_bytes is None:
             handle = self._lib.kiwi_create(DEVICE_VALUES[device])
         else:
             if not hasattr(self._lib, "kiwi_create_limited"):
                 raise BridgeError("This Kiwi bridge lacks memory limit support")
             handle = self._lib.kiwi_create_limited(memory_limit_bytes)
-            if not handle:
-                raise MemoryError("Cannot initialize Kiwi session within the memory budget")
+        if not handle and memory_limit_bytes is not None:
+            raise MemoryError("Cannot initialize Kiwi session within the memory budget")
         if not handle:
             raise BridgeError("kiwi_create returned NULL")
         self._cancel_lock = threading.Lock()
@@ -869,6 +882,13 @@ class Session:
         length = ctypes.c_size_t(0)
         ptr = self._lib.kiwi_runtime_info(self._require_handle(), ctypes.byref(length))
         return ptr.decode("utf-8", errors="replace") if ptr else ""
+
+    @property
+    def worker_count(self) -> int:
+        """CPU pool capacity including the calling thread."""
+        if not hasattr(self._lib, "kiwi_worker_count"):
+            raise BridgeError("worker count unavailable in this bridge")
+        return self._lib.kiwi_worker_count(self._require_handle())
 
     def memory_usage(self) -> dict[str, int] | None:
         """Session allocator counters since creation, or None for an unmetered session."""

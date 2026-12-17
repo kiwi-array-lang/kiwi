@@ -11,22 +11,13 @@ fn bit(bytes: [*]const u8, i: usize) bool {
 
 fn numeric(values: [*]const u8, i: usize, fmt: u8) u64 {
     return switch (fmt) {
-        inline 'C', 'c', 's', 'i', 'l', 'e', 'f', 'g' => |code| blk: {
-            const T = switch (code) {
-                'C' => u8,
-                'c' => i8,
-                's' => i16,
-                'i' => i32,
-                'l' => i64,
-                'e' => f16,
-                'f' => f32,
-                'g' => f64,
-                else => unreachable,
-            };
-            const input: [*]align(1) const T = @ptrCast(values);
-            const Wide = if (@typeInfo(T) == .float) f64 else i64;
-            break :blk @bitCast(@as(Wide, input[i]));
-        },
+        'C' => @intCast(values[i]),
+        'c' => @bitCast(@as(i64, @as([*]const i8, @ptrCast(values))[i])),
+        's' => @bitCast(@as(i64, @as([*]align(1) const i16, @ptrCast(values))[i])),
+        'i' => @bitCast(@as(i64, @as([*]align(1) const i32, @ptrCast(values))[i])),
+        'l', 'g' => @as([*]align(1) const u64, @ptrCast(values))[i],
+        'e' => @bitCast(@as(f64, @as([*]align(1) const f16, @ptrCast(values))[i])),
+        'f' => @bitCast(@as(f64, @as([*]align(1) const f32, @ptrCast(values))[i])),
         else => unreachable,
     };
 }
@@ -51,7 +42,7 @@ fn less(ptr: [*]const u8, x: usize, y: usize, physical: u32) bool {
 
 // Return zero for unsupported input, or required bytes on short output.
 // For a string column, nulls are carried in a separate packed mask.
-pub fn plain(s: *const Schema, a: *const Array, mask: ?*const Array, physical: u32, ptr: [*]u8, capacity: usize, stats: *[3]usize) usize {
+pub noinline fn plain(s: *const Schema, a: *const Array, mask: ?*const Array, physical: u32, ptr: [*]u8, capacity: usize, stats: *[3]usize) usize {
     const format = std.mem.span(s.format orelse return 0);
     if (format.len != 1) return 0;
     const fmt = format[0];
@@ -202,12 +193,12 @@ fn zigzag(x: i64) u64 {
 // Parquet fixes the miniblock count for the page. Keep the compact
 // one-width header for ordinary data. On the first wide residual, restart
 // with four widths so an isolated jump affects only 32 values.
-pub fn delta(src: []const u8, dst: []u8) ?usize {
+pub noinline fn delta(src: []const u8, dst: []u8) ?usize {
     const values = std.mem.bytesAsSlice(i64, src);
     return packDelta(values, dst, 1) catch packDelta(values, dst, 4) catch unreachable;
 }
 
-fn packDelta(values: []align(1) const i64, dst: []u8, minis: usize) error{Wide}!?usize {
+noinline fn packDelta(values: []align(1) const i64, dst: []u8, minis: usize) error{Wide}!?usize {
     if (values.len == 0 or dst.len < 16) return null;
     var last = values[0];
     var pos = putVarint(dst.ptr, 128);
@@ -270,7 +261,7 @@ fn packDelta(values: []align(1) const i64, dst: []u8, minis: usize) error{Wide}!
     return pos;
 }
 
-pub fn split(src: []const u8, dst: []u8) void {
+pub noinline fn split(src: []const u8, dst: []u8) void {
     const n = src.len / 8;
     const V = @Vector(16, u8);
     var start: usize = 0;
@@ -295,7 +286,7 @@ pub fn split(src: []const u8, dst: []u8) void {
 
 // Prefer deltas for a trend or walk, where consecutive changes vary
 // less than the values themselves. A shuffled set of codes favors IDs.
-pub fn trend(src: []const u8) bool {
+pub noinline fn trend(src: []const u8) bool {
     const values = std.mem.bytesAsSlice(i64, src[0..@min(src.len, 128 * 8)]);
     var prev = values[0];
     var lo = prev;
@@ -426,7 +417,7 @@ fn indexWidth(ids: []const u8, count: usize, physical: u32, zstd: bool) u8 {
 // Recode the valid values of an already checked PLAIN page. Dictionary entries
 // retain first-use order. The scratch output starts with the dictionary, then
 // the RLE_DICTIONARY data page including the original definition levels.
-pub fn dictionary(raw: [*]const u8, size: usize, n: usize, physical: u32, dst: [*]u8, capacity: usize, zstd: bool, info: *[2]usize) usize {
+pub noinline fn dictionary(raw: [*]const u8, size: usize, n: usize, physical: u32, dst: [*]u8, capacity: usize, zstd: bool, info: *[2]usize) usize {
     if (size < 4 or size > 256 * 1024 * 1024 or n < 32 or n > 1000000 or (physical != 2 and physical != 5 and physical != 6)) return 0;
     const levels = 4 + @as(usize, std.mem.readInt(u32, raw[0..4], .little));
     if (levels > size) return 0;
@@ -448,14 +439,14 @@ pub fn dictionary(raw: [*]const u8, size: usize, n: usize, physical: u32, dst: [
         used = 8 * count;
     } else {
         const limit: u32 = @intCast(@min(n / 2, 65536));
-        var dict: std.StringHashMapUnmanaged(u16) = .empty;
+        var dict: std.StringHashMapUnmanaged(u32) = .empty;
         const alloc = std.heap.page_allocator;
         defer dict.deinit(alloc);
         dict.ensureTotalCapacity(alloc, limit) catch return 0;
 
         var start = levels;
         var previous: []const u8 = &.{};
-        var last: u16 = 0;
+        var last: u32 = 0;
         for (0..n) |i| {
             if (start + 4 > size) return 0;
             const len: usize = 4 + @as(usize, std.mem.readInt(u32, raw[start..][0..4], .little));
@@ -463,7 +454,7 @@ pub fn dictionary(raw: [*]const u8, size: usize, n: usize, physical: u32, dst: [
             const key = raw[start..][0..len];
             const id = if (std.mem.eql(u8, previous, key)) last else dict.get(key) orelse blk: {
                 if (dict.count() == limit) return 0;
-                const index: u16 = @intCast(dict.count());
+                const index: u32 = dict.count();
                 dict.putAssumeCapacity(key, index);
                 @memcpy(dst[used..][0..len], key);
                 used += len;
@@ -471,7 +462,7 @@ pub fn dictionary(raw: [*]const u8, size: usize, n: usize, physical: u32, dst: [
             };
             previous = key;
             last = id;
-            std.mem.writeInt(u16, ids[2 * i ..][0..2], id, .little);
+            std.mem.writeInt(u16, ids[2 * i ..][0..2], @intCast(id), .little);
             start += len;
         }
         if (start != size) return 0;

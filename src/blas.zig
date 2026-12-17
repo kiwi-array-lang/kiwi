@@ -432,7 +432,7 @@ pub fn matmulWithPool(
         }
     }
 
-    if (comptime morsel_mod.supported) {
+    if (comptime morsel_mod.supported and !is_apple_native) {
         if (pool) |p| {
             if (m >= 16 and ops >= 65_536) {
                 const Ctx = struct {
@@ -515,7 +515,7 @@ noinline fn matmulSimdRows(
     // Keep compact 1-row loop on wasm32 (`ReleaseSmall`) to avoid v128 local spills and binary growth.
     if (!trans_a and trans_b) {
         var i = row_start;
-        if (comptime builtin.cpu.arch != .wasm32) {
+        if (comptime builtin.cpu.arch != .wasm32 and !is_apple_native) {
             while (i + 4 <= row_end) : (i += 4) {
                 const a0 = a[(i + 0) * lda ..][0..k];
                 const a1 = a[(i + 1) * lda ..][0..k];
@@ -571,7 +571,7 @@ noinline fn matmulSimdRows(
     // Fast path 2: A normal, B normal -> L1-tiled (bk=32, bn=64) + 4-row register-blocked FMA on native;
     // compact 1-row saxpy/daxpy on wasm32 (`ReleaseSmall`).
     if (!trans_a and !trans_b) {
-        if (comptime builtin.cpu.arch == .wasm32) {
+        if (comptime builtin.cpu.arch == .wasm32 or is_apple_native) {
             for (row_start..row_end) |i| {
                 const c_row = out[i * ldc .. i * ldc + n];
                 @memset(c_row, 0);
@@ -787,8 +787,8 @@ test "Accelerate vForce unaryMath matches scalar oracle (out-of-place and in-pla
 
 test "portable SIMD f32 exp/tanh/sqrt matches scalar oracle across range and edge cases" {
     const inputs = [_]f32{
-        -100.0, -88.0, -10.0, -3.5, -1.0, -0.25, -1e-4, 0.0,
-        1e-4,   0.25,  1.0,   3.5,  10.0, 40.0,  88.0,  100.0,
+        -100.0,            -88.0,              -10.0,             -3.5, -1.0, -0.25, -1e-4, 0.0,
+        1e-4,              0.25,               1.0,               3.5,  10.0, 40.0,  88.0,  100.0,
         std.math.nan(f32), -std.math.inf(f32), std.math.inf(f32), -0.5,
     };
     var out_exp: [inputs.len]f32 = undefined;

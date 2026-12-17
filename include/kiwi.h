@@ -92,6 +92,11 @@ kiwi_t*       kiwi_create(kiwi_device_t device);
  * output buffers. Excludes the handle, external allocations and process overhead.
  * Returns NULL if initialization cannot fit. No buffer pool. */
 kiwi_t*       kiwi_create_limited(size_t max_bytes);
+/* CPU session with independent memory and worker limits. Zero selects
+ * unlimited bytes or automatic workers. Workers include the caller (1..16).
+ * Small budgets cap the pool at one worker per 8 MiB, minimum one. */
+kiwi_t*       kiwi_create_cpu(size_t max_bytes, size_t workers);
+size_t        kiwi_worker_count(kiwi_t* s);
 /* Returns 1 for a limited session. All outputs are required. */
 int           kiwi_memory_usage(kiwi_t* s, size_t* live, size_t* peak, size_t* rejected);
 /* Set true from another thread while the session is alive. Cancellation is

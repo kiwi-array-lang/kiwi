@@ -36,7 +36,7 @@ const Column = struct {
 
 // Bound work even for a single very long string. Escape control bytes and
 // count common combining and wide characters in terminal columns.
-fn label(a: Allocator, raw: []const u8, limit: usize) KError!Cell {
+noinline fn label(a: Allocator, raw: []const u8, limit: usize) KError!Cell {
     var buf: Buffer = .empty;
     var width: usize = 0;
     var prefix_len: usize = 0;
@@ -79,7 +79,7 @@ fn label(a: Allocator, raw: []const u8, limit: usize) KError!Cell {
     return .{ .text = buf.items, .width = width };
 }
 
-fn readCell(a: Allocator, vm: *Vm, hdr: *const heap.ObjHeader, row: usize, limit: usize) KError!Cell {
+noinline fn readCell(a: Allocator, vm: *Vm, hdr: *const heap.ObjHeader, row: usize, limit: usize) KError!Cell {
     if (hdr.kind == .string_array) {
         const strings: *const heap.StringArray = @fieldParentPtr("header", hdr);
         return label(a, strings.sliceAt(row), limit);
@@ -101,11 +101,11 @@ fn readCell(a: Allocator, vm: *Vm, hdr: *const heap.ObjHeader, row: usize, limit
     return .{ .text = text, .width = text.len, .fraction = text.len - dot };
 }
 
-fn repeat(out: *Buffer, a: Allocator, c: u8, count: usize) KError!void {
+noinline fn repeat(out: *Buffer, a: Allocator, c: u8, count: usize) KError!void {
     @memset(try out.addManyAsSlice(a, count), c);
 }
 
-pub fn format(allocator: Allocator, vm: *Vm, val: Value, size: Size) KError![]u8 {
+pub noinline fn format(allocator: Allocator, vm: *Vm, val: Value, size: Size) KError![]u8 {
     const t: *const heap.TableObj = @fieldParentPtr("header", val.asObj());
     const cols = array.contiguousSlice(.val, t.values.asObj()).?;
     const rows = if (cols.len == 0) 0 else array.axis0Len(cols[0].asObj());

@@ -709,7 +709,7 @@ noinline fn evalTile(
                         if (contig[ii]) |sl| {
                             ptrs[ni] = sl[offset .. offset + cnt];
                         } else {
-                            kernels.loadChunk(T, info.headers[ii].?, offset, dst_buf);
+                            loadTileNonContig(T, info.headers[ii].?, offset, 0, dst_buf);
                             ptrs[ni] = dst_buf;
                         }
                     },
@@ -722,7 +722,7 @@ noinline fn evalTile(
                             // Common fast case: entire tile lies inside a single row -> pure scalar splat!
                             const rv: T = if (contig[ii]) |sl| sl[row0] else blk: {
                                 var tmp: [1]T = undefined;
-                                kernels.loadChunk(T, info.headers[ii].?, row0, &tmp);
+                                loadTileNonContig(T, info.headers[ii].?, row0, 0, &tmp);
                                 break :blk tmp[0];
                             };
                             is_sc[ni] = true;
@@ -744,12 +744,7 @@ noinline fn evalTile(
                             }
                             ptrs[ni] = dst_buf;
                         } else {
-                            var j: usize = 0;
-                            var tmp: [1]T = undefined;
-                            while (j < cnt) : (j += 1) {
-                                kernels.loadChunk(T, info.headers[ii].?, (offset + j) / cols, &tmp);
-                                dst_buf[j] = tmp[0];
-                            }
+                            loadTileNonContig(T, info.headers[ii].?, offset, cols, dst_buf);
                             ptrs[ni] = dst_buf;
                         }
                     },
@@ -846,6 +841,18 @@ noinline fn evalTile(
     return ptrs[root_idx];
 }
 
+noinline fn loadTileNonContig(comptime T: type, hdr: *const ObjHeader, offset: usize, cols: usize, dst: []T) void {
+    if (cols == 0) {
+        kernels.loadChunk(T, hdr, offset, dst);
+        return;
+    }
+    var tmp: [1]T = undefined;
+    for (dst, 0..) |*d, j| {
+        kernels.loadChunk(T, hdr, (offset + j) / cols, &tmp);
+        d.* = tmp[0];
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Fused Multi-Predicate Boolean Filter & Count Engine (`&` / `|` over `<` / `>` / `=`)
 // Evaluates 64 rows (`1 u64` word) at a time with short-circuit `&`/`|` cache-line skipping!
@@ -861,9 +868,8 @@ const PredInputs = struct {
     sc_is_int: [max_inputs]bool = @splat(false),
 };
 
-fn loadPredF64(dt: DType, raw_ptr: [*]const u8, base: usize, cnt: usize, buf: *[64]f64) []const f64 {
+noinline fn loadPredF64Slow(dt: DType, raw_ptr: [*]const u8, base: usize, cnt: usize, buf: *[64]f64) []const f64 {
     return switch (dt) {
-        .f64 => @as([*]const f64, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt],
         .f32 => blk: {
             for (@as([*]const f32, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt], buf[0..cnt]) |v, *d| d.* = v;
             break :blk buf[0..cnt];
@@ -872,9 +878,13 @@ fn loadPredF64(dt: DType, raw_ptr: [*]const u8, base: usize, cnt: usize, buf: *[
     };
 }
 
-fn loadPredI64(dt: DType, raw_ptr: [*]const u8, base: usize, cnt: usize, buf: *[64]i64) []const i64 {
+inline fn loadPredF64(dt: DType, raw_ptr: [*]const u8, base: usize, cnt: usize, buf: *[64]f64) []const f64 {
+    if (dt == .f64) return @as([*]const f64, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt];
+    return loadPredF64Slow(dt, raw_ptr, base, cnt, buf);
+}
+
+noinline fn loadPredI64Slow(dt: DType, raw_ptr: [*]const u8, base: usize, cnt: usize, buf: *[64]i64) []const i64 {
     return switch (dt) {
-        .i64 => @as([*]const i64, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt],
         .i32 => blk: {
             for (@as([*]const i32, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt], buf[0..cnt]) |v, *d| d.* = v;
             break :blk buf[0..cnt];
@@ -891,39 +901,38 @@ fn loadPredI64(dt: DType, raw_ptr: [*]const u8, base: usize, cnt: usize, buf: *[
     };
 }
 
+inline fn loadPredI64(dt: DType, raw_ptr: [*]const u8, base: usize, cnt: usize, buf: *[64]i64) []const i64 {
+    if (dt == .i64) return @as([*]const i64, @ptrCast(@alignCast(raw_ptr)))[base .. base + cnt];
+    return loadPredI64Slow(dt, raw_ptr, base, cnt, buf);
+}
+
 noinline fn compareScalarWordDynamic(dt: DType, raw_ptr: [*]const u8, op: kernels.CompareOp, sc_f: f64, sc_i: i64, is_int_sc: bool, base: usize, cnt: usize) u64 {
     _ = is_int_sc;
     if (dt.isFloat()) {
         var buf: [64]f64 = undefined;
         const sl = loadPredF64(dt, raw_ptr, base, cnt, &buf);
-        return switch (op) {
-            inline else => |cop| kernels.simdCompareScalarWord(f64, cop, sl, sc_f),
-        };
+        return if (op == .equal) kernels.simdCompareScalarWordDyn(f64, true, false, sl, sc_f) else kernels.simdCompareScalarWordDyn(f64, false, op == .more, sl, sc_f);
     }
     var ibuf: [64]i64 = undefined;
     const isl = loadPredI64(dt, raw_ptr, base, cnt, &ibuf);
-    return switch (op) {
-        inline else => |cop| kernels.simdCompareScalarWord(i64, cop, isl, sc_i),
-    };
+    return if (op == .equal) kernels.simdCompareScalarWordDyn(i64, true, false, isl, sc_i) else kernels.simdCompareScalarWordDyn(i64, false, op == .more, isl, sc_i);
 }
 
 noinline fn compareArrayWordDynamic(dt: DType, lp: [*]const u8, rp: [*]const u8, op: kernels.CompareOp, base: usize, cnt: usize) u64 {
+    const p_lhs = if (op == .more) rp else lp;
+    const p_rhs = if (op == .more) lp else rp;
     if (dt.isFloat()) {
         var lb: [64]f64 = undefined;
         var rb: [64]f64 = undefined;
-        const ls = loadPredF64(dt, lp, base, cnt, &lb);
-        const rs = loadPredF64(dt, rp, base, cnt, &rb);
-        return switch (op) {
-            inline else => |cop| kernels.simdCompareWord(f64, cop, ls, rs),
-        };
+        const ls = loadPredF64(dt, p_lhs, base, cnt, &lb);
+        const rs = loadPredF64(dt, p_rhs, base, cnt, &rb);
+        return if (op == .equal) kernels.simdCompareWord(f64, .equal, ls, rs) else kernels.simdCompareWord(f64, .less, ls, rs);
     }
     var lb: [64]i64 = undefined;
     var rb: [64]i64 = undefined;
-    const ls = loadPredI64(dt, lp, base, cnt, &lb);
-    const rs = loadPredI64(dt, rp, base, cnt, &rb);
-    return switch (op) {
-        inline else => |cop| kernels.simdCompareWord(i64, cop, ls, rs),
-    };
+    const ls = loadPredI64(dt, p_lhs, base, cnt, &lb);
+    const rs = loadPredI64(dt, p_rhs, base, cnt, &rb);
+    return if (op == .equal) kernels.simdCompareWord(i64, .equal, ls, rs) else kernels.simdCompareWord(i64, .less, ls, rs);
 }
 
 fn evalPredWord(plan: *const FusedPlan, pin: *const PredInputs, ni: u8, wi: usize, cnt: usize) u64 {

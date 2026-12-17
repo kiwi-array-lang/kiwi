@@ -6,7 +6,9 @@ const array_mod = @import("array.zig");
 const session_mod = @import("session.zig");
 const arrow_mod = @import("arrow.zig");
 const ipc_mod = @import("ipc.zig");
+const render_mod = @import("render.zig");
 const morsel_mod = @import("morsel.zig");
+const accounting = @import("accounting_allocator.zig");
 const compile_mod = @import("compile.zig");
 
 const Value = value_mod.Value;
@@ -124,14 +126,120 @@ pub fn decompressSnappy(alloc: std.mem.Allocator, src: []const u8) KError![]u8 {
     return out;
 }
 
-fn decompressGzip(alloc: std.mem.Allocator, src: []const u8) KError![]u8 {
+const ZLibStream = extern struct {
+    next_in: ?[*]const u8 = null,
+    avail_in: c_uint = 0,
+    total_in: c_ulong = 0,
+    next_out: ?[*]u8 = null,
+    avail_out: c_uint = 0,
+    total_out: c_ulong = 0,
+    msg: ?[*:0]const u8 = null,
+    state: ?*anyopaque = null,
+    zalloc: ?*const anyopaque = null,
+    zfree: ?*const anyopaque = null,
+    opaque_ctx: ?*anyopaque = null,
+    data_type: c_int = 0,
+    adler: c_ulong = 0,
+    reserved: c_ulong = 0,
+};
+
+const ZlibSyms = struct {
+    version: ?*const fn () callconv(.c) [*:0]const u8 = null,
+    init2: ?*const fn (*ZLibStream, c_int, [*:0]const u8, c_int) callconv(.c) c_int = null,
+    inflate: ?*const fn (*ZLibStream, c_int) callconv(.c) c_int = null,
+    end: ?*const fn (*ZLibStream) callconv(.c) c_int = null,
+    reset: ?*const fn (*ZLibStream) callconv(.c) c_int = null,
+};
+
+var zlib_state: std.atomic.Value(u8) = .init(0);
+var zlib_cached: ZlibSyms = .{};
+
+fn loadZlib() *const ZlibSyms {
+    if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return &zlib_cached;
+    if (zlib_state.load(.acquire) == 2) return &zlib_cached;
+    if (zlib_state.cmpxchgStrong(0, 1, .acq_rel, .acquire) == null) {
+        const candidates: []const [*:0]const u8 = if (comptime builtin.os.tag.isDarwin()) &.{
+            "/usr/lib/libz.1.dylib",
+            "libz.1.dylib",
+            "libz.dylib",
+        } else &.{
+            "libz.so.1",
+            "/lib/x86_64-linux-gnu/libz.so.1",
+            "/usr/lib/x86_64-linux-gnu/libz.so.1",
+            "/lib/aarch64-linux-gnu/libz.so.1",
+            "/usr/lib/aarch64-linux-gnu/libz.so.1",
+            "/usr/lib64/libz.so.1",
+            "libz.so",
+        };
+        for (candidates) |path| {
+            if (std.c.dlopen(path, .{ .LAZY = true })) |h| {
+                const ver = std.c.dlsym(h, "zlibVersion");
+                const ini = std.c.dlsym(h, "inflateInit2_");
+                const inf = std.c.dlsym(h, "inflate");
+                const end = std.c.dlsym(h, "inflateEnd");
+                const rst = std.c.dlsym(h, "inflateReset");
+                if (ver != null and ini != null and inf != null and end != null) {
+                    zlib_cached = .{
+                        .version = @ptrCast(@alignCast(ver.?)),
+                        .init2 = @ptrCast(@alignCast(ini.?)),
+                        .inflate = @ptrCast(@alignCast(inf.?)),
+                        .end = @ptrCast(@alignCast(end.?)),
+                        .reset = if (rst) |r| @ptrCast(@alignCast(r)) else null,
+                    };
+                    break;
+                }
+            }
+        }
+        zlib_state.store(2, .release);
+        return &zlib_cached;
+    }
+    while (zlib_state.load(.acquire) != 2) std.atomic.spinLoopHint();
+    return &zlib_cached;
+}
+
+fn decompressGzip(alloc: std.mem.Allocator, src: []const u8, uncomp_len: usize) KError![]u8 {
     @branchHint(.cold);
-    var out: std.Io.Writer.Allocating = .init(alloc);
-    errdefer out.deinit();
-    var in: std.Io.Reader = .fixed(src);
-    var dec: std.compress.flate.Decompress = .init(&in, .gzip, &.{});
-    _ = dec.reader.streamRemaining(&out.writer) catch return error.Parse;
-    return out.toOwnedSlice() catch return error.OutOfMemory;
+    if (comptime builtin.os.tag != .freestanding and builtin.os.tag != .windows) {
+        const z = loadZlib();
+        const init2 = z.init2 orelse return error.Unsupported;
+        const inf = z.inflate.?;
+        const zend = z.end.?;
+        const ver = z.version.?();
+        const out = try alloc.alloc(u8, uncomp_len);
+        errdefer alloc.free(out);
+        var zs: ZLibStream = .{};
+        if (init2(&zs, 15 + 32, ver, @sizeOf(ZLibStream)) != 0) return error.Parse;
+        defer _ = zend(&zs);
+        var in_off: usize = 0;
+        var out_off: usize = 0;
+        while (true) {
+            zs.next_in = src.ptr + in_off;
+            zs.avail_in = @intCast(@min(src.len - in_off, std.math.maxInt(c_uint)));
+            zs.next_out = out.ptr + out_off;
+            zs.avail_out = @intCast(@min(uncomp_len - out_off, std.math.maxInt(c_uint)));
+            const prev_in = zs.avail_in;
+            const prev_out = zs.avail_out;
+            const rc = inf(&zs, 0); // Z_NO_FLUSH
+            in_off += prev_in - zs.avail_in;
+            out_off += prev_out - zs.avail_out;
+            if (rc == 1) { // Z_STREAM_END (handle concatenated gzip members if any)
+                if (in_off == src.len) break;
+                const rst = z.reset orelse return error.Parse;
+                if (rst(&zs) != 0) return error.Parse;
+                continue;
+            }
+            if (rc != 0 or (zs.avail_in == prev_in and zs.avail_out == prev_out)) return error.Parse;
+        }
+        if (out_off != uncomp_len) return error.Parse;
+        return out;
+    } else {
+        var out: std.Io.Writer.Allocating = .init(alloc);
+        errdefer out.deinit();
+        var in: std.Io.Reader = .fixed(src);
+        var dec: std.compress.flate.Decompress = .init(&in, .gzip, &.{});
+        _ = dec.reader.streamRemaining(&out.writer) catch return error.Parse;
+        return out.toOwnedSlice() catch return error.OutOfMemory;
+    }
 }
 
 fn decompressLz4Raw(alloc: std.mem.Allocator, src: []const u8, uncomp_len: usize) KError![]u8 {
@@ -207,7 +315,7 @@ fn decompressPage(alloc: std.mem.Allocator, codec: i32, src: []const u8, uncomp_
             break :blk buf;
         },
         1 => @call(.never_inline, decompressSnappy, .{ alloc, src }),
-        2 => @call(.never_inline, decompressGzip, .{ alloc, src }),
+        2 => @call(.never_inline, decompressGzip, .{ alloc, src, uncomp_len }),
         6 => @call(.never_inline, ipc_mod.decompressZstdKnown, .{ alloc, src, uncomp_len }),
         7 => @call(.never_inline, decompressLz4Raw, .{ alloc, src, uncomp_len }),
         else => error.Unsupported,
@@ -547,7 +655,7 @@ const HybridRun = struct {
     value: u32 = 0,
     literals: []const u8 = &.{},
 
-    fn next(src: []const u8, pos: *usize, width: u6) KError!HybridRun {
+    noinline fn next(src: []const u8, pos: *usize, width: u6) KError!HybridRun {
         if (width == 0) return .{ .count = std.math.maxInt(usize) };
         const header = try readUvarint(src, pos);
         const n = std.math.cast(usize, header >> 1) orelse return error.Parse;
@@ -567,7 +675,7 @@ const HybridRun = struct {
     }
 };
 
-fn decodeRleBitPacked(src: []const u8, bit_width: u6, out: []u32) KError!void {
+noinline fn decodeRleBitPacked(src: []const u8, bit_width: u6, out: []u32) KError!void {
     var pos: usize = 0;
     var start: usize = 0;
     while (start < out.len) {
@@ -579,7 +687,7 @@ fn decodeRleBitPacked(src: []const u8, bit_width: u6, out: []u32) KError!void {
     }
 }
 
-fn unpackIds(src: []const u8, bit_width: u6, out: []u32) void {
+noinline fn unpackIds(src: []const u8, bit_width: u6, out: []u32) void {
     const mask: u64 = if (bit_width == 32) 0xFFFFFFFF else (@as(u64, 1) << bit_width) - 1;
     var out_i: usize = 0;
     var bit_pos: usize = 0;
@@ -621,7 +729,7 @@ fn decodeDelta(alloc: std.mem.Allocator, src: []const u8, pos: *usize, output: ?
 }
 
 // A counts scan only needs one miniblock of scratch.
-fn decodeDeltaTo(alloc: std.mem.Allocator, src: []const u8, pos: *usize, output: ?[]i64, cursor: ?*NumericScan.Page) KError![]i64 {
+noinline fn decodeDeltaTo(alloc: std.mem.Allocator, src: []const u8, pos: *usize, output: ?[]i64, cursor: ?*NumericScan.Page) KError![]i64 {
     const block_size: usize = @intCast(try readUvarint(src, pos));
     const miniblocks: usize = @intCast(try readUvarint(src, pos));
     const total_vals: usize = @intCast(try readUvarint(src, pos));
@@ -730,7 +838,7 @@ const DataPage = struct {
     expanded: ?[]u32 = null,
     non_null: usize,
 
-    fn deinit(self: DataPage, alloc: std.mem.Allocator) void {
+    noinline fn deinit(self: DataPage, alloc: std.mem.Allocator) void {
         if (self.expanded) |levels| alloc.free(levels);
         if (self.decoded) |bytes| alloc.free(bytes);
     }
@@ -741,7 +849,7 @@ const DataPage = struct {
         return true;
     }
 
-    fn levelsFrom(self: *DataPage, alloc: std.mem.Allocator, src: []const u8, n: usize, count_only: bool) KError!void {
+    noinline fn levelsFrom(self: *DataPage, alloc: std.mem.Allocator, src: []const u8, n: usize, count_only: bool) KError!void {
         if (n == 0 or src.len == 0) return;
         // Scalar reductions only consume the compact value stream. Count
         // hybrid runs in place, ignoring padding in the last literal byte.
@@ -812,7 +920,7 @@ const DictStorage = union(enum) {
     f16s: []f16,
     syms: []u32,
 
-    fn deinit(self: *DictStorage, alloc: std.mem.Allocator) void {
+    noinline fn deinit(self: *DictStorage, alloc: std.mem.Allocator) void {
         switch (self.*) {
             .none => {},
             .i32s => |s| alloc.free(s),
@@ -957,46 +1065,18 @@ fn decodePhysicalInt(se: SchemaElem, x: i64) i64 {
     return if (se.is_date) v -% arrow_mod.unix_to_k2000_days else v;
 }
 
-// Interleave byte planes in pairs, then words, then double words.
-// Each shuffle consumes a full register from both source planes.
-const Plane = @Vector(16, u8);
-fn interleave(comptime width: usize, raw: []const u8, stride: usize) [width]Plane {
-    if (width == 1) return .{raw[0..16].*};
-    const half = width / 2;
-    const a = interleave(half, raw, stride);
-    const b = interleave(half, raw[half * stride ..], stride);
-    var out: [width]Plane = undefined;
-    inline for (0..width) |i| {
-        const mask = comptime blk: {
-            var m: [16]i32 = undefined;
-            for (0..16) |j| {
-                const k: i32 = @intCast((i % 2) * 8 + j / width * half + j % half);
-                m[j] = if (j % width < half) k else ~k;
-            }
-            break :blk m;
-        };
-        out[i] = @shuffle(u8, a[i / 2], b[i / 2], mask);
-    }
-    return out;
-}
-
-noinline fn unsplit(comptime T: type, src: []const u8, n: usize, offset: usize, dst: []T) void {
-    const w = @sizeOf(T);
-    var i: usize = 0;
-    if (comptime builtin.cpu.arch.endian() == .little) {
-        while (i + 16 <= dst.len) : (i += 16) {
-            const lanes = interleave(w, src[offset + i ..], n);
-            dst[i..][0..16].* = @bitCast(lanes);
-        }
-    }
-    while (i < dst.len) : (i += 1) {
-        var tmp: [w]u8 = undefined;
-        inline for (0..w) |j| tmp[j] = src[j * n + offset + i];
-        dst[i] = @bitCast(std.mem.readInt(if (w == 4) u32 else u64, &tmp, .little));
+noinline fn unsplitBytes(width: usize, src: []const u8, n: usize, offset: usize, dst: []u8) void {
+    const count = dst.len / width;
+    for (0..count) |i| {
+        for (0..width) |j| dst[i * width + j] = src[j * n + offset + i];
     }
 }
 
-fn projectSplit(comptime T: type, src: []const u8, page: *const DataPage, dst: []T) void {
+fn unsplit(comptime T: type, src: []const u8, n: usize, offset: usize, dst: []T) void {
+    unsplitBytes(@sizeOf(T), src, n, offset, std.mem.sliceAsBytes(dst));
+}
+
+noinline fn projectSplit(comptime T: type, src: []const u8, page: *const DataPage, dst: []T) void {
     // Decode the packed prefix and scatter backwards over missing rows.
     var j = page.non_null;
     unsplit(T, src, j, 0, dst[0..j]);
@@ -1017,7 +1097,7 @@ const FieldScan = struct {
     selected: bool,
     above: ?i64,
 };
-pub const ScanMode = union(enum) { table, auto_counts, auto_sum, extreme: bool, fields: FieldScan, predicate: struct { op: compile_mod.ReductionOp, limit: i64 }, paired: f64 };
+pub const ScanMode = union(enum) { table, auto_counts, auto_sum, extreme: bool, fields: FieldScan, predicate: struct { op: compile_mod.ReductionOp, limit: i64 }, paired: f64, grouped_sum };
 
 // Both targets consume widened keys and lengths. Only frequency counts
 // allocate a group map. The scalar target ignores missing observations.
@@ -1098,7 +1178,7 @@ fn ColumnSum(comptime T: type) type {
             self.consume(a, values[0..ids.len]);
         }
 
-        fn finish(self: *const @This()) T {
+        noinline fn finish(self: *const @This()) T {
             const a = self.acc;
             var sum: T = @reduce(.Add, (a[0] + a[1]) + (a[2] + a[3]));
             for (self.tail[0..self.used]) |x| sum += x;
@@ -1106,6 +1186,79 @@ fn ColumnSum(comptime T: type) type {
         }
     };
 }
+
+const OrderedCountsMap = struct {
+    const empty = std.math.maxInt(u32);
+    keys_list: std.ArrayListUnmanaged(u64) = .empty,
+    vals_list: std.ArrayListUnmanaged(i64) = .empty,
+    slots: []u32 = &.{},
+
+    noinline fn deinit(self: *OrderedCountsMap, alloc: std.mem.Allocator) void {
+        if (self.slots.len != 0) alloc.free(self.slots);
+        self.keys_list.deinit(alloc);
+        self.vals_list.deinit(alloc);
+        self.* = .{};
+    }
+
+    inline fn keys(self: *const OrderedCountsMap) []const u64 {
+        return self.keys_list.items;
+    }
+
+    inline fn values(self: *OrderedCountsMap) []i64 {
+        return self.vals_list.items;
+    }
+
+    inline fn count(self: *const OrderedCountsMap) usize {
+        return self.keys_list.items.len;
+    }
+
+    noinline fn grow(self: *OrderedCountsMap, alloc: std.mem.Allocator) KError!void {
+        const new_cap: usize = if (self.slots.len == 0) 64 else self.slots.len * 2;
+        const new_slots = try alloc.alloc(u32, new_cap);
+        @memset(new_slots, empty);
+        const mask = new_cap - 1;
+        for (self.keys_list.items, 0..) |k, idx| {
+            var s = @as(usize, @truncate((k *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+            while (new_slots[s] != empty) s = (s + 1) & mask;
+            new_slots[s] = @intCast(idx);
+        }
+        if (self.slots.len != 0) alloc.free(self.slots);
+        self.slots = new_slots;
+    }
+
+    noinline fn contains(self: *const OrderedCountsMap, key: u64) bool {
+        if (self.slots.len == 0) return false;
+        const mask = self.slots.len - 1;
+        var s = @as(usize, @truncate((key *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+        while (self.slots[s] != empty) : (s = (s + 1) & mask) {
+            if (self.keys_list.items[self.slots[s]] == key) return true;
+        }
+        return false;
+    }
+
+    noinline fn getOrPutZero(self: *OrderedCountsMap, alloc: std.mem.Allocator, key: u64, is_new: *bool) KError!usize {
+        if (self.keys_list.items.len * 4 >= self.slots.len * 3) {
+            try self.grow(alloc);
+        }
+        const mask = self.slots.len - 1;
+        var s = @as(usize, @truncate((key *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+        while (self.slots[s] != empty) : (s = (s + 1) & mask) {
+            const idx = self.slots[s];
+            if (self.keys_list.items[idx] == key) {
+                is_new.* = false;
+                return idx;
+            }
+        }
+        const idx = self.keys_list.items.len;
+        if (idx >= empty) return error.OutOfMemory;
+        try self.keys_list.append(alloc, key);
+        errdefer _ = self.keys_list.pop();
+        try self.vals_list.append(alloc, 0);
+        self.slots[s] = @intCast(idx);
+        is_new.* = true;
+        return idx;
+    }
+};
 
 const FloatSum = union { single: ColumnSum(f32), double: ColumnSum(f64) };
 const NumericScan = struct {
@@ -1117,7 +1270,7 @@ const NumericScan = struct {
         lo: i64 = std.math.maxInt(i64),
         hi: i64 = std.math.minInt(i64),
 
-        fn include(self: *KeyRange, se: SchemaElem, cm: ColMeta) bool {
+        noinline fn include(self: *KeyRange, se: SchemaElem, cm: ColMeta) bool {
             if (se.phys_type != 2 or se.is_date or !cm.has_modern_minmax) return false;
             const lo = statAsI64(se, cm.min_bytes) orelse return false;
             const hi = statAsI64(se, cm.max_bytes) orelse return false;
@@ -1143,7 +1296,7 @@ const NumericScan = struct {
     int_limit: i64 = 0,
     real_limit: f64 = 0,
     small_base: ?i64 = null,
-    groups: std.array_hash_map.Auto(u64, i64) = .empty,
+    groups: OrderedCountsMap = .{},
     negative_zero: ?usize = null,
 
     fn intKey(se: SchemaElem, x: i64) u64 {
@@ -1200,7 +1353,7 @@ const NumericScan = struct {
     }
 
     // A comparison can count the entire group when both bounds pass.
-    fn exactStat(self: *NumericScan, se: SchemaElem, cm: ColMeta) bool {
+    noinline fn exactStat(self: *NumericScan, se: SchemaElem, cm: ColMeta) bool {
         const op = self.reduction orelse return false;
         if (self.filter != null) return false;
         if (!cm.has_modern_minmax or (se.converted_type >= 11 and se.converted_type <= 14)) return false;
@@ -1217,20 +1370,18 @@ const NumericScan = struct {
         return false;
     }
 
-    fn slot(self: *NumericScan, raw: u64) KError!usize {
+    noinline fn slot(self: *NumericScan, raw: u64) KError!usize {
         const key = if (self.floating) blk: {
             const x: f64 = @bitCast(raw);
             break :blk if (std.math.isNan(x)) value_mod.float_null_bits else if (x == 0) @as(u64, 0) else raw;
         } else raw;
-        const entry = try self.groups.getOrPut(self.session.allocator, key);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = 0;
-            if (self.floating and key == 0 and raw != 0) self.negative_zero = entry.index;
-        }
-        return entry.index;
+        var is_new = false;
+        const idx = try self.groups.getOrPutZero(self.session.allocator, key, &is_new);
+        if (is_new and self.floating and key == 0 and raw != 0) self.negative_zero = idx;
+        return idx;
     }
 
-    fn add(self: *NumericScan, key: u64, n: usize) KError!void {
+    noinline fn add(self: *NumericScan, key: u64, n: usize) KError!void {
         if (self.reduction) |op| return self.reduce(op, key, n);
         const i = try self.slot(key);
         self.groups.values()[i] += @intCast(n);
@@ -1245,7 +1396,7 @@ const NumericScan = struct {
         first_null: usize,
         nulls: usize,
 
-        fn insertNull(self: *Page, i: usize) KError!void {
+        noinline fn insertNull(self: *Page, i: usize) KError!void {
             if (i >= self.first_null) {
                 try self.agg.add(if (self.agg.floating) value_mod.float_null_bits else @bitCast(value_mod.int_null), self.nulls);
                 self.first_null = std.math.maxInt(usize);
@@ -1258,7 +1409,7 @@ const NumericScan = struct {
 
         // A zero-width miniblock is an arithmetic progression. Fall back
         // for wraparound, missing sentinels or a threshold inside its range.
-        fn stride(self: *Page, prev: i64, step: i64, n: usize) bool {
+        noinline fn stride(self: *Page, prev: i64, step: i64, n: usize) bool {
             const op = self.agg.reduction orelse return false;
             if (self.se.phys_type != 2 or self.agg.filter != null) return false;
             const len: i64 = @intCast(n);
@@ -1308,7 +1459,7 @@ const NumericScan = struct {
             }
         }
 
-        fn deltas(self: *Page, values: []const i64, base: usize) KError!void {
+        noinline fn deltas(self: *Page, values: []const i64, base: usize) KError!void {
             if (self.agg.reduction) |op| {
                 if (self.agg.sum_i32) {
                     var acc: i64 = 0;
@@ -1329,7 +1480,7 @@ const NumericScan = struct {
             }
         }
 
-        fn floats(self: *Page, comptime T: type, bytes: []const u8, split: bool, op: Reduction) KError!void {
+        noinline fn floats(self: *Page, comptime T: type, bytes: []const u8, split: bool, op: Reduction) KError!void {
             const a = self.agg;
             var scratch: [512]T = undefined;
             var start: usize = 0;
@@ -1344,26 +1495,14 @@ const NumericScan = struct {
                     if (T == f32) sum.single.consume(a, values) else sum.double.consume(a, values);
                     continue;
                 }
-                switch (op) {
-                    .compare => |cmp| {
-                        var j: usize = 0;
-                        const limitv: @Vector(8, f64) = @splat(a.real_limit);
-                        var totals: @Vector(8, i64) = @splat(0);
-                        while (j + 8 <= values.len) : (j += 8) {
-                            const x: @Vector(8, f64) = @floatCast(@as(@Vector(8, T), values[j..][0..8].*));
-                            const yes = matches(cmp, x, limitv);
-                            totals += @intFromBool(yes);
-                        }
-                        var count = @reduce(.Add, totals);
-                        for (values[j..]) |v| {
-                            const x: f64 = v;
-                            const limit = a.real_limit;
-                            count += @intFromBool(matches(cmp, x, limit));
-                        }
-                        a.integer += count;
-                    },
-                    else => unreachable,
+                const cmp = op.compare;
+                var count: i64 = 0;
+                const limit = a.real_limit;
+                for (values) |v| {
+                    const x: f64 = v;
+                    count += @intFromBool(matches(cmp, x, limit));
                 }
+                a.integer += count;
             }
         }
 
@@ -1395,7 +1534,7 @@ const NumericScan = struct {
             }
         }
 
-        fn plain(self: *Page, bytes: []const u8, split: bool) KError!void {
+        noinline fn plain(self: *Page, bytes: []const u8, split: bool) KError!void {
             const width: usize = if (self.se.phys_type == 1 or self.se.phys_type == 4) 4 else 8;
             if (self.valid > bytes.len / width) return error.Parse;
             if (comptime builtin.cpu.arch.endian() == .little) {
@@ -1496,13 +1635,13 @@ const NumericScan = struct {
         };
     }
 
-    inline fn group(self: *NumericScan, ids: []u32, dict: *const DictStorage, se: SchemaElem, id: u32) KError!usize {
+    noinline fn group(self: *NumericScan, ids: []u32, dict: *const DictStorage, se: SchemaElem, id: u32) KError!usize {
         if (id >= ids.len) return error.Index;
         if (ids[id] == std.math.maxInt(u32)) ids[id] = @intCast(try self.slot(try dictKey(ids.len, dict, se, id)));
         return ids[id];
     }
 
-    fn dictionary(self: *NumericScan, cursor: *Page, bytes: []const u8, dict: *const DictStorage) KError!void {
+    noinline fn dictionary(self: *NumericScan, cursor: *Page, bytes: []const u8, dict: *const DictStorage) KError!void {
         const scalar = self.reduction != null;
         if (bytes.len == 0 or bytes[0] > 32) return error.Parse;
         const width: u6 = @intCast(bytes[0]);
@@ -1586,10 +1725,10 @@ const NumericScan = struct {
         }
     }
 
-    fn floatResult(self: *NumericScan, comptime T: type, sum: T, rows: usize) KError!Value {
+    noinline fn floatResult(self: *NumericScan, is_f32: bool, sum: f64, rows: usize) KError!Value {
         const heap = &self.session.heap;
         const missing = self.count != rows;
-        const stats = self.fields orelse return if (T == f32) Value.float32(if (missing) std.math.nan(T) else sum) else Value.float(if (missing) std.math.nan(T) else sum);
+        const stats = self.fields orelse return if (is_f32) Value.float32(if (missing) std.math.nan(f32) else @floatCast(sum)) else Value.float(if (missing) std.math.nan(f64) else sum);
         const empty = stats.selected and self.count == 0;
         const all = [_]f64{
             if (!stats.selected and missing) std.math.nan(f64) else sum,
@@ -1598,21 +1737,20 @@ const NumericScan = struct {
             if (stats.selected) @floatFromInt(self.count) else @floatFromInt(rows),
         };
         const fields = stats.list;
-        // Empty reductions have f64 identities even for a FLOAT input.
         if (fields.mask == 8) return @import("verbs.zig").packStats(heap, fields, .{}, if (stats.selected) @intCast(self.count) else rows);
         if (fields.len == 1) {
             const x = all[fields.order];
-            return if (T == f32 and !empty) Value.float32(@floatCast(x)) else Value.float(x);
+            return if (is_f32 and !empty) Value.float32(@floatCast(x)) else Value.float(x);
         }
-        const dense = try heap.allocDense(if (T == f32 and !empty) .f32 else .f64, fields.len, null);
+        const dense = try heap.allocDense(if (is_f32 and !empty) .f32 else .f64, fields.len, null);
         for (0..fields.len) |i| {
             const x = all[fields.index(i)];
-            if (T == f32 and !empty) dense.payloadMut(.f32)[i] = @floatCast(x) else dense.payloadMut(.f64)[i] = x;
+            if (is_f32 and !empty) dense.payloadMut(.f32)[i] = @floatCast(x) else dense.payloadMut(.f64)[i] = x;
         }
         return Value.obj(&dense.header);
     }
 
-    fn finishCounts(self: *NumericScan, projected: DType) KError!Value {
+    noinline fn finishCounts(self: *NumericScan, projected: DType) KError!Value {
         const heap = &self.session.heap;
         // Match the projected column's width, including INT32 null widening.
         const dt = if (projected == .i32 and self.groups.contains(@bitCast(value_mod.int_null))) DType.i64 else projected;
@@ -1638,6 +1776,128 @@ const NumericScan = struct {
     }
 };
 
+// Only the key domain is shared. Each active row group owns its decoder
+// and records new keys in encounter order. Merge in file order.
+const GroupSums = struct {
+    totals: [4096]f64 = @splat(0),
+    seen: [4096]bool = @splat(false),
+    order: [4096]u16 = undefined,
+    len: usize = 0,
+    failure: ?KError = null,
+
+    inline fn add(self: *GroupSums, i: usize, amount: f64) void {
+        if (!self.seen[i]) {
+            self.seen[i] = true;
+            self.order[self.len] = @intCast(i);
+            self.len += 1;
+        }
+        self.totals[i] += amount;
+    }
+};
+
+const GroupJob = struct {
+    session: *Session,
+    alloc: std.mem.Allocator,
+    plan: *const ParsedParquet,
+    groups: []const usize,
+    parts: []GroupSums,
+
+    fn run(j: GroupJob, _: usize, r: morsel_mod.Range) void {
+        for (r.start..r.end) |i| {
+            const part = &j.parts[i];
+            j.decode(j.groups[i], part) catch |err| {
+                part.failure = err;
+            };
+        }
+    }
+
+    noinline fn decode(j: GroupJob, rgi: usize, part: *GroupSums) KError!void {
+        try j.session.vm.checkCancelled();
+        const pl = j.plan;
+        const rg = pl.row_groups[rgi];
+        const n: usize = @intCast(rg.num_rows);
+        var heap = Heap.init(j.alloc, 0);
+        defer heap.deinit();
+        var k = try array_mod.initDense(&heap, .i32, n);
+        defer heap.release(k);
+        var v = try array_mod.initDense(&heap, .f64, n);
+        defer heap.release(v);
+        var retry = false;
+        for (pl.selected_cols, 0..) |fc, i| {
+            try decodeChunkFromInput(j.alloc, null, null, pl.input, pl.leaf_cols[fc], rg.columns[fc], if (i == 0) &k else &v, 0, &retry);
+            if (retry) return error.Unsupported;
+        }
+        const keys = array_mod.contiguousSlice(.i32, k.asObj()).?;
+        const vals = array_mod.contiguousSlice(.f64, v.asObj()).?;
+        for (keys, vals) |key, amount| {
+            if (key < 0 or key >= part.totals.len) return error.Unsupported;
+            part.add(@intCast(key), amount);
+        }
+    }
+};
+
+noinline fn scanGroupedSum(session: *Session, plans: []const ParsedParquet, rows: usize) KError!?Value {
+    const alloc = session.allocator;
+    var largest: usize = 0;
+    var count: usize = 0;
+    for (plans) |pl| {
+        const a = pl.selected_cols[0];
+        const b = pl.selected_cols[1];
+        const key = pl.leaf_cols[a];
+        const val = pl.leaf_cols[b];
+        if (key.phys_type != 1 or key.is_decimal or key.is_date or val.phys_type != 5 or val.is_decimal or
+            key.repetition > 1 or val.repetition > 1) return null;
+        for (pl.surviving_rgs) |rgi| {
+            const rg = pl.row_groups[rgi];
+            const cm = rg.columns[a];
+            if (cm.num_values != rg.num_rows or rg.columns[b].num_values != rg.num_rows or
+                cm.phys_type != 1 or rg.columns[b].phys_type != 5 or cm.null_count > 0) return null;
+            largest = @max(largest, @as(usize, @intCast(rg.num_rows)));
+            count += 1;
+        }
+    }
+    if (count < 2) return null;
+    const available = accounting.AccountingAllocator.remaining(alloc);
+    const capacity = @max(1, available / (largest * 24 + (8 << 20)));
+    const workers = if (session.pool != null and rows >= kernels.parallel_min_len) @min(capacity, session.pool.?.workerCount(), count, 8) else 1;
+    // Keep the existing faster column-parallel reader for short files.
+    if (workers > 1 and count < 4 and rows * 12 < available / 2) return null;
+    const parts = try alloc.alloc(GroupSums, workers + 1);
+    defer alloc.free(parts);
+    const result = &parts[workers];
+    result.* = .{};
+    for (plans) |*pl| {
+        var groups = pl.surviving_rgs;
+        while (groups.len > 0) {
+            const n = @min(groups.len, workers);
+            const job = GroupJob{ .session = session, .alloc = if (workers == 1) alloc else accounting.AccountingAllocator.workerAllocator(alloc), .plan = pl, .groups = groups[0..n], .parts = parts[0..n] };
+            if (workers == 1) {
+                job.decode(groups[0], result) catch |err| if (err == error.Unsupported) return null else return err;
+            } else {
+                @memset(parts[0..n], .{});
+                _ = session.pool.?.run(n, 1, n, job, GroupJob.run);
+                for (parts[0..n]) |*part| {
+                    if (part.failure) |err| return if (err == error.Unsupported) null else err;
+                    for (part.order[0..part.len]) |i| result.add(i, part.totals[i]);
+                }
+            }
+            groups = groups[n..];
+        }
+    }
+    // Tiny domains use a different four-lane summation in groupNumeric.
+    if (result.len <= 64) return null;
+    const heap = &session.heap;
+    const keys = try heap.allocDense(.i32, result.len, null);
+    defer heap.releaseHeader(&keys.header);
+    const values = try heap.allocDense(.f64, result.len, null);
+    defer heap.releaseHeader(&values.header);
+    for (result.order[0..result.len], keys.payloadMut(.i32), values.payloadMut(.f64)) |i, *key, *v| {
+        key.* = i;
+        v.* = result.totals[i];
+    }
+    return Value.obj(&(try heap.allocDict(Value.obj(&keys.header), Value.obj(&values.header))).header);
+}
+
 fn canPair(plans: []const ParsedParquet) bool {
     for (plans) |pl| {
         if (pl.selected_cols[0] == pl.selected_cols[1]) return false;
@@ -1654,12 +1914,12 @@ const DoubleWindow = struct {
     data: Value = Value.nil(),
     rest: []const f64 = &.{},
 
-    fn deinit(self: *DoubleWindow, session: *Session) void {
+    noinline fn deinit(self: *DoubleWindow, session: *Session) void {
         self.dict.deinit(session.allocator);
         session.heap.release(self.data);
     }
 
-    fn output(self: *DoubleWindow, heap: *Heap, n: usize) KError!*Value {
+    noinline fn output(self: *DoubleWindow, heap: *Heap, n: usize) KError!*Value {
         if (self.data.isNil() or array_mod.arrayLen(self.data.asObj()) < n) {
             heap.release(self.data);
             self.data = Value.nil();
@@ -1679,11 +1939,11 @@ const PairSum = struct {
     y: [64]f64 = undefined,
     used: usize = 0,
 
-    inline fn word(self: *PairSum, x: []const f64, y: []const f64) void {
+    noinline fn word(self: *PairSum, x: []const f64, y: []const f64) void {
         self.state.word(y, kernels.simdCompareScalarWord(f64, .more, x, self.limit));
     }
 
-    fn push(self: *PairSum, x: []const f64, y: []const f64) void {
+    noinline fn push(self: *PairSum, x: []const f64, y: []const f64) void {
         var i: usize = 0;
         while (i < x.len) {
             if (self.used == 0 and x.len - i >= 64) {
@@ -1890,56 +2150,9 @@ noinline fn decodeColumnChunk(
                     writeNullCell(heap, dst_dense, r_idx);
                 }
             }
-        } else if (ph.encoding == 6 and se.phys_type == 6) { // DELTA_LENGTH_BYTE_ARRAY (`.sym` only)
-            @branchHint(.cold);
+        } else if ((ph.encoding == 6 or ph.encoding == 7) and se.phys_type == 6) { // DELTA_LENGTH_BYTE_ARRAY / DELTA_BYTE_ARRAY (`.sym` only)
             if (dst_dense.header.dtype != .sym) return error.Internal;
-            var p: usize = 0;
-            const lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
-            defer alloc.free(lens);
-            var ni: usize = 0;
-            const st = symbols orelse return error.Internal;
-            const sdst = dst_dense.payloadMut(.sym);
-            for (0..nv) |i| {
-                const r_idx = base_r + i;
-                if (page.valid(i)) {
-                    if (ni >= lens.len or lens[ni] < 0) return error.Parse;
-                    const slen: usize = @intCast(lens[ni]);
-                    if (p + slen > val_bytes.len) return error.Parse;
-                    sdst[r_idx] = try st.intern(val_bytes[p .. p + slen]);
-                    p += slen;
-                    ni += 1;
-                } else {
-                    sdst[r_idx] = se.null_sym;
-                }
-            }
-        } else if (ph.encoding == 7 and se.phys_type == 6) { // DELTA_BYTE_ARRAY (`.sym` only)
-            @branchHint(.cold);
-            if (dst_dense.header.dtype != .sym) return error.Internal;
-            const st = symbols orelse return error.Internal;
-            var p: usize = 0;
-            const pref_lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
-            defer alloc.free(pref_lens);
-            const suff_lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
-            defer alloc.free(suff_lens);
-            var prev_buf: std.ArrayListUnmanaged(u8) = .empty;
-            defer prev_buf.deinit(alloc);
-            var ni: usize = 0;
-            for (0..nv) |i| {
-                const r_idx = base_r + i;
-                if (page.valid(i)) {
-                    if (ni >= pref_lens.len or ni >= suff_lens.len or pref_lens[ni] < 0 or suff_lens[ni] < 0) return error.Parse;
-                    const plen: usize = @intCast(pref_lens[ni]);
-                    const slen: usize = @intCast(suff_lens[ni]);
-                    if (plen > prev_buf.items.len or p + slen > val_bytes.len) return error.Parse;
-                    prev_buf.shrinkRetainingCapacity(plen);
-                    try prev_buf.appendSlice(alloc, val_bytes[p .. p + slen]);
-                    p += slen;
-                    dst_dense.payloadMut(.sym)[r_idx] = try st.intern(prev_buf.items);
-                    ni += 1;
-                } else {
-                    dst_dense.payloadMut(.sym)[r_idx] = se.null_sym;
-                }
-            }
+            try decodeDeltaBytePage(alloc, ph.encoding, val_bytes, &page, nv, null, 0, symbols, dst_dense.payloadMut(.sym), base_r, se.null_sym);
         } else if (ph.encoding == 9 and (se.phys_type == 1 or se.phys_type == 2 or se.phys_type == 4 or se.phys_type == 5)) { // BYTE_STREAM_SPLIT
             @branchHint(.cold);
             const width: usize = if (se.phys_type == 1 or se.phys_type == 4) 4 else 8;
@@ -1977,7 +2190,59 @@ noinline fn decodeColumnChunk(
     if (values_done != target_values) return error.Parse;
 }
 
-fn writeNullCell(_: ?*Heap, dst: *DenseHeader, r_idx: usize) void {
+noinline fn decodeDeltaBytePage(
+    alloc: std.mem.Allocator,
+    encoding: i32,
+    val_bytes: []const u8,
+    page: *const DataPage,
+    nv: usize,
+    out_buf_opt: ?*StrChunkBuf,
+    values_done: usize,
+    symbols_opt: ?*SymbolTable,
+    sdst_opt: ?[]u32,
+    base_r: usize,
+    null_sym: u32,
+) KError!void {
+    @branchHint(.cold);
+    var p: usize = 0;
+    const pref_lens: []i64 = if (encoding == 7) try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p }) else &.{};
+    defer if (encoding == 7) alloc.free(pref_lens);
+    const suff_lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
+    defer alloc.free(suff_lens);
+    var prev_buf: std.ArrayListUnmanaged(u8) = .empty;
+    defer prev_buf.deinit(alloc);
+    var ni: usize = 0;
+    for (0..nv) |i| {
+        if (page.valid(i)) {
+            if (ni >= suff_lens.len or suff_lens[ni] < 0) return error.Parse;
+            const slen: usize = @intCast(suff_lens[ni]);
+            if (p + slen > val_bytes.len) return error.Parse;
+            const slice: []const u8 = if (encoding == 7) blk: {
+                if (ni >= pref_lens.len or pref_lens[ni] < 0) return error.Parse;
+                const plen: usize = @intCast(pref_lens[ni]);
+                if (plen > prev_buf.items.len) return error.Parse;
+                prev_buf.shrinkRetainingCapacity(plen);
+                try render_mod.putBytes(&prev_buf, alloc, val_bytes[p .. p + slen]);
+                break :blk prev_buf.items;
+            } else val_bytes[p .. p + slen];
+            p += slen;
+            ni += 1;
+            if (out_buf_opt) |out_buf| {
+                try render_mod.putBytes(&out_buf.bytes, alloc, slice);
+            } else {
+                sdst_opt.?[base_r + i] = try (symbols_opt orelse return error.Internal).intern(slice);
+            }
+        } else if (sdst_opt) |sdst| {
+            sdst[base_r + i] = null_sym;
+        }
+        if (out_buf_opt) |out_buf| {
+            if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+            out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
+        }
+    }
+}
+
+noinline fn writeNullCell(_: ?*Heap, dst: *DenseHeader, r_idx: usize) void {
     switch (dst.header.dtype) {
         .i64 => dst.payloadMut(.i64)[r_idx] = value_mod.int_null,
         .f16 => dst.payloadMut(.f16)[r_idx] = std.math.nan(f16),
@@ -1988,7 +2253,7 @@ fn writeNullCell(_: ?*Heap, dst: *DenseHeader, r_idx: usize) void {
     }
 }
 
-fn writeDictPageAllValid(
+noinline fn writeDictPageAllValid(
     dst: *DenseHeader,
     se: SchemaElem,
     dict: *const DictStorage,
@@ -1998,19 +2263,9 @@ fn writeDictPageAllValid(
     switch (dict.*) {
         .i64s, .f64s => {
             if (dict.* == .i64s and dst.header.dtype == .f64) {
-                const sl = dict.i64s;
-                const inv = decimalInvScale(se.scale);
-                const out = dst.payloadMut(.f64)[base_r .. base_r + idxs.len];
-                for (idxs, 0..) |di, i| {
-                    if (di >= sl.len) return error.Index;
-                    out[i] = @as(f64, @floatFromInt(sl[di])) * inv;
-                }
+                for (idxs, 0..) |di, i| try writeDictValue(null, dst, se, dict, base_r + i, true, di);
             } else {
-                const src_u64: []const u64 = switch (dict.*) {
-                    .i64s => |s| @ptrCast(s),
-                    .f64s => |s| @ptrCast(s),
-                    else => unreachable,
-                };
+                const src_u64: []const u64 = if (dict.* == .i64s) @ptrCast(dict.i64s) else @ptrCast(dict.f64s);
                 const dst_u64: []u64 = @as([*]u64, @ptrCast(@alignCast(dst.rawBytes() + heap_mod.dense_payload_offset)))[base_r .. base_r + idxs.len];
                 for (idxs, 0..) |di, i| {
                     if (di >= src_u64.len) return error.Index;
@@ -2018,33 +2273,20 @@ fn writeDictPageAllValid(
                 }
             }
         },
-        .f32s => |sl| {
-            const out = dst.payloadMut(.f32)[base_r .. base_r + idxs.len];
-            for (idxs, 0..) |di, i| {
-                if (di >= sl.len) return error.Index;
-                out[i] = sl[di];
-            }
-        },
-        .i32s => |sl| {
-            const shift: i64 = if (se.is_date) arrow_mod.unix_to_k2000_days else 0;
-            if (dst.header.dtype == .i32 and shift == 0) {
-                const out = dst.payloadMut(.i32)[base_r .. base_r + idxs.len];
-                for (idxs, 0..) |di, i| {
-                    if (di >= sl.len) return error.Index;
-                    out[i] = sl[di];
-                }
-            } else if (dst.header.dtype == .f64) {
-                const inv = decimalInvScale(se.scale);
-                const out = dst.payloadMut(.f64)[base_r .. base_r + idxs.len];
-                for (idxs, 0..) |di, i| {
-                    if (di >= sl.len) return error.Index;
-                    out[i] = @as(f64, @floatFromInt(sl[di])) * inv;
-                }
+        .f32s, .syms, .i32s => {
+            if (dict.* == .i32s and (dst.header.dtype != .i32 or se.is_date)) {
+                for (idxs, 0..) |di, i| try writeDictValue(null, dst, se, dict, base_r + i, true, di);
             } else {
+                const src_u32: []const u32 = switch (dict.*) {
+                    .f32s => |s| @ptrCast(s),
+                    .syms => |s| s,
+                    .i32s => |s| @ptrCast(s),
+                    else => unreachable,
+                };
+                const dst_u32: []u32 = @as([*]u32, @ptrCast(@alignCast(dst.rawBytes() + heap_mod.dense_payload_offset)))[base_r .. base_r + idxs.len];
                 for (idxs, 0..) |di, i| {
-                    if (di >= sl.len) return error.Index;
-                    const v: i64 = @as(i64, sl[di]) - shift;
-                    if (dst.header.dtype == .i32) dst.payloadMut(.i32)[base_r + i] = @intCast(v) else dst.payloadMut(.i64)[base_r + i] = v;
+                    if (di >= src_u32.len) return error.Index;
+                    dst_u32[i] = src_u32[di];
                 }
             }
         },
@@ -2055,18 +2297,11 @@ fn writeDictPageAllValid(
                 out[i] = sl[di];
             }
         },
-        .syms => |sl| {
-            const out = dst.payloadMut(.sym)[base_r .. base_r + idxs.len];
-            for (idxs, 0..) |di, i| {
-                if (di >= sl.len) return error.Index;
-                out[i] = sl[di];
-            }
-        },
         .none => return error.Parse,
     }
 }
 
-fn writeDictValue(
+noinline fn writeDictValue(
     heap: ?*Heap,
     dst: *DenseHeader,
     se: SchemaElem,
@@ -2117,7 +2352,7 @@ fn writeDictValue(
     }
 }
 
-fn decodePlainPage(
+noinline fn decodePlainPage(
     heap: ?*Heap,
     symbols: ?*SymbolTable,
     dst: *DenseHeader,
@@ -2391,7 +2626,7 @@ const StrChunkBuf = struct {
     offs: []u32 = &.{}, // length = rg_rows + 1, offs[0] == 0
     bytes: std.ArrayListUnmanaged(u8) = .empty,
 
-    fn deinit(self: *StrChunkBuf, alloc: std.mem.Allocator) void {
+    noinline fn deinit(self: *StrChunkBuf, alloc: std.mem.Allocator) void {
         if (self.offs.len != 0) alloc.free(self.offs);
         self.bytes.deinit(alloc);
     }
@@ -2529,7 +2764,7 @@ noinline fn decodeStrColumnChunk(
                         const di = idxs[ni];
                         ni += 1;
                         if (di >= dict_slices.len) return error.Index;
-                        try out_buf.bytes.appendSlice(alloc, dict_slices[di]);
+                        try render_mod.putBytes(&out_buf.bytes, alloc, dict_slices[di]);
                     }
                     if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
                     out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
@@ -2537,130 +2772,34 @@ noinline fn decodeStrColumnChunk(
             }
         } else if (ph.encoding == 0) {
             if (se.phys_type == 6) {
-                if (all_valid) {
-                    var p: usize = 0;
-                    var page_b: usize = 0;
-                    for (0..nv) |_| {
+                var p: usize = 0;
+                for (0..nv) |i| {
+                    if (page.valid(i)) {
                         if (p + 4 > val_bytes.len) return error.Parse;
                         const slen: usize = std.mem.readInt(u32, val_bytes[p..][0..4], .little);
                         p += 4;
                         if (p + slen > val_bytes.len) return error.Parse;
+                        try render_mod.putBytes(&out_buf.bytes, alloc, val_bytes[p .. p + slen]);
                         p += slen;
-                        page_b += slen;
                     }
-                    if (out_buf.bytes.items.len + page_b > std.math.maxInt(u32)) return error.OutOfMemory;
-                    var cur_total = out_buf.bytes.items.len;
-                    const dst = try out_buf.bytes.addManyAsSlice(alloc, page_b);
-                    p = 0;
-                    var dpos: usize = 0;
-                    for (0..nv) |i| {
-                        const slen: usize = std.mem.readInt(u32, val_bytes[p..][0..4], .little);
-                        p += 4;
-                        if (slen > 0) {
-                            @memcpy(dst[dpos .. dpos + slen], val_bytes[p .. p + slen]);
-                            p += slen;
-                            dpos += slen;
-                            cur_total += slen;
-                        }
-                        out_buf.offs[values_done + i + 1] = @intCast(cur_total);
-                    }
-                } else {
-                    var p: usize = 0;
-                    for (0..nv) |i| {
-                        if (page.valid(i)) {
-                            if (p + 4 > val_bytes.len) return error.Parse;
-                            const slen: usize = std.mem.readInt(u32, val_bytes[p..][0..4], .little);
-                            p += 4;
-                            if (p + slen > val_bytes.len) return error.Parse;
-                            try out_buf.bytes.appendSlice(alloc, val_bytes[p .. p + slen]);
-                            p += slen;
-                        }
-                        if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
-                        out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
-                    }
+                    if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
+                    out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
                 }
             } else if (se.phys_type == 7 and se.type_length > 0) {
                 const flen: usize = @intCast(se.type_length);
                 if (non_null * flen > val_bytes.len) return error.Parse;
-                if (all_valid) {
-                    const page_b = nv * flen;
-                    if (out_buf.bytes.items.len + page_b > std.math.maxInt(u32)) return error.OutOfMemory;
-                    var cur_total = out_buf.bytes.items.len;
-                    try out_buf.bytes.appendSlice(alloc, val_bytes[0..page_b]);
-                    for (0..nv) |i| {
-                        cur_total += flen;
-                        out_buf.offs[values_done + i + 1] = @intCast(cur_total);
-                    }
-                } else {
-                    var ni: usize = 0;
-                    for (0..nv) |i| {
-                        if (page.valid(i)) {
-                            try out_buf.bytes.appendSlice(alloc, val_bytes[ni * flen .. (ni + 1) * flen]);
-                            ni += 1;
-                        }
-                        if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
-                        out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
-                    }
-                }
-            } else return error.Unsupported;
-        } else if (ph.encoding == 6 and se.phys_type == 6) {
-            var p: usize = 0;
-            const lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
-            defer alloc.free(lens);
-            if (all_valid) {
-                if (lens.len < nv) return error.Parse;
-                var total_slen: usize = 0;
-                for (lens[0..nv]) |lv| {
-                    if (lv < 0) return error.Parse;
-                    total_slen += @intCast(lv);
-                }
-                if (p + total_slen > val_bytes.len) return error.Parse;
-                if (out_buf.bytes.items.len + total_slen > std.math.maxInt(u32)) return error.OutOfMemory;
-                var cur_total = out_buf.bytes.items.len;
-                try out_buf.bytes.appendSlice(alloc, val_bytes[p .. p + total_slen]);
-                for (0..nv) |i| {
-                    cur_total += @intCast(lens[i]);
-                    out_buf.offs[values_done + i + 1] = @intCast(cur_total);
-                }
-            } else {
                 var ni: usize = 0;
                 for (0..nv) |i| {
                     if (page.valid(i)) {
-                        if (ni >= lens.len or lens[ni] < 0) return error.Parse;
-                        const slen: usize = @intCast(lens[ni]);
-                        if (p + slen > val_bytes.len) return error.Parse;
-                        try out_buf.bytes.appendSlice(alloc, val_bytes[p .. p + slen]);
-                        p += slen;
+                        try render_mod.putBytes(&out_buf.bytes, alloc, val_bytes[ni * flen .. (ni + 1) * flen]);
                         ni += 1;
                     }
                     if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
                     out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
                 }
-            }
-        } else if (ph.encoding == 7 and se.phys_type == 6) {
-            var p: usize = 0;
-            const pref_lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
-            defer alloc.free(pref_lens);
-            const suff_lens = try @call(.never_inline, decodeDeltaBinaryPacked, .{ alloc, val_bytes, &p });
-            defer alloc.free(suff_lens);
-            var prev_buf: std.ArrayListUnmanaged(u8) = .empty;
-            defer prev_buf.deinit(alloc);
-            var ni: usize = 0;
-            for (0..nv) |i| {
-                if (page.valid(i)) {
-                    if (ni >= pref_lens.len or ni >= suff_lens.len or pref_lens[ni] < 0 or suff_lens[ni] < 0) return error.Parse;
-                    const plen: usize = @intCast(pref_lens[ni]);
-                    const slen: usize = @intCast(suff_lens[ni]);
-                    if (plen > prev_buf.items.len or p + slen > val_bytes.len) return error.Parse;
-                    prev_buf.shrinkRetainingCapacity(plen);
-                    try prev_buf.appendSlice(alloc, val_bytes[p .. p + slen]);
-                    p += slen;
-                    try out_buf.bytes.appendSlice(alloc, prev_buf.items);
-                    ni += 1;
-                }
-                if (out_buf.bytes.items.len > std.math.maxInt(u32)) return error.OutOfMemory;
-                out_buf.offs[values_done + i + 1] = @intCast(out_buf.bytes.items.len);
-            }
+            } else return error.Unsupported;
+        } else if ((ph.encoding == 6 or ph.encoding == 7) and se.phys_type == 6) {
+            try decodeDeltaBytePage(alloc, ph.encoding, val_bytes, &page, nv, out_buf, values_done, null, null, 0, 0);
         } else return error.Unsupported;
 
         values_done += nv;
@@ -2668,7 +2807,7 @@ noinline fn decodeStrColumnChunk(
     if (values_done != target_values) return error.Parse;
 }
 
-fn decodeStrChunkFromInput(
+noinline fn decodeStrChunkFromInput(
     alloc: std.mem.Allocator,
     input: ParquetInput,
     se: SchemaElem,
@@ -2708,7 +2847,7 @@ noinline fn stitchStrChunks(heap: *Heap, total_rows: usize, chunks: []const StrC
     return Value.obj(&sa.header);
 }
 
-fn decodeChunkFromInput(
+noinline fn decodeChunkFromInput(
     alloc: std.mem.Allocator,
     heap: ?*Heap,
     symbols: ?*SymbolTable,
@@ -2736,7 +2875,7 @@ const ParsedParquet = struct {
     surviving_rgs: []usize = &.{},
     owns_fd: bool = false,
 
-    fn deinit(self: *ParsedParquet, alloc: std.mem.Allocator) void {
+    noinline fn deinit(self: *ParsedParquet, alloc: std.mem.Allocator) void {
         if (self.surviving_rgs.len != 0) alloc.free(self.surviving_rgs);
         if (self.selected_cols.len != 0) alloc.free(self.selected_cols);
         for (self.row_groups) |rg| alloc.free(rg.columns);
@@ -3032,35 +3171,32 @@ noinline fn expandGlobPath(alloc: std.mem.Allocator, pattern: []const u8, out: *
     }
 }
 
-/// Reads ONLY the Parquet footer(s) (`pread`, supporting single path or `*`/`?` glob) and returns a metadata Table
-/// with columns `` `rg `col `rows `nulls `min `max `` for every `(global_rg, column)` chunk.
-pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KError!Value {
+noinline fn openParquetPlans(session: *Session, raw_paths: []const []const u8) KError!std.ArrayListUnmanaged(ParsedParquet) {
     if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return error.Unsupported;
+    if (raw_paths.len == 0) return error.Domain;
     const alloc = session.allocator;
-    const heap = &session.heap;
 
     var resolved: std.ArrayListUnmanaged([]u8) = .empty;
     defer {
         for (resolved.items) |p| alloc.free(p);
         resolved.deinit(alloc);
     }
-    try expandGlobPath(alloc, path, &resolved);
+    for (raw_paths) |rp| try expandGlobPath(alloc, rp, &resolved);
     if (resolved.items.len == 0) return error.Domain;
 
     var plans: std.ArrayListUnmanaged(ParsedParquet) = .empty;
-    defer {
+    errdefer {
         for (plans.items) |*pl| pl.deinit(alloc);
         plans.deinit(alloc);
     }
     try plans.ensureTotalCapacity(alloc, resolved.items.len);
 
-    var total: usize = 0;
-    for (resolved.items) |rp| {
+    for (resolved.items) |path| {
         try session.vm.checkCancelled();
-        const path_z = try alloc.alloc(u8, rp.len + 1);
+        const path_z = try alloc.alloc(u8, path.len + 1);
         defer alloc.free(path_z);
-        @memcpy(path_z[0..rp.len], rp);
-        path_z[rp.len] = 0;
+        @memcpy(path_z[0..path.len], path);
+        path_z[path.len] = 0;
         const fd = std.c.open(@ptrCast(path_z.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
         if (fd < 0) return error.Domain;
         const sz_i = std.c.lseek(fd, 0, std.c.SEEK.END);
@@ -3068,10 +3204,23 @@ pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KErro
             _ = std.c.close(fd);
             return error.Parse;
         }
-        const pl = try parseParquetHeader(alloc, .{ .file = .{ .fd = fd, .size = @intCast(sz_i) } }, true);
-        total += pl.row_groups.len * pl.leaf_cols.len;
-        plans.appendAssumeCapacity(pl);
+        plans.appendAssumeCapacity(try parseParquetHeader(alloc, .{ .file = .{ .fd = fd, .size = @intCast(sz_i) } }, true));
     }
+    return plans;
+}
+
+/// Reads ONLY the Parquet footer(s) (`pread`, supporting single path or `*`/`?` glob) and returns a metadata Table
+/// with columns `` `rg `col `rows `nulls `min `max `` for every `(global_rg, column)` chunk.
+pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KError!Value {
+    const alloc = session.allocator;
+    const heap = &session.heap;
+    var plans = try openParquetPlans(session, (&path)[0..1]);
+    defer {
+        for (plans.items) |*pl| pl.deinit(alloc);
+        plans.deinit(alloc);
+    }
+    var total: usize = 0;
+    for (plans.items) |pl| total += pl.row_groups.len * pl.leaf_cols.len;
 
     const keys = try array_mod.initDense(heap, .sym, 6);
     defer heap.release(keys);
@@ -3083,13 +3232,11 @@ pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KErro
     defer heap.release(vals);
     const vslots = @as(*DenseHeader, @fieldParentPtr("header", vals.asObj())).payloadMut(.val);
     @memset(vslots, Value.nil());
-
-    vslots[0] = try array_mod.initDense(heap, .i32, total);
-    vslots[1] = try array_mod.initDense(heap, .sym, total);
-    vslots[2] = try array_mod.initDense(heap, .i64, total);
-    vslots[3] = try array_mod.initDense(heap, .i64, total);
-    vslots[4] = try array_mod.initDense(heap, .val, total);
-    vslots[5] = try array_mod.initDense(heap, .val, total);
+    const dtypes = [_]DType{ .i32, .sym, .i64, .i64, .val, .val };
+    for (dtypes, 0..) |dt, ci| {
+        vslots[ci] = try array_mod.initDense(heap, dt, total);
+        if (dt == .val) @memset(@as(*DenseHeader, @fieldParentPtr("header", vslots[ci].asObj())).payloadMut(.val), Value.nil());
+    }
 
     const rg_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[0].asObj())).payloadMut(.i32);
     const col_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[1].asObj())).payloadMut(.sym);
@@ -3097,8 +3244,6 @@ pub noinline fn decodeParquetMetaFile(session: *Session, path: []const u8) KErro
     const nulls_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[3].asObj())).payloadMut(.i64);
     const min_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[4].asObj())).payloadMut(.val);
     const max_dst = @as(*DenseHeader, @fieldParentPtr("header", vslots[5].asObj())).payloadMut(.val);
-    @memset(min_dst, Value.nil());
-    @memset(max_dst, Value.nil());
 
     var idx: usize = 0;
     var global_rg: i32 = 0;
@@ -3135,7 +3280,7 @@ pub fn decodeParquet(session: *Session, bytes: []const u8, cols_filter: ?[]const
     return decodeParquetWindow(session, bytes, cols_filter, preds, sym_spec, null);
 }
 
-pub fn decodeParquetWindow(session: *Session, bytes: []const u8, cols_filter: ?[]const []const u8, preds: []const Predicate, sym_spec: SymSpec, rg_filter: ?[]const usize) KError!Value {
+pub noinline fn decodeParquetWindow(session: *Session, bytes: []const u8, cols_filter: ?[]const []const u8, preds: []const Predicate, sym_spec: SymSpec, rg_filter: ?[]const usize) KError!Value {
     const alloc = session.allocator;
     var plan = try parseParquetHeader(alloc, .{ .mem = bytes }, false);
     defer plan.deinit(alloc);
@@ -3150,41 +3295,12 @@ pub noinline fn decodeParquetFiles(session: *Session, raw_paths: []const []const
 }
 
 pub noinline fn scanFiles(session: *Session, raw_paths: []const []const u8, cols_filter: ?[]const []const u8, preds: []const Predicate, sym_spec: SymSpec, rg_filter: ?[]const usize, mode: ScanMode) KError!Value {
-    if (comptime builtin.os.tag == .freestanding or builtin.os.tag == .windows) return error.Unsupported;
-    if (raw_paths.len == 0) return error.Domain;
     const alloc = session.allocator;
-
-    var resolved: std.ArrayListUnmanaged([]u8) = .empty;
-    defer {
-        for (resolved.items) |p| alloc.free(p);
-        resolved.deinit(alloc);
-    }
-    for (raw_paths) |rp| try expandGlobPath(alloc, rp, &resolved);
-    if (resolved.items.len == 0) return error.Domain;
-
-    var plans: std.ArrayListUnmanaged(ParsedParquet) = .empty;
+    var plans = try openParquetPlans(session, raw_paths);
     defer {
         for (plans.items) |*pl| pl.deinit(alloc);
         plans.deinit(alloc);
     }
-    try plans.ensureTotalCapacity(alloc, resolved.items.len);
-
-    for (resolved.items) |path| {
-        try session.vm.checkCancelled();
-        const path_z = try alloc.alloc(u8, path.len + 1);
-        defer alloc.free(path_z);
-        @memcpy(path_z[0..path.len], path);
-        path_z[path.len] = 0;
-        const fd = std.c.open(@ptrCast(path_z.ptr), .{ .ACCMODE = .RDONLY }, @as(std.c.mode_t, 0));
-        if (fd < 0) return error.Domain;
-        const sz_i = std.c.lseek(fd, 0, std.c.SEEK.END);
-        if (sz_i < 12) {
-            _ = std.c.close(fd);
-            return error.Parse;
-        }
-        plans.appendAssumeCapacity(try parseParquetHeader(alloc, .{ .file = .{ .fd = fd, .size = @intCast(sz_i) } }, true));
-    }
-
     return decodeParquetPlans(session, plans.items, cols_filter, preds, sym_spec, rg_filter, mode);
 }
 
@@ -3192,7 +3308,7 @@ pub noinline fn scanFiles(session: *Session, raw_paths: []const []const u8, cols
 // Preserve the original symbol payload convention even in masked mode.
 const null_symbol = std.math.maxInt(u32);
 
-fn finishTable(heap: *Heap, keys: Value, vals: Value, columns: []Value, ncols: usize) KError!Value {
+noinline fn finishTable(heap: *Heap, keys: Value, vals: Value, columns: []Value, ncols: usize) KError!Value {
     if (columns.len > ncols) {
         var next = ncols;
         for (columns[0..ncols]) |col| {
@@ -3211,6 +3327,35 @@ fn finishTable(heap: *Heap, keys: Value, vals: Value, columns: []Value, ncols: u
     }
     const tbl = try heap.allocTable(keys, vals);
     return Value.obj(&tbl.header);
+}
+
+noinline fn findLeafCol(leaf_cols: []const SchemaElem, target: []const u8) KError!usize {
+    for (leaf_cols, 0..) |se, ci| {
+        if (std.mem.eql(u8, se.name, target)) return ci;
+    }
+    return error.Domain;
+}
+
+noinline fn decodeColAcrossPlans(
+    alloc: std.mem.Allocator,
+    heap: ?*Heap,
+    symbols: ?*SymbolTable,
+    plans: []const ParsedParquet,
+    out_c: usize,
+    target_col: *Value,
+    needs_main_retry: ?*bool,
+) KError!void {
+    var off: usize = 0;
+    for (plans) |pl| {
+        const fc = pl.selected_cols[out_c];
+        for (pl.surviving_rgs) |rgi| {
+            try decodeChunkFromInput(alloc, heap, symbols, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], target_col, off, needs_main_retry);
+            if (needs_main_retry) |flag| {
+                if (flag.*) return;
+            }
+            off += @intCast(pl.row_groups[rgi].num_rows);
+        }
+    }
 }
 
 noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_filter: ?[]const []const u8, preds: []const Predicate, sym_spec: SymSpec, rg_filter: ?[]const usize, mode: ScanMode) KError!Value {
@@ -3232,47 +3377,17 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
         const sel = try alloc.alloc(usize, ncols);
         pl.selected_cols = sel;
         if (cols_filter) |wants| {
-            for (wants, 0..) |wname, oi| {
-                var found: ?usize = null;
-                for (pl.leaf_cols, 0..) |se, ci| {
-                    if (std.mem.eql(u8, se.name, wname)) {
-                        found = ci;
-                        break;
-                    }
-                }
-                sel[oi] = found orelse return error.Domain;
-            }
+            for (wants, 0..) |wname, oi| sel[oi] = try findLeafCol(pl.leaf_cols, wname);
+        } else if (fi == 0) {
+            for (0..ncols) |ci| sel[ci] = ci;
         } else {
-            if (fi == 0) {
-                for (0..ncols) |ci| sel[ci] = ci;
-            } else {
-                for (0..ncols) |oi| {
-                    const target_name = first_leaf[oi].name;
-                    var found: ?usize = null;
-                    for (pl.leaf_cols, 0..) |se, ci| {
-                        if (std.mem.eql(u8, se.name, target_name)) {
-                            found = ci;
-                            break;
-                        }
-                    }
-                    sel[oi] = found orelse return error.Domain;
-                }
-            }
+            for (0..ncols) |oi| sel[oi] = try findLeafCol(pl.leaf_cols, first_leaf[oi].name);
         }
 
         // Resolve predicate column indices for this file
         const pred_cols = try alloc.alloc(usize, preds.len);
         defer alloc.free(pred_cols);
-        for (preds, 0..) |p, pi| {
-            var found: ?usize = null;
-            for (pl.leaf_cols, 0..) |se, ci| {
-                if (std.mem.eql(u8, se.name, p.col)) {
-                    found = ci;
-                    break;
-                }
-            }
-            pred_cols[pi] = found orelse return error.Domain;
-        }
+        for (preds, 0..) |p, pi| pred_cols[pi] = try findLeafCol(pl.leaf_cols, p.col);
 
         var surv: std.ArrayListUnmanaged(usize) = .empty;
         errdefer surv.deinit(alloc);
@@ -3299,10 +3414,16 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
         pl.surviving_rgs = try surv.toOwnedSlice(alloc);
     }
 
+    if (mode == .grouped_sum and ncols == 2 and total_rows >= 4096 and total_rows <= std.math.maxInt(i32)) {
+        if (try scanGroupedSum(session, plans, total_rows)) |result| return result;
+    }
+
     // Check every footer before consuming either stream. A pooled masked
-    // sum can combine partials in a different order.
+    // sum can combine partials in a different order. If even the two
+    // columns cannot fit, use the bounded serial summation order.
     if (mode == .paired and ncols == 2 and total_rows != 0 and total_rows <= std.math.maxInt(i32) and
-        (session.vm.pool == null or total_rows < kernels.parallel_min_len) and canPair(plans))
+        (session.vm.pool == null or total_rows < kernels.parallel_min_len or
+            total_rows > accounting.AccountingAllocator.remaining(alloc) / 16) and canPair(plans))
     {
         var sum = PairSum{ .limit = mode.paired };
         var scratch = [2][]u8{ &.{}, &.{} };
@@ -3357,7 +3478,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
     // Prefer ordinary grouping for high cardinality, unless the projection
     // and its largest input window would already exhaust the session budget.
     const streaming = switch (mode) {
-        .table, .paired, .extreme => false,
+        .table, .paired, .grouped_sum, .extreme => false,
         .auto_sum, .auto_counts, .predicate, .fields => eligible: {
             if (total_rows == 0 or total_rows > std.math.maxInt(u32)) break :eligible false;
             const phys = first_leaf[plans[0].selected_cols[0]].phys_type;
@@ -3390,7 +3511,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
                 };
             }
             if (!compact) {
-                const remaining = @import("accounting_allocator.zig").AccountingAllocator.remaining(alloc);
+                const remaining = accounting.AccountingAllocator.remaining(alloc);
                 break :eligible total_rows > (remaining -| window) / width;
             }
             break :eligible true;
@@ -3462,7 +3583,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
             }
         }
         if (agg.column_sum) |cs| {
-            return if (first.phys_type == 4) agg.floatResult(f32, cs.single.finish(), total_rows) else agg.floatResult(f64, cs.double.finish(), total_rows);
+            return if (first.phys_type == 4) agg.floatResult(true, cs.single.finish(), total_rows) else agg.floatResult(false, cs.double.finish(), total_rows);
         }
         if (mode == .fields) {
             const rows = if (mode.fields.selected) @as(usize, @intCast(agg.count)) else total_rows;
@@ -3522,7 +3643,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
         var next = ncols;
         for (vslots[0..ncols], 0..) |col, i| {
             if (col.asObj().dtype != .sym) continue;
-            const name = try std.fmt.allocPrint(alloc, "{s}_is_null", .{session.symbols.nameOf(kslots[i])});
+            const name = try std.mem.concat(alloc, u8, &.{ session.symbols.nameOf(kslots[i]), "_is_null" });
             defer alloc.free(name);
             const id = try session.symbols.intern(name);
             if (std.mem.indexOfScalar(u32, kslots[0..next], id) != null) return error.Domain;
@@ -3539,14 +3660,15 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
     if (comptime morsel_mod.supported) {
         if (session.pool) |mpool| {
             if (total_rows >= 32_768 and (ncols >= 2 or total_rgs >= 2)) {
+                const worker_alloc = accounting.AccountingAllocator.workerAllocator(alloc);
                 const str_chunks_par: []StrChunkBuf = if (num_str_cols > 0)
-                    try std.heap.c_allocator.alloc(StrChunkBuf, num_str_cols * total_rgs)
+                    try worker_alloc.alloc(StrChunkBuf, num_str_cols * total_rgs)
                 else
                     &.{};
                 for (str_chunks_par) |*sc| sc.* = .{};
                 defer if (str_chunks_par.len > 0) {
-                    for (str_chunks_par) |*sc| sc.deinit(std.heap.c_allocator);
-                    std.heap.c_allocator.free(str_chunks_par);
+                    for (str_chunks_par) |*sc| sc.deinit(worker_alloc);
+                    worker_alloc.free(str_chunks_par);
                 };
 
                 const ParTask = struct {
@@ -3579,7 +3701,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
                                 const pl = self.plans[t.file_idx];
                                 const fc = pl.selected_cols[t.out_c];
                                 const rg = pl.row_groups[t.rg_idx];
-                                decodeStrChunkFromInput(std.heap.c_allocator, pl.input, pl.leaf_cols[fc], rg.columns[fc], @intCast(rg.num_rows), &self.str_chunks[t.str_slot]) catch |e| {
+                                decodeStrChunkFromInput(accounting.AccountingAllocator.workerAllocator(self.alloc), pl.input, pl.leaf_cols[fc], rg.columns[fc], @intCast(rg.num_rows), &self.str_chunks[t.str_slot]) catch |e| {
                                     if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
                                     return;
                                 };
@@ -3588,26 +3710,15 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
                             if (self.retries[t.out_c].load(.acquire) != 0) continue;
                             var local_retry = false;
                             if (t.file_idx == std.math.maxInt(usize)) {
-                                var off: usize = 0;
-                                for (self.plans) |pl| {
-                                    const fc = pl.selected_cols[t.out_c];
-                                    for (pl.surviving_rgs) |rgi| {
-                                        decodeChunkFromInput(std.heap.c_allocator, null, null, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &self.vslots[t.out_c], off, &local_retry) catch |e| {
-                                            if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
-                                            return;
-                                        };
-                                        if (local_retry) {
-                                            self.retries[t.out_c].store(1, .release);
-                                            break;
-                                        }
-                                        off += @intCast(pl.row_groups[rgi].num_rows);
-                                    }
-                                    if (local_retry) break;
-                                }
+                                decodeColAcrossPlans(accounting.AccountingAllocator.workerAllocator(self.alloc), null, null, self.plans, t.out_c, &self.vslots[t.out_c], &local_retry) catch |e| {
+                                    if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
+                                    return;
+                                };
+                                if (local_retry) self.retries[t.out_c].store(1, .release);
                             } else {
                                 const pl = self.plans[t.file_idx];
                                 const fc = pl.selected_cols[t.out_c];
-                                decodeChunkFromInput(std.heap.c_allocator, null, null, pl.input, pl.leaf_cols[fc], pl.row_groups[t.rg_idx].columns[fc], &self.vslots[t.out_c], t.row_offset, &local_retry) catch |e| {
+                                decodeChunkFromInput(accounting.AccountingAllocator.workerAllocator(self.alloc), null, null, pl.input, pl.leaf_cols[fc], pl.row_groups[t.rg_idx].columns[fc], &self.vslots[t.out_c], t.row_offset, &local_retry) catch |e| {
                                     if (self.first_err.cmpxchgStrong(0, 1, .acq_rel, .monotonic) == null) self.err_val = e;
                                     return;
                                 };
@@ -3619,19 +3730,11 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
                     fn runMain(raw: *anyopaque) void {
                         const self: *@This() = @ptrCast(@alignCast(raw));
                         for (self.main_cols) |out_c| {
-                            var off: usize = 0;
-                            for (self.plans) |pl| {
-                                const fc = pl.selected_cols[out_c];
-                                for (pl.surviving_rgs) |rgi| {
-                                    decodeChunkFromInput(self.alloc, self.heap, self.symbols, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &self.vslots[out_c], off, null) catch |e| {
-                                        if (self.main_err == null) self.main_err = e;
-                                        self.first_err.store(1, .release);
-                                        break;
-                                    };
-                                    off += @intCast(pl.row_groups[rgi].num_rows);
-                                }
-                                if (self.main_err != null) break;
-                            }
+                            decodeColAcrossPlans(self.alloc, self.heap, self.symbols, self.plans, out_c, &self.vslots[out_c], null) catch |e| {
+                                if (self.main_err == null) self.main_err = e;
+                                self.first_err.store(1, .release);
+                                break;
+                            };
                         }
                     }
                 };
@@ -3687,7 +3790,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
                     _ = mpool.runErasedWithMain(
                         tasks.items.len,
                         1,
-                        morsel_mod.default_max_workers,
+                        @min(morsel_mod.default_max_workers, @max(1, accounting.AccountingAllocator.remaining(alloc) / (8 << 20))),
                         @ptrCast(&ctx),
                         ParCtx.runTask,
                         if (has_main) @ptrCast(&ctx) else null,
@@ -3707,14 +3810,7 @@ noinline fn decodeParquetPlans(session: *Session, plans: []ParsedParquet, cols_f
                             const widened = try array_mod.initDense(heap, .i64, old_d.len);
                             heap.release(vslots[out_c]);
                             vslots[out_c] = widened;
-                            var off: usize = 0;
-                            for (plans) |pl| {
-                                const fc = pl.selected_cols[out_c];
-                                for (pl.surviving_rgs) |rgi| {
-                                    try decodeChunkFromInput(alloc, heap, &session.symbols, pl.input, pl.leaf_cols[fc], pl.row_groups[rgi].columns[fc], &vslots[out_c], off, null);
-                                    off += @intCast(pl.row_groups[rgi].num_rows);
-                                }
-                            }
+                            try decodeColAcrossPlans(alloc, heap, &session.symbols, plans, out_c, &vslots[out_c], null);
                         }
                     }
 

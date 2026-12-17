@@ -5,6 +5,7 @@ const std = @import("std");
 const builtin = @import("builtin");
 const pages = @import("parquet_plain.zig");
 const arrow = @import("arrow.zig");
+const ipc = @import("ipc.zig");
 const array_mod = @import("array.zig");
 const heap_mod = @import("heap.zig");
 const table_mod = @import("table.zig");
@@ -59,7 +60,7 @@ const Compact = struct {
         try c.byte(alloc, @as(u8, @intCast(@min(len, 15))) << 4 | wire);
         if (len >= 15) try c.uint(alloc, len);
     }
-    fn schema(c: *Compact, alloc: std.mem.Allocator, fields: []const Field) !void {
+    noinline fn schema(c: *Compact, alloc: std.mem.Allocator, fields: []const Field) !void {
         try c.number(alloc, 0x15, 1);
         try c.list(alloc, 0x19, 12, fields.len + 1);
         try c.binary(alloc, 0x48, "schema");
@@ -120,13 +121,12 @@ const Writer = struct {
     dict: Bytes = .empty,
     compressed: Bytes = .empty,
 
-    fn deinitBuffers(w: *Writer) void {
-        inline for (.{ &w.raw, &w.dict, &w.compressed, &w.header.buf, &w.footer.buf, &w.metadata.buf }) |b| {
-            b.deinit(w.alloc);
-        }
+    noinline fn deinitBuffers(w: *Writer) void {
+        const bufs = [_]*Bytes{ &w.raw, &w.dict, &w.compressed, &w.header.buf, &w.footer.buf, &w.metadata.buf };
+        for (bufs) |b| b.deinit(w.alloc);
     }
 
-    fn write(w: *Writer, data: []const u8) !void {
+    noinline fn write(w: *Writer, data: []const u8) !void {
         if (w.out) |buf| {
             try buf.appendSlice(w.alloc, data);
             w.offset += data.len;
@@ -148,7 +148,7 @@ const Writer = struct {
         }
     }
 
-    fn begin(w: *Writer, n: usize) !Field {
+    noinline fn begin(w: *Writer, n: usize) !Field {
         if (w.closed or n == 0 or n > std.math.maxInt(i32)) return error.Invalid;
         if (w.col == 0) {
             w.batch = n;
@@ -158,7 +158,7 @@ const Writer = struct {
         return w.fields[w.col];
     }
 
-    fn record(w: *Writer, info: Chunk) !void {
+    noinline fn record(w: *Writer, info: Chunk) !void {
         const f = w.fields[w.col];
         const c = &w.metadata;
         const a = w.alloc;
@@ -198,7 +198,7 @@ const Writer = struct {
         if (c.buf.items.len > 64 << 20) return error.Overflow;
     }
 
-    fn page(w: *Writer, raw: []const u8, count: usize, dictionary: bool, encoding: u8) !usize {
+    noinline fn page(w: *Writer, raw: []const u8, count: usize, dictionary: bool, encoding: u8) !usize {
         var data = raw;
         if (w.compress) |compress| {
             try w.compressed.resize(w.alloc, raw.len + raw.len / @as(usize, if (w.codec == 1) 6 else 128) + 1024);
@@ -226,7 +226,7 @@ const Writer = struct {
         return h.buf.items.len + raw.len;
     }
 
-    fn column(w: *Writer, s: *const arrow.ArrowSchema, a: *const arrow.ArrowArray, mask: ?*const arrow.ArrowArray) !void {
+    noinline fn column(w: *Writer, s: *const arrow.ArrowSchema, a: *const arrow.ArrowArray, mask: ?*const arrow.ArrowArray) !void {
         if (a.length <= 0 or a.length > 1000000) return error.Invalid;
         const n: usize = @intCast(a.length);
         const f = try w.begin(n);
@@ -319,7 +319,7 @@ const Writer = struct {
         try w.record(info);
     }
 
-    fn copy(w: *Writer, fd: c_int, rows: usize, chunk: Chunk) !void {
+    noinline fn copy(w: *Writer, fd: c_int, rows: usize, chunk: Chunk) !void {
         if (comptime !has_posix) return error.Io;
         _ = try w.begin(rows);
         if (fd == w.fd or chunk.codec != 6 or chunk.encodings == 0 or
@@ -341,7 +341,7 @@ const Writer = struct {
         try w.record(chunk);
     }
 
-    fn finish(w: *Writer) !void {
+    noinline fn finish(w: *Writer) !void {
         if (w.closed or w.col != 0) return error.Invalid;
         w.closed = true;
         const c = &w.footer;
@@ -371,27 +371,16 @@ const Writer = struct {
 // ---------------------------------------------------------------------------
 
 const NativeCodec = struct {
-    const ZstdCompressFn = *const fn ([*]u8, usize, [*]const u8, usize, c_int) callconv(.c) usize;
-    const ZstdIsErrorFn = *const fn (usize) callconv(.c) c_uint;
     const SnappyCompressFn = *const fn ([*]const u8, usize, [*]u8, *usize) callconv(.c) c_int;
     const Lz4CompressFn = *const fn ([*]const u8, [*]u8, c_int, c_int) callconv(.c) c_int;
-
-    var zstd_compress: ?ZstdCompressFn = null;
-    var zstd_is_error: ?ZstdIsErrorFn = null;
-    var zstd_probed: bool = false;
+    const AppleCompressFn = *const fn ([*]u8, usize, [*]const u8, usize, ?*anyopaque, c_int) callconv(.c) usize;
 
     var snappy_compress: ?SnappyCompressFn = null;
     var snappy_probed: bool = false;
 
     var lz4_compress: ?Lz4CompressFn = null;
+    var apple_lz4_encode: ?AppleCompressFn = null;
     var lz4_probed: bool = false;
-
-    fn zstdAdapter(dst: [*]u8, dst_cap: usize, src: [*]const u8, src_len: usize, level: c_int) callconv(.c) usize {
-        const comp = zstd_compress orelse return 0;
-        const is_err = zstd_is_error orelse return 0;
-        const rc = comp(dst, dst_cap, src, src_len, level);
-        return if (is_err(rc) != 0) 0 else rc;
-    }
 
     fn snappyAdapter(dst: [*]u8, dst_cap: usize, src: [*]const u8, src_len: usize, _: c_int) callconv(.c) usize {
         const comp = snappy_compress orelse return 0;
@@ -400,48 +389,40 @@ const NativeCodec = struct {
     }
 
     fn lz4Adapter(dst: [*]u8, dst_cap: usize, src: [*]const u8, src_len: usize, _: c_int) callconv(.c) usize {
-        const comp = lz4_compress orelse return 0;
-        if (src_len > std.math.maxInt(c_int) or dst_cap > std.math.maxInt(c_int)) return 0;
-        const rc = comp(src, dst, @intCast(src_len), @intCast(dst_cap));
-        return if (rc > 0) @intCast(rc) else 0;
+        if (lz4_compress) |comp| {
+            if (src_len > std.math.maxInt(c_int) or dst_cap > std.math.maxInt(c_int)) return 0;
+            const rc = comp(src, dst, @intCast(src_len), @intCast(dst_cap));
+            return if (rc > 0) @intCast(rc) else 0;
+        }
+        if (comptime builtin.os.tag.isDarwin()) {
+            if (apple_lz4_encode) |enc| {
+                return enc(dst, dst_cap, src, src_len, null, 0x101); // COMPRESSION_LZ4_RAW
+            }
+        }
+        return 0;
     }
 
-    fn openFirst(names: []const []const u8) ?std.DynLib {
+    fn dlopenFirst(names: []const [*:0]const u8) ?*anyopaque {
         if (comptime !has_posix) return null;
         for (names) |name| {
-            if (std.DynLib.open(name)) |lib| return lib else |_| {}
+            if (std.c.dlopen(name, .{ .LAZY = true })) |h| return h;
         }
         return null;
     }
 
-    fn resolve(codec_id: u32) ?Compress {
+    noinline fn resolve(codec_id: u32) ?Compress {
         if (comptime !has_posix) return null;
         switch (codec_id) {
-            6 => { // ZSTD
-                if (!zstd_probed) {
-                    zstd_probed = true;
-                    const names: []const []const u8 = if (builtin.os.tag == .macos)
-                        &.{ "libzstd.1.dylib", "libzstd.dylib", "/opt/homebrew/lib/libzstd.dylib", "/usr/local/lib/libzstd.dylib" }
-                    else
-                        &.{ "libzstd.so.1", "libzstd.so" };
-                    if (openFirst(names)) |*lib_val| {
-                        var lib = lib_val.*;
-                        zstd_compress = lib.lookup(ZstdCompressFn, "ZSTD_compress");
-                        zstd_is_error = lib.lookup(ZstdIsErrorFn, "ZSTD_isError");
-                    }
-                }
-                return if (zstd_compress != null and zstd_is_error != null) zstdAdapter else null;
-            },
+            6 => return if (ipc.hasNativeZstdCompress()) ipc.zstdCompressAdapter else null,
             1 => { // SNAPPY
                 if (!snappy_probed) {
                     snappy_probed = true;
-                    const names: []const []const u8 = if (builtin.os.tag == .macos)
+                    const names: []const [*:0]const u8 = if (comptime builtin.os.tag.isDarwin())
                         &.{ "libsnappy.1.dylib", "libsnappy.dylib", "/opt/homebrew/lib/libsnappy.dylib", "/usr/local/lib/libsnappy.dylib" }
                     else
                         &.{ "libsnappy.so.1", "libsnappy.so" };
-                    if (openFirst(names)) |*lib_val| {
-                        var lib = lib_val.*;
-                        snappy_compress = lib.lookup(SnappyCompressFn, "snappy_compress");
+                    if (dlopenFirst(names)) |h| {
+                        if (std.c.dlsym(h, "snappy_compress")) |sym| snappy_compress = @ptrCast(@alignCast(sym));
                     }
                 }
                 return if (snappy_compress != null) snappyAdapter else null;
@@ -449,23 +430,29 @@ const NativeCodec = struct {
             7 => { // LZ4_RAW
                 if (!lz4_probed) {
                     lz4_probed = true;
-                    const names: []const []const u8 = if (builtin.os.tag == .macos)
+                    const names: []const [*:0]const u8 = if (comptime builtin.os.tag.isDarwin())
                         &.{ "liblz4.1.dylib", "liblz4.dylib", "/opt/homebrew/lib/liblz4.dylib", "/usr/local/lib/liblz4.dylib" }
                     else
                         &.{ "liblz4.so.1", "liblz4.so" };
-                    if (openFirst(names)) |*lib_val| {
-                        var lib = lib_val.*;
-                        lz4_compress = lib.lookup(Lz4CompressFn, "LZ4_compress_default");
+                    if (dlopenFirst(names)) |h| {
+                        if (std.c.dlsym(h, "LZ4_compress_default")) |sym| lz4_compress = @ptrCast(@alignCast(sym));
+                    }
+                    if (comptime builtin.os.tag.isDarwin()) {
+                        if (lz4_compress == null) {
+                            if (std.c.dlopen("/usr/lib/libcompression.dylib", .{ .LAZY = true })) |ch| {
+                                if (std.c.dlsym(ch, "compression_encode_buffer")) |sym| apple_lz4_encode = @ptrCast(@alignCast(sym));
+                            }
+                        }
                     }
                 }
-                return if (lz4_compress != null) lz4Adapter else null;
+                return if (lz4_compress != null or apple_lz4_encode != null) lz4Adapter else null;
             },
             else => return null,
         }
     }
 };
 
-fn parseCodecSym(name: []const u8) KError!u32 {
+noinline fn parseCodecSym(name: []const u8) KError!u32 {
     if (std.mem.eql(u8, name, "none") or std.mem.eql(u8, name, "uncompressed")) return 0;
     if (std.mem.eql(u8, name, "snappy")) return 1;
     if (std.mem.eql(u8, name, "zstd")) return 6;
@@ -473,24 +460,109 @@ fn parseCodecSym(name: []const u8) KError!u32 {
     return error.Domain;
 }
 
-fn schemaToFieldKind(s: *const arrow.ArrowSchema) ?u32 {
-    const fmt = std.mem.span(s.format orelse return null);
-    if (fmt.len == 1) {
-        return switch (fmt[0]) {
-            'b' => 0, // BOOLEAN
-            'C', 'c', 's', 'i', 'l' => 2, // INT64
-            'e', 'f', 'g' => 5, // DOUBLE
-            'u' => 6, // UTF8
-            'I' => blk: {
-                const dict = s.dictionary orelse break :blk null;
-                const dfmt = std.mem.span(dict.format orelse break :blk null);
-                break :blk if (std.mem.eql(u8, dfmt, "u")) @as(u32, 6) else null;
-            },
-            else => null,
-        };
+noinline fn columnFieldKind(heap: *heap_mod.Heap, cv: Value) KError!u32 {
+    if (!cv.isObj()) return error.Type;
+    const hdr = cv.asObj();
+    if (hdr.kind == .string_array) return 6;
+    if (hdr.kind != .dense_array and hdr.kind != .strided_view and hdr.kind != .range_array) return error.Type;
+    return switch (hdr.dtype) {
+        .bit => 0,
+        .u8, .i8, .i16, .i32, .i64 => 2,
+        .f16, .f32, .f64 => 5,
+        .sym => 6,
+        .val => blk: {
+            const d = try array_mod.ensureDense(heap, @constCast(hdr));
+            defer heap.releaseHeader(&d.header);
+            for (d.payloadConst(.val)) |v| {
+                if (v.isNil() or v.isChar()) continue;
+                if (!table_mod.isArray(v) or v.asObj().dtype != .u8) return error.Type;
+            }
+            break :blk 6;
+        },
+        else => error.Type,
+    };
+}
+
+noinline fn submitColumn(w: *Writer, s: *const arrow.ArrowSchema, a: *const arrow.ArrowArray) KError!void {
+    w.column(s, a, null) catch |err| return mapWriterErr(err);
+}
+
+noinline fn writeKiwiColumn(
+    w: *Writer,
+    alloc: std.mem.Allocator,
+    session: *Session,
+    val: Value,
+) KError!void {
+    const heap = &session.heap;
+    const hdr = val.asObj();
+    const empty_b = struct {
+        const b: [1]u8 = .{0};
+    };
+
+    if (hdr.kind == .string_array) {
+        const sa: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
+        if (sa.bytes.len > std.math.maxInt(i32)) return error.OutOfMemory;
+        var bufs: [3]?*const anyopaque = .{ null, sa.offsets.ptr, if (sa.bytes.len > 0) sa.bytes.ptr else &empty_b.b };
+        const s = arrow.ArrowSchema{ .format = "u", .name = "" };
+        const a = arrow.ArrowArray{ .length = @intCast(sa.len), .n_buffers = 3, .buffers = &bufs };
+        return submitColumn(w, &s, &a);
     }
-    if (std.mem.eql(u8, fmt, "tsu:")) return 10; // TIMESTAMP_MICROS
-    return null;
+
+    const dense = try array_mod.ensureDense(heap, @constCast(hdr));
+    defer heap.releaseHeader(&dense.header);
+    const len = dense.len;
+
+    if (dense.header.dtype == .val) {
+        const packed_utf8 = try arrow.packUtf8List(alloc, heap, dense.payloadConst(.val));
+        defer {
+            alloc.free(packed_utf8.offs);
+            alloc.free(packed_utf8.data);
+        }
+        var bufs: [3]?*const anyopaque = .{ null, packed_utf8.offs.ptr, packed_utf8.data.ptr };
+        const s = arrow.ArrowSchema{ .format = "u", .name = "" };
+        const a = arrow.ArrowArray{ .length = @intCast(len), .n_buffers = 3, .buffers = &bufs };
+        return submitColumn(w, &s, &a);
+    }
+
+    if (dense.header.dtype == .sym) {
+        const built = try arrow.buildCompactSymDict(alloc, dense.payloadConst(.sym), session.symbols.names.items, true);
+        defer built.deinit(alloc);
+        var dbufs: [3]?*const anyopaque = .{ null, built.d_offs.ptr, built.d_data.ptr };
+        var da = arrow.ArrowArray{ .length = @intCast(built.dict_count), .n_buffers = 3, .buffers = &dbufs };
+        var ds = arrow.ArrowSchema{ .format = "u", .name = "" };
+        var abufs: [2]?*const anyopaque = .{ null, built.indices.ptr };
+        const s = arrow.ArrowSchema{ .format = "I", .name = "", .dictionary = &ds };
+        const a = arrow.ArrowArray{ .length = @intCast(len), .n_buffers = 2, .buffers = &abufs, .dictionary = &da };
+        return submitColumn(w, &s, &a);
+    }
+
+    const fmt: [*:0]const u8 = switch (dense.header.dtype) {
+        .bit => "b",
+        .u8 => "C",
+        .i8 => "c",
+        .i16 => "s",
+        .i32 => "i",
+        .i64 => "l",
+        .f16 => "e",
+        .f32 => "f",
+        .f64 => "g",
+        else => return error.Type,
+    };
+    dense.syncToHost();
+    const nc = arrow.countColNulls(dense, len);
+    var validity: []u8 = &.{};
+    defer if (validity.len > 0) alloc.free(validity);
+    if (nc > 0) {
+        validity = alloc.alloc(u8, (len + 7) / 8) catch return error.OutOfMemory;
+        arrow.fillValidityBitmap(dense, len, validity);
+    }
+    var bufs: [2]?*const anyopaque = .{
+        if (validity.len > 0) validity.ptr else null,
+        @ptrCast(dense.rawBytesConst() + heap_mod.dense_payload_offset),
+    };
+    const s = arrow.ArrowSchema{ .format = fmt, .name = "" };
+    const a = arrow.ArrowArray{ .length = @intCast(len), .null_count = @intCast(nc), .n_buffers = 2, .buffers = &bufs };
+    return submitColumn(w, &s, &a);
 }
 
 /// Kiwi `toparquet[t]` or `toparquet[t; opts]` builtin.
@@ -591,15 +663,7 @@ pub noinline fn encodeTable(session: *Session, args: []const Value) KError!Value
         cols[c] = cv;
         cols_init += 1;
 
-        var probe_s: arrow.ArrowSchema = .{};
-        var probe_a: arrow.ArrowArray = .{};
-        try arrow.exportValue(alloc, session, .{}, cv, cname, &probe_s, &probe_a);
-        defer {
-            arrow.releaseArray(&probe_a);
-            arrow.releaseSchema(&probe_s);
-        }
-        const fkind = schemaToFieldKind(&probe_s) orelse return error.Type;
-        fields[c] = .{ .name = names_z[c].ptr, .kind = fkind };
+        fields[c] = .{ .name = names_z[c].ptr, .kind = try columnFieldKind(heap, cv) };
     }
 
     var out_buf: Bytes = .empty;
@@ -629,15 +693,7 @@ pub noinline fn encodeTable(session: *Session, args: []const Value) KError!Value
                 owned_slice = true;
             }
             defer if (owned_slice) heap.release(slice_val);
-
-            var col_s: arrow.ArrowSchema = .{};
-            var col_a: arrow.ArrowArray = .{};
-            try arrow.exportValue(alloc, session, .{}, slice_val, names_z[c], &col_s, &col_a);
-            defer {
-                arrow.releaseArray(&col_a);
-                arrow.releaseSchema(&col_s);
-            }
-            w.column(&col_s, &col_a, null) catch |err| return mapWriterErr(err);
+            try writeKiwiColumn(&w, alloc, session, slice_val);
         }
         start += count;
     }
@@ -651,7 +707,7 @@ pub noinline fn encodeTable(session: *Session, args: []const Value) KError!Value
     return Value.obj(&out_arr.header);
 }
 
-fn mapWriterErr(err: anyerror) KError {
+noinline fn mapWriterErr(err: anyerror) KError {
     return switch (err) {
         error.OutOfMemory => error.OutOfMemory,
         error.Invalid, error.Overflow => error.Domain,
@@ -665,7 +721,7 @@ fn mapWriterErr(err: anyerror) KError {
 
 const c_alloc = if (has_posix) std.heap.c_allocator else unreachable;
 
-comptime {
+pub fn exportCAbi() void {
     if (has_posix) {
         @export(&kiwi_parquet_create, .{ .name = "kiwi_parquet_create" });
         @export(&kiwi_parquet_create_codec, .{ .name = "kiwi_parquet_create_codec" });
@@ -696,7 +752,7 @@ fn kiwi_parquet_create_codec(fd: c_int, fields: [*]const Field, n: usize, codec:
     return w;
 }
 
-fn status(w: *Writer, result: anyerror!void) c_int {
+noinline fn status(w: *Writer, result: anyerror!void) c_int {
     result catch |err| {
         w.closed = true;
         return switch (err) {

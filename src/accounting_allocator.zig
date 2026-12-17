@@ -16,11 +16,32 @@ pub const Stats = struct {
 /// bytes, leak assertions, and an optional hard `max_live_bytes` budget.
 pub const AccountingAllocator = struct {
     child: std.mem.Allocator,
+    // Parallel readers share the same ceiling. Serialize the check, child
+    // operation and counters together. Snapshots are taken between jobs.
+    busy: std.atomic.Value(bool) = .init(false),
+
     /// Configure before allocating. Crossing the boundary requires a new allocation
     /// since the length determines which allocator owns the buffer.
     page_threshold: usize = std.math.maxInt(usize),
     max_live_bytes: ?usize = null,
     stats: Stats = .{},
+
+    fn lock(self: *AccountingAllocator) void {
+        if (comptime !@import("builtin").single_threaded) {
+            while (self.busy.swap(true, .acquire)) {
+                while (self.busy.load(.monotonic)) std.atomic.spinLoopHint();
+            }
+        }
+    }
+
+    fn unlock(self: *AccountingAllocator) void {
+        if (comptime !@import("builtin").single_threaded) self.busy.store(false, .release);
+    }
+
+    pub fn workerAllocator(a: std.mem.Allocator) std.mem.Allocator {
+        if (comptime !@import("builtin").link_libc) return a;
+        return if (a.vtable == &vtable) a else std.heap.c_allocator;
+    }
 
     pub fn init(child: std.mem.Allocator) AccountingAllocator {
         return .{ .child = child };
@@ -80,6 +101,8 @@ pub const AccountingAllocator = struct {
 
     fn alloc(ctx: *anyopaque, len: usize, alignment: std.mem.Alignment, ret_addr: usize) ?[*]u8 {
         const self: *AccountingAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
         if (self.wouldExceedLimit(len)) {
             self.stats.oom_reject_count += 1;
             return null;
@@ -97,6 +120,8 @@ pub const AccountingAllocator = struct {
 
     fn resize(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) bool {
         const self: *AccountingAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
         if (new_len > memory.len and self.wouldExceedLimit(new_len - memory.len)) {
             self.stats.oom_reject_count += 1;
             return false;
@@ -119,6 +144,8 @@ pub const AccountingAllocator = struct {
 
     fn remap(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, new_len: usize, ret_addr: usize) ?[*]u8 {
         const self: *AccountingAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
         if (new_len > memory.len and self.wouldExceedLimit(new_len - memory.len)) {
             self.stats.oom_reject_count += 1;
             return null;
@@ -141,6 +168,8 @@ pub const AccountingAllocator = struct {
 
     fn free(ctx: *anyopaque, memory: []u8, alignment: std.mem.Alignment, ret_addr: usize) void {
         const self: *AccountingAllocator = @ptrCast(@alignCast(ctx));
+        self.lock();
+        defer self.unlock();
         self.backing(memory.len).rawFree(memory, alignment, ret_addr);
         self.stats.free_count += 1;
         std.debug.assert(self.stats.live_allocs >= 1);

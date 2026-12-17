@@ -219,63 +219,6 @@ pub const LinuxAccelContext = struct {
         if (res != .none) self.dispatches_unary += 1;
         return res;
     }
-
-    pub fn unaryF32NoCopy(
-        self: *LinuxAccelContext,
-        op: UnaryOp,
-        a: []const f32,
-        out: []f32,
-        a_nc: ?NoCopySpan,
-        out_nc: ?NoCopySpan,
-    ) bool {
-        return switch (self.backend) {
-            .cuda => |c| c.unaryF32NoCopy(op, a, out, a_nc, out_nc),
-            .tpu => false,
-        };
-    }
-
-    pub fn matmulF32NoCopy(
-        self: *LinuxAccelContext,
-        m: usize,
-        n: usize,
-        k: usize,
-        a: []const f32,
-        lda: usize,
-        trans_a: bool,
-        b: []const f32,
-        ldb: usize,
-        trans_b: bool,
-        c: []f32,
-        ldc: usize,
-        a_nc: ?NoCopySpan,
-        b_nc: ?NoCopySpan,
-        c_nc: ?NoCopySpan,
-    ) bool {
-        return switch (self.backend) {
-            .cuda => |ctx| ctx.matmulF32NoCopy(m, n, k, a, lda, trans_a, b, ldb, trans_b, c, ldc, a_nc, b_nc, c_nc),
-            .tpu => false,
-        };
-    }
-
-    pub fn matmulF64(
-        self: *LinuxAccelContext,
-        m: usize,
-        n: usize,
-        k: usize,
-        a: []const f64,
-        lda: usize,
-        trans_a: bool,
-        b: []const f64,
-        ldb: usize,
-        trans_b: bool,
-        c: []f64,
-        ldc: usize,
-    ) bool {
-        return switch (self.backend) {
-            .cuda => |ctx| ctx.matmulF64(m, n, k, a, lda, trans_a, b, ldb, trans_b, c, ldc),
-            .tpu => false,
-        };
-    }
 };
 
 pub const GpuContext = if (is_cuda and is_tpu)

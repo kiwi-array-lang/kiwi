@@ -128,7 +128,7 @@ pub noinline fn tableAppendRow(heap: *Heap, t: *const TableObj, row: *const Dict
 
 /// Constructs a K dictionary `keys!values`.
 /// Keys may also be a table of compound keys, one row per value.
-pub fn makeDict(heap: *Heap, keys: Value, values: Value) KError!Value {
+pub noinline fn makeDict(heap: *Heap, keys: Value, values: Value) KError!Value {
     var k_owned = false;
     var v_owned = false;
     const k_arr = if (isArray(keys) or isTable(keys)) keys else blk: {
@@ -152,7 +152,7 @@ pub fn makeDict(heap: *Heap, keys: Value, values: Value) KError!Value {
 }
 
 /// Flips a symbol-keyed dictionary of equal-length column arrays into a `TableObj` (`+dict`).
-pub fn dictToTable(heap: *Heap, d: *const DictObj) KError!Value {
+pub noinline fn dictToTable(heap: *Heap, d: *const DictObj) KError!Value {
     if (!isArray(d.keys) or d.keys.asObj().dtype != .sym) return error.Type;
     const ncols = array_mod.arrayLen(d.keys.asObj());
     if (ncols == 0) return error.Domain;
@@ -194,12 +194,12 @@ pub fn dictToTable(heap: *Heap, d: *const DictObj) KError!Value {
 }
 
 /// Flips a `TableObj` back into a `DictObj` (`+table`).
-pub fn tableToDict(heap: *Heap, t: *const TableObj) KError!Value {
+pub noinline fn tableToDict(heap: *Heap, t: *const TableObj) KError!Value {
     const d = try heap.allocDict(t.columns, t.values);
     return Value.obj(&d.header);
 }
 
-pub fn tableRowCount(t: *const TableObj) usize {
+pub noinline fn tableRowCount(t: *const TableObj) usize {
     const ncols = array_mod.arrayLen(t.columns.asObj());
     if (ncols == 0) return 0;
     const vals_dense: *const DenseHeader = @fieldParentPtr("header", t.values.asObj());
@@ -207,7 +207,7 @@ pub fn tableRowCount(t: *const TableObj) usize {
     return array_mod.arrayLen(first_col.asObj());
 }
 
-pub fn dictFindKey(heap: *Heap, d: *const DictObj, key: Value) KError!?usize {
+pub noinline fn dictFindKey(heap: *Heap, d: *const DictObj, key: Value) KError!?usize {
     if (isTable(d.keys)) return findRow(heap, @fieldParentPtr("header", d.keys.asObj()), key);
     const khdr = d.keys.asObj();
     const len = array_mod.arrayLen(khdr);
@@ -228,7 +228,7 @@ pub fn dictFindKey(heap: *Heap, d: *const DictObj, key: Value) KError!?usize {
     return null;
 }
 
-pub fn findRow(heap: *Heap, t: *const TableObj, row: Value) KError!?usize {
+pub noinline fn findRow(heap: *Heap, t: *const TableObj, row: Value) KError!?usize {
     const n = array_mod.arrayLen(t.columns.asObj());
     const dict: ?*const DictObj = if (isDict(row)) @fieldParentPtr("header", row.asObj()) else null;
     const cells = if (dict) |d| d.values else row;
@@ -257,7 +257,7 @@ pub fn findRow(heap: *Heap, t: *const TableObj, row: Value) KError!?usize {
     return null;
 }
 
-pub fn dictLookup(heap: *Heap, d: *const DictObj, key: Value) KError!Value {
+pub noinline fn dictLookup(heap: *Heap, d: *const DictObj, key: Value) KError!Value {
     if (isTable(d.keys) and isTable(key)) {
         const rows = try @import("join.zig").findRows(heap, d.keys, key);
         defer heap.release(rows);
@@ -461,7 +461,7 @@ pub fn tableLookup(heap: *Heap, t: *const TableObj, idx: Value) KError!Value {
     return tableLookupWithPool(heap, null, t, idx);
 }
 
-pub fn tableLookupWithPool(heap: *Heap, pool: ?*morsel_mod.MorselPool, t: *const TableObj, idx: Value) KError!Value {
+pub noinline fn tableLookupWithPool(heap: *Heap, pool: ?*morsel_mod.MorselPool, t: *const TableObj, idx: Value) KError!Value {
     // Column lookup by symbol: `t[`a]` -> column array
     if (idx.isSym()) {
         const col_syms = array_mod.contiguousSlice(.sym, t.columns.asObj()) orelse return error.Internal;
@@ -581,7 +581,7 @@ pub fn tableLookupWithPool(heap: *Heap, pool: ?*morsel_mod.MorselPool, t: *const
 }
 
 /// Inserts or updates `key -> val` in a dict, returning a new DictObj (preserving COW).
-pub fn dictSetEntry(heap: *Heap, d: *const DictObj, key: Value, val: Value) KError!Value {
+pub noinline fn dictSetEntry(heap: *Heap, d: *const DictObj, key: Value, val: Value) KError!Value {
     if (isTable(d.keys)) return error.Type;
     const klen = array_mod.arrayLen(d.keys.asObj());
     const found = try dictFindKey(heap, d, key);
@@ -607,34 +607,10 @@ pub fn dictSetEntry(heap: *Heap, d: *const DictObj, key: Value, val: Value) KErr
 }
 
 pub fn enlistScalar(heap: *Heap, v: Value) KError!Value {
-    switch (v.tag()) {
-        .bool => {
-            const arr = try array_mod.initDense(heap, .bit, 1);
-            const d: *DenseHeader = @fieldParentPtr("header", arr.asObj());
-            array_mod.bitSet(d.payloadMut(.bit), 0, v.asBool());
-            return arr;
-        },
-        .char => return array_mod.fromSlice(heap, .u8, &.{v.asChar()}),
-        .int => {
-            const x = v.asInt();
-            if (x >= std.math.minInt(i8) and x <= std.math.maxInt(i8)) return array_mod.fromSlice(heap, .i8, &.{@intCast(x)});
-            if (x >= std.math.minInt(i16) and x <= std.math.maxInt(i16)) return array_mod.fromSlice(heap, .i16, &.{@intCast(x)});
-            if (x >= std.math.minInt(i32) and x <= std.math.maxInt(i32)) return array_mod.fromSlice(heap, .i32, &.{@intCast(x)});
-            return array_mod.fromSlice(heap, .i64, &.{x});
-        },
-        .float => return array_mod.fromSlice(heap, .f64, &.{v.asFloat()}),
-        .float32 => return array_mod.fromSlice(heap, .f32, &.{v.asFloat32()}),
-        .sym => return array_mod.fromSlice(heap, .sym, &.{v.asSym()}),
-        else => {
-            const arr = try array_mod.initDense(heap, .val, 1);
-            const d: *DenseHeader = @fieldParentPtr("header", arr.asObj());
-            d.payloadMut(.val)[0] = heap.retain(v);
-            return arr;
-        },
-    }
+    return repeatScalar(heap, v, 1);
 }
 
-pub fn repeatScalar(heap: *Heap, v: Value, n: usize) KError!Value {
+pub noinline fn repeatScalar(heap: *Heap, v: Value, n: usize) KError!Value {
     switch (v.tag()) {
         .bool => {
             const arr = try array_mod.initDense(heap, .bit, n);
@@ -698,7 +674,7 @@ pub fn repeatScalar(heap: *Heap, v: Value, n: usize) KError!Value {
 
 /// Auto-tightens a `.val` dense array into a typed dense array if all elements share a scalar type.
 /// Consumes ownership of `list_val` (returns either the tightened array or `list_val` unchanged).
-pub fn tightenList(heap: *Heap, list_val: Value) KError!Value {
+pub noinline fn tightenList(heap: *Heap, list_val: Value) KError!Value {
     const hdr = list_val.asObj();
     if (hdr.kind != .dense_array or hdr.dtype != .val) return list_val;
     const dense: *DenseHeader = @fieldParentPtr("header", hdr);
@@ -709,7 +685,7 @@ pub fn tightenList(heap: *Heap, list_val: Value) KError!Value {
 }
 
 /// Borrow the input so callers can retain a slice view when no packing applies.
-pub fn packAtoms(heap: *Heap, items: []const Value) KError!?Value {
+pub noinline fn packAtoms(heap: *Heap, items: []const Value) KError!?Value {
     if (items.len == 0) return null;
 
     const first_tag = items[0].tag();
@@ -802,7 +778,7 @@ pub fn packAtoms(heap: *Heap, items: []const Value) KError!?Value {
     }
 }
 
-pub fn setArrayIndex(heap: *Heap, arr_val: Value, idx: usize, new_elem: Value) KError!Value {
+pub noinline fn setArrayIndex(heap: *Heap, arr_val: Value, idx: usize, new_elem: Value) KError!Value {
     const hdr = arr_val.asObj();
     const len = array_mod.axis0Len(hdr);
     if (idx >= len) return error.Index;
@@ -851,7 +827,7 @@ pub fn setArrayIndex(heap: *Heap, arr_val: Value, idx: usize, new_elem: Value) K
     return tightenList(heap, out);
 }
 
-pub fn appendAny(heap: *Heap, arr_val: Value, elem: Value) KError!Value {
+pub noinline fn appendAny(heap: *Heap, arr_val: Value, elem: Value) KError!Value {
     const hdr = arr_val.asObj();
     const len = array_mod.axis0Len(hdr);
     const out = try array_mod.initDense(heap, .val, len + 1);
@@ -872,7 +848,7 @@ pub const ValListBuilder = struct {
     val: Value,
     slots: []Value,
 
-    pub fn init(heap: *Heap, len: usize) KError!ValListBuilder {
+    pub noinline fn init(heap: *Heap, len: usize) KError!ValListBuilder {
         const val = try array_mod.initDense(heap, .val, len);
         const slots = @as(*DenseHeader, @fieldParentPtr("header", val.asObj())).payloadMut(.val);
         @memset(slots, Value.nil());
@@ -888,7 +864,7 @@ pub const ValListBuilder = struct {
     }
 };
 
-pub fn nullForDType(heap: *Heap, dt: heap_mod.DType) KError!Value {
+pub noinline fn nullForDType(heap: *Heap, dt: heap_mod.DType) KError!Value {
     return switch (dt) {
         .bit => Value.fromBool(false),
         .u8 => Value.char(' '),

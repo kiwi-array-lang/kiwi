@@ -31,13 +31,13 @@ pub const SymbolTable = struct {
         return st;
     }
 
-    pub fn deinit(self: *SymbolTable) void {
+    pub noinline fn deinit(self: *SymbolTable) void {
         for (self.names.items) |name| self.allocator.free(name);
         self.names.deinit(self.allocator);
         self.map.deinit(self.allocator);
     }
 
-    pub fn intern(self: *SymbolTable, name: []const u8) KError!u32 {
+    pub noinline fn intern(self: *SymbolTable, name: []const u8) KError!u32 {
         if (self.map.get(name)) |id| return id;
         const owned = try self.allocator.dupe(u8, name);
         errdefer self.allocator.free(owned);
@@ -82,6 +82,7 @@ pub const Opcode = enum(u8) {
     fast_reduce,
     fast_group_count,
     fast_group_sum,
+    fast_local_sum,
     fast_group_min,
     fast_group_max,
     fast_index_sum,
@@ -187,13 +188,14 @@ pub const ReductionOp = enum(u4) {
     selected_stats,
     selected_scalar,
     paired,
+    grouped_sum,
 
     pub fn selected(op: ReductionOp) bool {
         return op == .selected_stats or op == .selected_scalar;
     }
 
     pub fn hasLambda(op: ReductionOp) bool {
-        return op == .selected_stats or op == .filtered or op == .valid or op == .stats or op == .paired;
+        return op == .selected_stats or op == .filtered or op == .valid or op == .stats or op == .paired or op == .grouped_sum;
     }
 
     pub fn hasParameter(op: ReductionOp) bool {
@@ -267,7 +269,7 @@ pub const Code = struct {
         return self;
     }
 
-    pub fn release(self: *Code, heap: *Heap) void {
+    pub noinline fn release(self: *Code, heap: *Heap) void {
         self.refs -= 1;
         if (self.refs != 0) return;
         const allocator = self.allocator;
@@ -277,7 +279,7 @@ pub const Code = struct {
 
     /// For callers managing the outer allocation themselves. Prefer release
     /// for the owned pointer returned by compileSource or compileAst.
-    pub fn deinit(self: *Code, allocator: std.mem.Allocator, heap: *Heap) void {
+    pub noinline fn deinit(self: *Code, allocator: std.mem.Allocator, heap: *Heap) void {
         for (self.children) |child| child.release(heap);
         allocator.free(self.children);
         allocator.free(self.fused_plans);
@@ -371,7 +373,7 @@ const Compiler = struct {
         };
     }
 
-    fn deinitTemporary(self: *Compiler) void {
+    noinline fn deinitTemporary(self: *Compiler) void {
         self.locals.deinit(self.allocator);
         // Any remaining partial state on error path:
         for (self.children.items) |child| child.release(self.heap);
@@ -401,7 +403,7 @@ const Compiler = struct {
         return self.declareLocalInit(name, true);
     }
 
-    fn declareLocalInit(self: *Compiler, name: []const u8, initialized: bool) KError!u8 {
+    noinline fn declareLocalInit(self: *Compiler, name: []const u8, initialized: bool) KError!u8 {
         for (self.locals.items) |*slot| {
             if (std.mem.eql(u8, slot.name, name)) {
                 if (initialized) slot.initialized = true;
@@ -413,21 +415,21 @@ const Compiler = struct {
         return r;
     }
 
-    fn findLocal(self: *const Compiler, name: []const u8) ?u8 {
+    noinline fn findLocal(self: *const Compiler, name: []const u8) ?u8 {
         for (self.locals.items) |slot| {
             if (slot.initialized and std.mem.eql(u8, slot.name, name)) return slot.reg;
         }
         return null;
     }
 
-    fn findLocalSlotMut(self: *Compiler, name: []const u8) ?*LocalSlot {
+    noinline fn findLocalSlotMut(self: *Compiler, name: []const u8) ?*LocalSlot {
         for (self.locals.items) |*slot| {
             if (std.mem.eql(u8, slot.name, name)) return slot;
         }
         return null;
     }
 
-    fn resolveUpvalue(self: *Compiler, name: []const u8) KError!?u8 {
+    noinline fn resolveUpvalue(self: *Compiler, name: []const u8) KError!?u8 {
         const par = self.parent orelse return null;
         if (par.is_top_level) return null;
         if (par.findLocal(name)) |local_reg| {
@@ -439,7 +441,7 @@ const Compiler = struct {
         return null;
     }
 
-    fn addUpvalue(self: *Compiler, spec: UpvalueSpec) KError!u8 {
+    noinline fn addUpvalue(self: *Compiler, spec: UpvalueSpec) KError!u8 {
         for (self.upvalues.items, 0..) |existing, i| {
             if (existing.is_local == spec.is_local and existing.index == spec.index) {
                 return @intCast(i);
@@ -466,14 +468,14 @@ const Compiler = struct {
         return pc;
     }
 
-    fn patchJump(self: *Compiler, jump_pc: u32, target_pc: u32) KError!void {
+    noinline fn patchJump(self: *Compiler, jump_pc: u32, target_pc: u32) KError!void {
         const diff: i64 = @as(i64, target_pc) - @as(i64, jump_pc) - 1;
         const off = std.math.cast(i16, diff) orelse return error.Domain;
         const orig = self.insts.items(.inst)[jump_pc];
         self.insts.items(.inst)[jump_pc] = Inst.withI16(orig.op, orig.dst, off);
     }
 
-    fn buildDottedSymArray(self: *Compiler, name: []const u8) KError!Value {
+    noinline fn buildDottedSymArray(self: *Compiler, name: []const u8) KError!Value {
         var count: usize = 1;
         for (name) |c| {
             if (c == '.') count += 1;
@@ -491,7 +493,7 @@ const Compiler = struct {
         return arr;
     }
 
-    fn predeclareLocalAssigns(self: *Compiler, idx: NodeIdx) KError!void {
+    noinline fn predeclareLocalAssigns(self: *Compiler, idx: NodeIdx) KError!void {
         if (idx == ast_mod.invalid_node) return;
         switch (self.ast.nodes.items[idx]) {
             .assign => |a| {
@@ -529,12 +531,39 @@ const Compiler = struct {
         }
     }
 
-    fn compileNodeToCode(self: *Compiler, root: NodeIdx) KError!*Code {
+    // A whole two-statement lambda with parameter operands is a closed
+    // use-def chain. Never erase globals, traces, captures or reused indices.
+    noinline fn localSum(self: *Compiler, root: NodeIdx, dst: u8) KError!bool {
+        const nodes = self.ast.nodes.items;
+        if (comptime @import("builtin").mode == .small) return false;
+        if (self.is_top_level or nodes[root] != .seq or nodes[root].seq.items_len != 2) return false;
+        const pair = self.ast.extraSlice(nodes[root].seq.items_start, 2);
+        if (nodes[pair[0]] != .assign or nodes[pair[1]] != .apply) return false;
+        const a = nodes[pair[0]].assign;
+        const name = a.name.slice(self.ast.src);
+        const call = nodes[pair[1]].apply;
+        if (a.is_global or a.compound_verb != null or self.findLocal(name) != null or
+            std.mem.indexOfScalar(u8, name, '.') != null or call.args_len != 1) return false;
+        const group = nodes[a.rhs];
+        if (group != .monad or group.monad.verb != .eq) return false;
+        const g = self.matchFastGroup(call.callee, self.ast.extraSlice(call.args_start, 1)[0]) orelse return false;
+        if (g.op != .fast_index_sum or nodes[g.k_node] != .ident or
+            !std.mem.eql(u8, nodes[g.k_node].ident.slice(self.ast.src), name)) return false;
+        const k = nodes[group.monad.rhs];
+        const v = nodes[g.v_node];
+        if (k != .ident or v != .ident) return false;
+        const kr = self.findLocal(k.ident.slice(self.ast.src)) orelse return false;
+        const vr = self.findLocal(v.ident.slice(self.ast.src)) orelse return false;
+        _ = try self.emit(.{ .op = .fast_local_sum, .dst = dst, .a = vr, .b = kr });
+        return true;
+    }
+
+    noinline fn compileNodeToCode(self: *Compiler, root: NodeIdx) KError!*Code {
         if (!self.is_top_level) {
             try self.predeclareLocalAssigns(root);
         }
         const dst = try self.allocReg();
-        try self.compileExpr(root, dst);
+        if (!try self.localSum(root, dst)) try self.compileExpr(root, dst);
         _ = try self.emit(.{ .op = .ret, .dst = dst, .a = 0, .b = 0 });
 
         const move_flags = try computeMoveFlags(self.allocator, self.insts.items(.inst), self.fused_plans.items, self.children.items);
@@ -564,7 +593,7 @@ const Compiler = struct {
         return out;
     }
 
-    fn compileExpr(self: *Compiler, idx: NodeIdx, dst: u8) KError!void {
+    noinline fn compileExpr(self: *Compiler, idx: NodeIdx, dst: u8) KError!void {
         if (!locations) return self.lowerExpr(idx, dst);
         const saved = self.offset;
         defer self.offset = saved;
@@ -1258,7 +1287,7 @@ const Compiler = struct {
         col: NodeIdx,
     };
 
-    fn matchWhereProject(self: *const Compiler, idx: NodeIdx) ?WhereProjectMatch {
+    noinline fn matchWhereProject(self: *const Compiler, idx: NodeIdx) ?WhereProjectMatch {
         const node = self.ast.nodes.items[idx];
         if (node == .dyad and node.dyad.verb == .at) {
             if (self.matchIndexedWhere(node.dyad.lhs)) |wm| {
@@ -1304,25 +1333,35 @@ const Compiler = struct {
         if (cols != .sym_vec_lit or cols.sym_vec_lit.tok_count != 2) return false;
         const names = self.ast.tokens[cols.sym_vec_lit.tok_start..][0..2];
         const body = nodes[func.lambda.body];
-        if (body != .apply or body.apply.args_len != 1 or self.matchFastAdverb1(body.apply.callee) != .sum_over) return false;
-        const where = self.matchIndexedWhere(self.ast.extraSlice(body.apply.args_start, 1)[0]) orelse return false;
-        const cmp = nodes[where.mask];
-        if (cmp != .dyad or cmp.dyad.verb != .gt or !self.matchesColumn(cmp.dyad.lhs, names[0].slice(self.ast.src)) or !self.matchesColumn(where.arr, names[1].slice(self.ast.src))) return false;
-        switch (nodes[cmp.dyad.rhs]) {
-            .int_lit => |i| if (i == value_mod.int_null) return false,
-            .float_lit => |f| if (!std.math.isFinite(f)) return false,
-            else => return false,
+        if (body != .apply or body.apply.args_len != 1) return false;
+        const operand = self.ast.extraSlice(body.apply.args_start, 1)[0];
+        var threshold: ?NodeIdx = null;
+        if (self.matchFastGroup(body.apply.callee, operand)) |g| {
+            if (g.op != .fast_group_sum or !self.matchesColumn(g.k_node, names[0].slice(self.ast.src)) or
+                !self.matchesColumn(g.v_node, names[1].slice(self.ast.src))) return false;
+        } else {
+            if (self.matchFastAdverb1(body.apply.callee) != .sum_over) return false;
+            const where = self.matchIndexedWhere(operand) orelse return false;
+            const cmp = nodes[where.mask];
+            if (cmp != .dyad or cmp.dyad.verb != .gt or !self.matchesColumn(cmp.dyad.lhs, names[0].slice(self.ast.src)) or !self.matchesColumn(where.arr, names[1].slice(self.ast.src))) return false;
+            switch (nodes[cmp.dyad.rhs]) {
+                .int_lit => |i| if (i == value_mod.int_null) return false,
+                .float_lit => |f| if (!std.math.isFinite(f)) return false,
+                else => return false,
+            }
+            threshold = cmp.dyad.rhs;
         }
+        const call = ReductionCall{ .op = if (threshold != null) .paired else .grouped_sum, .argc = 2 };
         const mark = self.next_reg;
         defer self.freeRegTo(mark);
         const base = try self.allocReg();
-        for (0..4) |_| _ = try self.allocReg();
+        for (1..call.registers()) |_| _ = try self.allocReg();
         try self.compileExpr(args[1], base + 2);
         try self.compileExpr(args[0], base + 1);
         try self.compileExpr(read.apply.callee, base);
-        try self.compileExpr(cmp.dyad.rhs, base + 3);
-        try self.compileExpr(callee, base + 4);
-        _ = try self.emit(.{ .op = .fast_reduce, .dst = dst, .a = base, .b = @bitCast(ReductionCall{ .op = .paired, .argc = 2 }) });
+        if (threshold) |t| try self.compileExpr(t, base + 3);
+        try self.compileExpr(callee, base + (call.registers() - 1));
+        _ = try self.emit(.{ .op = .fast_reduce, .dst = dst, .a = base, .b = @bitCast(call) });
         return true;
     }
 
@@ -1476,7 +1515,7 @@ const Compiler = struct {
         return true;
     }
 
-    fn matchFastGroup(self: *const Compiler, callee_idx: NodeIdx, arg_idx: NodeIdx) ?FastGroupMatch {
+    noinline fn matchFastGroup(self: *const Compiler, callee_idx: NodeIdx, arg_idx: NodeIdx) ?FastGroupMatch {
         const callee = self.ast.nodes.items[callee_idx];
         if (callee != .adverb_mod or callee.adverb_mod.adverb != .each) return null;
         const inner = self.ast.nodes.items[callee.adverb_mod.base];
@@ -1553,7 +1592,7 @@ const Compiler = struct {
         return self.tryCompileFusedOut(root_idx, dst, .f32);
     }
 
-    fn tryCompileFusedOut(self: *Compiler, root_idx: NodeIdx, dst: u8, out_dt: DType) KError!bool {
+    noinline fn tryCompileFusedOut(self: *Compiler, root_idx: NodeIdx, dst: u8, out_dt: DType) KError!bool {
         if (self.fused_plans.items.len >= 255) return false;
 
         var reduce: FusedReduce = .none;
@@ -1670,7 +1709,7 @@ const Compiler = struct {
         saw_non_ident_leaf: bool = false,
         op_count: u8 = 0,
 
-        fn pushNode(self: *FusedBuilder, node: fusion_mod.FusedNode) ?u8 {
+        noinline fn pushNode(self: *FusedBuilder, node: fusion_mod.FusedNode) ?u8 {
             if (self.plan.node_count >= fusion_mod.max_nodes) return null;
             const ni = self.plan.node_count;
             self.plan.nodes[ni] = node;
@@ -1680,7 +1719,7 @@ const Compiler = struct {
             return ni;
         }
 
-        fn pushConst(self: *FusedBuilder, v: f64, is_int: bool, is_f32: bool) ?u8 {
+        noinline fn pushConst(self: *FusedBuilder, v: f64, is_int: bool, is_f32: bool) ?u8 {
             if (self.plan.num_consts >= fusion_mod.max_nodes) return null;
             const ci = self.plan.num_consts;
             self.plan.consts[ci] = v;
@@ -1690,7 +1729,7 @@ const Compiler = struct {
             return self.pushNode(.{ .op = .const_f64, .a = ci, .b = 0 });
         }
 
-        fn addLeaf(self: *FusedBuilder, idx: NodeIdx) ?u8 {
+        noinline fn addLeaf(self: *FusedBuilder, idx: NodeIdx) ?u8 {
             if (nodeHasSideEffect(self.comp.ast, idx)) return null;
             const node = self.comp.ast.nodes.items[idx];
             if (node == .ident) {
@@ -1722,7 +1761,7 @@ const Compiler = struct {
             return self.pushNode(.{ .op = .input, .a = ii, .b = 0 });
         }
 
-        fn lowerNode(self: *FusedBuilder, idx: NodeIdx) ?u8 {
+        noinline fn lowerNode(self: *FusedBuilder, idx: NodeIdx) ?u8 {
             const node = self.comp.ast.nodes.items[idx];
             switch (node) {
                 .float_lit => |f| return self.pushConst(f, false, false),
@@ -1798,7 +1837,7 @@ const Compiler = struct {
             };
         }
 
-        fn lowerPredAtom(self: *FusedBuilder, idx: NodeIdx) ?u8 {
+        noinline fn lowerPredAtom(self: *FusedBuilder, idx: NodeIdx) ?u8 {
             const node = self.comp.ast.nodes.items[idx];
             return switch (node) {
                 .float_lit => |f| self.pushConst(f, false, false),
@@ -1812,7 +1851,7 @@ const Compiler = struct {
             };
         }
 
-        fn lowerPredBool(self: *FusedBuilder, idx: NodeIdx) ?u8 {
+        noinline fn lowerPredBool(self: *FusedBuilder, idx: NodeIdx) ?u8 {
             const node = self.comp.ast.nodes.items[idx];
             if (node == .dyad) {
                 const d = node.dyad;
@@ -1865,7 +1904,7 @@ const Compiler = struct {
         return null;
     }
 
-    fn nodeHasSideEffect(ast: *const Ast, idx: NodeIdx) bool {
+    noinline fn nodeHasSideEffect(ast: *const Ast, idx: NodeIdx) bool {
         if (idx == ast_mod.invalid_node) return false;
         return switch (ast.nodes.items[idx]) {
             .assign, .index_assign, .cond, .seq, .trace => true,
@@ -1893,20 +1932,16 @@ const Compiler = struct {
     }
 
     // Data and identifiers share session symbol IDs. Keep small operands direct.
-    fn emitGlobal(self: *Compiler, comptime op: Opcode, reg: u8, id: u32) KError!void {
+    noinline fn emitGlobal(self: *Compiler, op: Opcode, reg: u8, id: u32) KError!void {
         if (id <= std.math.maxInt(u16)) {
             _ = try self.emit(Inst.withU16(op, reg, @intCast(id)));
         } else {
-            const indirect: Opcode = switch (op) {
-                .load_global => .load_global_const,
-                .store_global => .store_global_const,
-                else => unreachable,
-            };
+            const indirect: Opcode = if (op == .load_global) .load_global_const else .store_global_const;
             _ = try self.emit(Inst.withU16(indirect, reg, try self.addConst(Value.sym(id))));
         }
     }
 
-    fn emitLoadVar(self: *Compiler, name: []const u8, force_global: bool, dst: u8) KError!void {
+    noinline fn emitLoadVar(self: *Compiler, name: []const u8, force_global: bool, dst: u8) KError!void {
         if (!force_global and !self.is_top_level) {
             if (self.findLocal(name)) |r| {
                 if (r != dst) _ = try self.emit(.{ .op = .move, .dst = dst, .a = r, .b = 0 });
@@ -1920,7 +1955,7 @@ const Compiler = struct {
         try self.emitGlobal(.load_global, dst, try self.symbols.intern(name));
     }
 
-    fn emitStoreVar(self: *Compiler, name: []const u8, force_global: bool, src_reg: u8) KError!void {
+    noinline fn emitStoreVar(self: *Compiler, name: []const u8, force_global: bool, src_reg: u8) KError!void {
         if (!force_global and !self.is_top_level) {
             if (self.findLocalSlotMut(name)) |slot| {
                 slot.initialized = true;
@@ -1931,7 +1966,7 @@ const Compiler = struct {
         try self.emitGlobal(.store_global, src_reg, try self.symbols.intern(name));
     }
 
-    fn emitDyadVerb(self: *Compiler, verb: VerbKind, dst: u8, l_reg: u8, r_reg: u8) KError!void {
+    noinline fn emitDyadVerb(self: *Compiler, verb: VerbKind, dst: u8, l_reg: u8, r_reg: u8) KError!void {
         const op: Opcode = switch (verb) {
             .plus => .add,
             .minus => .sub,
@@ -1961,7 +1996,7 @@ const Compiler = struct {
         _ = try self.emit(.{ .op = op, .dst = dst, .a = l_reg, .b = r_reg });
     }
 
-    fn buildNumVecConst(self: *Compiler, tok_start: u32, tok_count: u32, is_float: bool) KError!Value {
+    noinline fn buildNumVecConst(self: *Compiler, tok_start: u32, tok_count: u32, is_float: bool) KError!Value {
         if (is_float) {
             const arr = try array_mod.initDense(self.heap, .f64, tok_count);
             errdefer self.heap.release(arr);
@@ -2009,7 +2044,7 @@ const Compiler = struct {
 
 /// Single backward liveness pass computing `move_a`/`move_b` ownership transfer hints.
 /// Tracks `make_closure` local captures explicitly so dead locals/parameters can also move in place!
-fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_plans: []const FusedPlan, children: []const *Code) KError![]u8 {
+noinline fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_plans: []const FusedPlan, children: []const *Code) KError![]u8 {
     const flags = try allocator.alloc(u8, insts.len);
     // Each backward step consumes its jump-target marker before writing
     // the final move flags. No separate target array is needed.
@@ -2063,7 +2098,7 @@ fn computeMoveFlags(allocator: std.mem.Allocator, insts: []const Inst, fused_pla
                 if (!live[inst.a]) f |= MoveFlags.move_a;
                 live[inst.a] = true;
             },
-            .add, .sub, .mul, .div, .min, .max, .less, .more, .equal, .concat, .take, .drop, .cast, .find, .at, .dot, .match, .bang, .caret, .make_left_proj, .make_compose, .fast_dot, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_index_sum, .fast_index_min, .fast_index_max, .fast_index_distinct, .fast_topk_asc, .fast_topk_desc, .fast_masked_sum, .fast_where_index => {
+            .add, .sub, .mul, .div, .min, .max, .less, .more, .equal, .concat, .take, .drop, .cast, .find, .at, .dot, .match, .bang, .caret, .make_left_proj, .make_compose, .fast_dot, .fast_group_sum, .fast_group_min, .fast_group_max, .fast_local_sum, .fast_index_sum, .fast_index_min, .fast_index_max, .fast_index_distinct, .fast_topk_asc, .fast_topk_desc, .fast_masked_sum, .fast_where_index => {
                 if (inst.a != inst.b) {
                     if (!live[inst.a]) f |= MoveFlags.move_a;
                     if (!live[inst.b]) f |= MoveFlags.move_b;
@@ -2133,6 +2168,20 @@ test "compiler emits fixed-width 32-bit register bytecode, fast_adverb_1, and li
     try std.testing.expectEqual(Opcode.fast_dot, code.instructions.items(.inst)[2].op);
     try std.testing.expectEqual(MoveFlags.move_a | MoveFlags.move_b, code.move_flags[2]);
     try std.testing.expectEqual(Opcode.ret, code.instructions.items(.inst)[3].op);
+}
+
+test "only unobservable local group assignments fuse" {
+    if (comptime @import("builtin").mode == .small) return;
+    var heap = Heap.init(std.testing.allocator, 0);
+    defer heap.deinit();
+    var syms = try SymbolTable.init(std.testing.allocator);
+    defer syms.deinit();
+    for ([_][]const u8{ "{g:=x;+/'y@g}", "{g:=x;(+/'y@g;g)}", "{g::=x;+/'y@g}", "{g:=x;+/'g@g}" }, 0..) |source, i| {
+        const code = try compileSource(std.testing.allocator, &heap, &syms, source);
+        defer code.release(&heap);
+        const child = code.children[0];
+        try std.testing.expectEqual(i == 0, child.instructions.items(.inst)[0].op == .fast_local_sum);
+    }
 }
 
 test "jump targets block moves and target markers never escape as move flags" {

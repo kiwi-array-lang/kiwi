@@ -1,10 +1,23 @@
 const std = @import("std");
+const builtin = @import("builtin");
 pub const kiwi_locations = @import("kiwi_options").locations;
 const kiwi = @import("kiwi");
 
+pub const panic = if (builtin.mode == .debug)
+    std.debug.FullPanic(std.debug.defaultPanic)
+else
+    std.debug.FullPanic(minimalPanic);
+
+fn minimalPanic(msg: []const u8, _: ?usize) noreturn {
+    _ = std.c.write(std.c.STDERR_FILENO, "panic: ", 7);
+    if (msg.len > 0) _ = std.c.write(std.c.STDERR_FILENO, msg.ptr, msg.len);
+    _ = std.c.write(std.c.STDERR_FILENO, "\n", 1);
+    std.c.abort();
+}
+
 // Include the streaming writer in the normal bridge and Python wheel.
 comptime {
-    _ = kiwi.parquet_writer;
+    kiwi.parquet_writer.exportCAbi();
 }
 
 const c_alloc = std.heap.c_allocator;
@@ -27,7 +40,7 @@ const BridgeHandle = struct {
         _ = self.ref_count.fetchAdd(1, .monotonic);
     }
 
-    fn release(self: *BridgeHandle) void {
+    noinline fn release(self: *BridgeHandle) void {
         if (self.ref_count.fetchSub(1, .acq_rel) == 1) {
             const alloc = self.allocator;
             self.releasePinned();
@@ -56,7 +69,7 @@ const BridgeHandle = struct {
         h.release();
     }
 
-    fn releasePinned(self: *BridgeHandle) void {
+    noinline fn releasePinned(self: *BridgeHandle) void {
         if (self.pinned_view) |hdr| {
             self.session.heap.releaseHeader(hdr);
             self.pinned_view = null;
@@ -129,12 +142,12 @@ pub export fn kiwi_status_name(status: c_int) [*:0]const u8 {
 }
 
 pub export fn kiwi_create(device: c_int) ?*anyopaque {
-    return createSession(device, null);
+    return createSession(device, null, kiwi.morsel.defaultWorkerCount());
 }
 
 /// Serial CPU execution keeps decoder scratch on the session allocator.
 pub export fn kiwi_create_limited(max_bytes: usize) ?*anyopaque {
-    return createSession(1, max_bytes);
+    return createSession(1, max_bytes, 1);
 }
 
 pub export fn kiwi_memory_usage(raw: ?*anyopaque, live: *usize, peak: *usize, rejected: *usize) c_int {
@@ -147,7 +160,20 @@ pub export fn kiwi_memory_usage(raw: ?*anyopaque, live: *usize, peak: *usize, re
     return 1;
 }
 
-fn createSession(device: c_int, limit: ?usize) ?*anyopaque {
+pub export fn kiwi_create_cpu(max_bytes: usize, workers: usize) ?*anyopaque {
+    if (workers > kiwi.morsel.max_workers) return null;
+    const requested = if (workers == 0) kiwi.morsel.defaultWorkerCount() else workers;
+    // Leave room for decoder scratch in constrained sessions.
+    const cap = if (max_bytes == 0) requested else @max(1, max_bytes / (8 << 20));
+    return createSession(1, if (max_bytes == 0) null else max_bytes, @min(cap, requested));
+}
+
+pub export fn kiwi_worker_count(raw: ?*anyopaque) usize {
+    const h: *BridgeHandle = @ptrCast(@alignCast(raw orelse return 0));
+    return if (h.session.pool) |p| p.workerCount() else 1;
+}
+
+noinline fn createSession(device: c_int, limit: ?usize, workers: usize) ?*anyopaque {
     const gpu_mode: kiwi.GpuMode = switch (device) {
         1 => .off, // KIWI_DEVICE_CPU
         2 => .metal, // KIWI_DEVICE_GPU (Metal on Apple, CUDA on Linux)
@@ -163,7 +189,7 @@ fn createSession(device: c_int, limit: ?usize) ?*anyopaque {
     }
     h.session = kiwi.Session.create(h.allocator, .{
         .pool_budget_bytes = if (limit == null) 64 * 1024 * 1024 else 0,
-        .max_workers = if (limit == null) kiwi.morsel.defaultWorkerCount() else 0,
+        .max_workers = workers,
         .gpu_mode = gpu_mode,
     }) catch {
         c_alloc.destroy(h);
@@ -184,7 +210,7 @@ pub export fn kiwi_destroy(raw: ?*anyopaque) void {
     h.release();
 }
 
-fn appendHtmlEscaped(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), bytes: []const u8) !void {
+noinline fn appendHtmlEscaped(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), bytes: []const u8) !void {
     for (bytes) |b| {
         switch (b) {
             '&' => try kiwi.render.putBytes(out, alloc, "&amp;"),
@@ -196,7 +222,7 @@ fn appendHtmlEscaped(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8),
     }
 }
 
-fn renderTableHtml(h: *BridgeHandle, tbl: *const kiwi.heap.TableObj) !void {
+noinline fn renderTableHtml(h: *BridgeHandle, tbl: *const kiwi.heap.TableObj) !void {
     @branchHint(.cold);
     const alloc = h.allocator;
     const heap = &h.session.heap;
@@ -278,7 +304,7 @@ pub export fn kiwi_error_source_id(raw: ?*anyopaque) u32 {
 
 // On failure a completed trace is still useful. Reuse its final newline
 // as the C terminator so an allocation failure cannot hide earlier output.
-fn evalFailure(h: *BridgeHandle, out: ?*CKiwiResult, err: kiwi.KError) c_int {
+noinline fn evalFailure(h: *BridgeHandle, out: ?*CKiwiResult, err: kiwi.KError) c_int {
     const status = errorToStatus(err);
     if (out) |o| {
         o.status = status;
@@ -377,7 +403,7 @@ pub export fn kiwi_eval_tagged(
     return 0;
 }
 
-fn parseDims(dims_ptr: ?[*]const i64, ndim: usize, out_dims: *[8]usize) kiwi.KError!usize {
+noinline fn parseDims(dims_ptr: ?[*]const i64, ndim: usize, out_dims: *[8]usize) kiwi.KError!usize {
     if (ndim > 8) return error.Rank;
     if (ndim == 0) return 1;
     const raw = dims_ptr orelse return error.Domain;
@@ -389,6 +415,52 @@ fn parseDims(dims_ptr: ?[*]const i64, ndim: usize, out_dims: *[8]usize) kiwi.KEr
         out_dims[i] = d;
     }
     return total;
+}
+
+noinline fn lookupGlobalObj(
+    raw: ?*anyopaque,
+    name_ptr: ?[*]const u8,
+    name_len: usize,
+    out_h: **BridgeHandle,
+    out_val: *kiwi.Value,
+) c_int {
+    const ptr = raw orelse return 10;
+    if (name_ptr == null or name_len == 0) return 3;
+    const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
+    const sym_id = h.session.symbols.lookup(name_ptr.?[0..name_len]) orelse return 3;
+    if (sym_id >= h.session.vm.globals.items.len) return 3;
+    const val = h.session.vm.globals.items[sym_id];
+    if (val.isNil() or !val.isObj()) return 2;
+    out_h.* = h;
+    out_val.* = val;
+    return 0;
+}
+
+noinline fn setGlobalValue(h: *BridgeHandle, name_ptr: ?[*]const u8, name_len: usize, val: kiwi.Value) c_int {
+    defer h.session.heap.release(val);
+    const sym_id = h.session.symbols.intern(name_ptr.?[0..name_len]) catch |err| return errorToStatus(err);
+    h.releasePinned();
+    h.session.vm.setGlobal(sym_id, val) catch |err| return errorToStatus(err);
+    return 0;
+}
+
+noinline fn readScalarBytes(heap: *kiwi.Heap, dt: kiwi.DType, sp: [*]const u8, f32_as_f64: bool) kiwi.KError!kiwi.Value {
+    return switch (dt) {
+        .bit => kiwi.Value.fromBool(sp[0] != 0),
+        .u8 => kiwi.Value.char(sp[0]),
+        .i8 => kiwi.Value.inlineInt(@as(i8, @bitCast(sp[0]))),
+        .i16 => kiwi.Value.inlineInt(@as(*align(1) const i16, @ptrCast(sp)).*),
+        .i32 => kiwi.Value.inlineInt(@as(*align(1) const i32, @ptrCast(sp)).*),
+        .i64 => heap.intValue(@as(*align(1) const i64, @ptrCast(sp)).*),
+        .f16 => kiwi.Value.float32(@floatCast(@as(*align(1) const f16, @ptrCast(sp)).*)),
+        .bf16 => kiwi.Value.float32(kiwi.heap.bf16ToF32(@as(*align(1) const u16, @ptrCast(sp)).*)),
+        .f32 => blk: {
+            const v = @as(*align(1) const f32, @ptrCast(sp)).*;
+            break :blk if (f32_as_f64) kiwi.Value.float(@floatCast(v)) else kiwi.Value.float32(v);
+        },
+        .f64 => kiwi.Value.float(@as(*align(1) const f64, @ptrCast(sp)).*),
+        else => error.Type,
+    };
 }
 
 /// Polymorphic typed array setter supporting bool(0), u8(1), i32(2), i64(3), f32(4), f64(5), i8(6), i16(7).
@@ -410,26 +482,6 @@ pub export fn kiwi_set_array(
     const total = parseDims(dims_ptr, ndim, &dims_buf) catch |err| return errorToStatus(err);
     if (total > 0 and data_ptr == null) return 4;
 
-    const sym_id = h.session.symbols.intern(name_ptr.?[0..name_len]) catch |err| return errorToStatus(err);
-    h.releasePinned();
-
-    if (ndim == 0) {
-        const v: kiwi.Value = switch (c_dtype) {
-            0 => kiwi.Value.fromBool(@as(*const bool, @ptrCast(@alignCast(data_ptr.?))).*),
-            1 => kiwi.Value.char(@as(*const u8, @ptrCast(@alignCast(data_ptr.?))).*),
-            2 => kiwi.Value.inlineInt(@as(*const i32, @ptrCast(@alignCast(data_ptr.?))).*),
-            3 => h.session.heap.intValue(@as(*const i64, @ptrCast(@alignCast(data_ptr.?))).*) catch |err| return errorToStatus(err),
-            4 => kiwi.Value.float(@floatCast(@as(*const f32, @ptrCast(@alignCast(data_ptr.?))).*)),
-            5 => kiwi.Value.float(@as(*const f64, @ptrCast(@alignCast(data_ptr.?))).*),
-            6 => kiwi.Value.inlineInt(@as(*const i8, @ptrCast(@alignCast(data_ptr.?))).*),
-            7 => kiwi.Value.inlineInt(@as(*const i16, @ptrCast(@alignCast(data_ptr.?))).*),
-            else => return 2,
-        };
-        defer h.session.heap.release(v);
-        h.session.vm.setGlobal(sym_id, v) catch |err| return errorToStatus(err);
-        return 0;
-    }
-
     const dtype: kiwi.DType = switch (c_dtype) {
         0 => .bit,
         1 => .u8,
@@ -439,35 +491,28 @@ pub export fn kiwi_set_array(
         5 => .f64,
         6 => .i8,
         7 => .i16,
-        8 => .f16,
-        9 => .bf16,
+        8 => if (ndim == 0) return 2 else .f16,
+        9 => if (ndim == 0) return 2 else .bf16,
         else => return 2,
     };
 
-    const shape_opt: ?[]const usize = if (ndim >= 2) dims_buf[0..ndim] else null;
-    const arr = h.session.heap.allocDense(dtype, total, shape_opt) catch |err| return errorToStatus(err);
-    errdefer h.session.heap.releaseHeader(&arr.header);
-
-    if (total > 0) {
-        if (dtype == .bit) {
-            const src: [*]const bool = @ptrCast(@alignCast(data_ptr.?));
-            const dst = arr.payloadMut(.bit);
-            @memset(dst, 0);
-            for (0..total) |i| {
-                if (src[i]) dst[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
-            }
-        } else {
-            const nbytes = total * dtype.elemBytes();
-            const src: [*]const u8 = @ptrCast(data_ptr.?);
-            const dst = arr.rawBytes() + kiwi.heap.dense_payload_offset;
-            @memcpy(dst[0..nbytes], src[0..nbytes]);
-        }
+    if (ndim == 0) {
+        const v = readScalarBytes(&h.session.heap, dtype, @ptrCast(data_ptr.?), true) catch |err| return errorToStatus(err);
+        return setGlobalValue(h, name_ptr, name_len, v);
     }
 
-    const val = kiwi.Value.obj(&arr.header);
-    defer h.session.heap.release(val);
-    h.session.vm.setGlobal(sym_id, val) catch |err| return errorToStatus(err);
-    return 0;
+    const shape_opt: ?[]const usize = if (ndim >= 2) dims_buf[0..ndim] else null;
+    const arr = h.session.heap.allocDense(dtype, total, shape_opt) catch |err| return errorToStatus(err);
+    if (total > 0) {
+        const src: [*]const u8 = @ptrCast(data_ptr.?);
+        if (dtype == .bit) {
+            kiwi.safetensors.unpackBoolBytes(src[0..total], arr.payloadMut(.bit));
+        } else {
+            const nbytes = total * dtype.elemBytes();
+            @memcpy((arr.rawBytes() + kiwi.heap.dense_payload_offset)[0..nbytes], src[0..nbytes]);
+        }
+    }
+    return setGlobalValue(h, name_ptr, name_len, kiwi.Value.obj(&arr.header));
 }
 
 /// Zero-copy borrowed view of a global dense array (materializes lazy views/ranges into
@@ -479,14 +524,12 @@ pub export fn kiwi_get_array(
     out: ?*CKiwiArrayView,
 ) c_int {
     if (out) |o| o.* = .{};
-    const ptr = raw orelse return 10;
+    if (raw == null) return 10;
     const dst_view = out orelse return 4;
-    if (name_ptr == null or name_len == 0) return 3;
-    const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
-    const sym_id = h.session.symbols.lookup(name_ptr.?[0..name_len]) orelse return 3;
-    if (sym_id >= h.session.vm.globals.items.len) return 3;
-    const val = h.session.vm.globals.items[sym_id];
-    if (val.isNil() or !val.isObj()) return 2;
+    var h: *BridgeHandle = undefined;
+    var val: kiwi.Value = undefined;
+    const rc = lookupGlobalObj(raw, name_ptr, name_len, &h, &val);
+    if (rc != 0) return rc;
 
     const hdr = val.asObj();
     if (hdr.kind != .dense_array and hdr.kind != .strided_view and hdr.kind != .range_array) return 2;
@@ -504,21 +547,11 @@ pub export fn kiwi_get_array(
     };
 
     const dense = kiwi.array.ensureDense(&h.session.heap, @constCast(hdr)) catch |err| return errorToStatus(err);
+    dense.syncToHost();
     h.releasePinned();
     h.pinned_view = &dense.header;
 
-    const data_ptr: ?*const anyopaque = if (dense.len == 0) null else switch (dense.header.dtype) {
-        .u8 => @ptrCast(dense.payloadConst(.u8).ptr),
-        .i8 => @ptrCast(dense.payloadConst(.i8).ptr),
-        .i16 => @ptrCast(dense.payloadConst(.i16).ptr),
-        .i32 => @ptrCast(dense.payloadConst(.i32).ptr),
-        .i64 => @ptrCast(dense.payloadConst(.i64).ptr),
-        .f16 => @ptrCast(dense.payloadConst(.f16).ptr),
-        .bf16 => @ptrCast(dense.payloadConst(.bf16).ptr),
-        .f32 => @ptrCast(dense.payloadConst(.f32).ptr),
-        .f64 => @ptrCast(dense.payloadConst(.f64).ptr),
-        else => return 2,
-    };
+    const data_ptr: ?*const anyopaque = if (dense.len == 0) null else @ptrCast(dense.rawBytesConst() + kiwi.heap.dense_payload_offset);
 
     var dims_buf: [1]usize = undefined;
     const dims = dense.dimsSlice(&dims_buf);
@@ -548,12 +581,8 @@ pub export fn kiwi_import_arrow(
     const schema = schema_ptr orelse return 4;
     const array = array_ptr orelse return 4;
     const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
-    const sym_id = h.session.symbols.intern(name_ptr.?[0..name_len]) catch |err| return errorToStatus(err);
-    h.releasePinned();
     const val = kiwi.arrow.importArray(h.session, schema, array) catch |err| return errorToStatus(err);
-    defer h.session.heap.release(val);
-    h.session.vm.setGlobal(sym_id, val) catch |err| return errorToStatus(err);
-    return 0;
+    return setGlobalValue(h, name_ptr, name_len, val);
 }
 
 /// Imports an Apache Arrow C Stream Interface stream (e.g. DuckDB / Polars / PyArrow Table) into a Kiwi global.
@@ -567,12 +596,8 @@ pub export fn kiwi_import_arrow_stream(
     if (name_ptr == null or name_len == 0) return 3;
     const stream = stream_ptr orelse return 4;
     const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
-    const sym_id = h.session.symbols.intern(name_ptr.?[0..name_len]) catch |err| return errorToStatus(err);
-    h.releasePinned();
     const val = kiwi.arrow.importStream(h.session, stream) catch |err| return errorToStatus(err);
-    defer h.session.heap.release(val);
-    h.session.vm.setGlobal(sym_id, val) catch |err| return errorToStatus(err);
-    return 0;
+    return setGlobalValue(h, name_ptr, name_len, val);
 }
 
 /// Exports a Kiwi global array or table zero-copy via the Apache Arrow C Data Interface.
@@ -607,15 +632,14 @@ noinline fn exportArrow(
 ) c_int {
     if (out_schema) |s| s.* = .{};
     if (out_array) |a| a.* = .{};
-    const ptr = raw orelse return 10;
+    if (raw == null) return 10;
     if (name_ptr == null or name_len == 0) return 3;
     const schema_dst = out_schema orelse return 4;
     const array_dst = out_array orelse return 4;
-    const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
-    const sym_id = h.session.symbols.lookup(name_ptr.?[0..name_len]) orelse return 3;
-    if (sym_id >= h.session.vm.globals.items.len) return 3;
-    const val = h.session.vm.globals.items[sym_id];
-    if (val.isNil() or !val.isObj()) return 2;
+    var h: *BridgeHandle = undefined;
+    var val: kiwi.Value = undefined;
+    const rc = lookupGlobalObj(raw, name_ptr, name_len, &h, &val);
+    if (rc != 0) return rc;
 
     var hooks = h.ownerHooks();
     hooks.compact_symbols = compact;
@@ -631,12 +655,28 @@ pub export fn kiwi_runtime_info(raw: ?*anyopaque, out_len: ?*usize) [*:0]const u
     };
     const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
     const blas_name = kiwi.blas.backendName();
-    const msg = if (h.session.vm.ensureGpu()) |g|
-        std.fmt.bufPrint(h.info_buf[0 .. h.info_buf.len - 1], "kiwi-zig-v2 blas={s} gpu={s}({s})", .{ blas_name, g.backendLabel(), g.deviceName() }) catch "kiwi-zig-v2"
-    else
-        std.fmt.bufPrint(h.info_buf[0 .. h.info_buf.len - 1], "kiwi-zig-v2 blas={s} gpu=off", .{blas_name}) catch "kiwi-zig-v2";
-    h.info_buf[msg.len] = 0;
-    if (out_len) |l| l.* = msg.len;
+    var pos: usize = 0;
+    const cap = h.info_buf.len - 1;
+    const push = struct {
+        fn add(buf: []u8, p: *usize, max: usize, s: []const u8) void {
+            const take = @min(s.len, max - p.*);
+            @memcpy(buf[p.* .. p.* + take], s[0..take]);
+            p.* += take;
+        }
+    }.add;
+    push(&h.info_buf, &pos, cap, "kiwi-zig-v2 blas=");
+    push(&h.info_buf, &pos, cap, blas_name);
+    if (h.session.vm.ensureGpu()) |g| {
+        push(&h.info_buf, &pos, cap, " gpu=");
+        push(&h.info_buf, &pos, cap, g.backendLabel());
+        push(&h.info_buf, &pos, cap, "(");
+        push(&h.info_buf, &pos, cap, g.deviceName());
+        push(&h.info_buf, &pos, cap, ")");
+    } else {
+        push(&h.info_buf, &pos, cap, " gpu=off");
+    }
+    h.info_buf[pos] = 0;
+    if (out_len) |l| l.* = pos;
     return @ptrCast(&h.info_buf);
 }
 
@@ -709,14 +749,12 @@ pub export fn kiwi_export_dlpack(
     out_managed: ?*?*DLManagedTensor,
 ) c_int {
     if (out_managed) |om| om.* = null;
-    const ptr = raw orelse return 10;
+    if (raw == null) return 10;
     const dst_out = out_managed orelse return 4;
-    if (name_ptr == null or name_len == 0) return 3;
-    const h: *BridgeHandle = @ptrCast(@alignCast(ptr));
-    const sym_id = h.session.symbols.lookup(name_ptr.?[0..name_len]) orelse return 3;
-    if (sym_id >= h.session.vm.globals.items.len) return 3;
-    const val = h.session.vm.globals.items[sym_id];
-    if (val.isNil() or !val.isObj()) return 2;
+    var h: *BridgeHandle = undefined;
+    var val: kiwi.Value = undefined;
+    const rc = lookupGlobalObj(raw, name_ptr, name_len, &h, &val);
+    if (rc != 0) return rc;
 
     const hdr = val.asObj();
     if (hdr.kind != .dense_array and hdr.kind != .strided_view and hdr.kind != .range_array) return 2;
@@ -843,35 +881,17 @@ pub export fn kiwi_import_dlpack(
     }
     if (is_vram_ptr and (!is_compact or kdt == .bit or ndim == 0)) return 6;
 
-    const sym_id = h.session.symbols.intern(name_ptr.?[0..name_len]) catch |err| return errorToStatus(err);
-    h.releasePinned();
-
     const base_addr: usize = if (t.data) |dp| @intFromPtr(dp) + @as(usize, @intCast(t.byte_offset)) else 0;
 
     if (ndim == 0) {
-        const sp: [*]const u8 = @ptrFromInt(base_addr);
-        const v: kiwi.Value = switch (kdt) {
-            .bit => kiwi.Value.fromBool(sp[0] != 0),
-            .u8 => kiwi.Value.char(sp[0]),
-            .i8 => kiwi.Value.inlineInt(@as(i8, @bitCast(sp[0]))),
-            .i16 => kiwi.Value.inlineInt(@as(*align(1) const i16, @ptrCast(sp)).*),
-            .i32 => kiwi.Value.inlineInt(@as(*align(1) const i32, @ptrCast(sp)).*),
-            .i64 => h.session.heap.intValue(@as(*align(1) const i64, @ptrCast(sp)).*) catch |err| return errorToStatus(err),
-            .f16 => kiwi.Value.float32(@floatCast(@as(*align(1) const f16, @ptrCast(sp)).*)),
-            .bf16 => kiwi.Value.float32(kiwi.heap.bf16ToF32(@as(*align(1) const u16, @ptrCast(sp)).*)),
-            .f32 => kiwi.Value.float32(@as(*align(1) const f32, @ptrCast(sp)).*),
-            .f64 => kiwi.Value.float(@as(*align(1) const f64, @ptrCast(sp)).*),
-            else => return 2,
-        };
-        defer h.session.heap.release(v);
-        h.session.vm.setGlobal(sym_id, v) catch |err| return errorToStatus(err);
-        if (managed.deleter) |del| del(managed);
-        return 0;
+        const v = readScalarBytes(&h.session.heap, kdt, @ptrFromInt(base_addr), false) catch |err| return errorToStatus(err);
+        const set_rc = setGlobalValue(h, name_ptr, name_len, v);
+        if (set_rc == 0) if (managed.deleter) |del| del(managed);
+        return set_rc;
     }
 
     const shape_opt: ?[]const usize = if (ndim >= 2) dims_buf[0..ndim] else null;
     const arr = h.session.heap.allocDense(kdt, total, shape_opt) catch |err| return errorToStatus(err);
-    errdefer h.session.heap.releaseHeader(&arr.header);
 
     if (total > 0) {
         if (comptime kiwi.heap.is_cuda_host) {
@@ -892,57 +912,39 @@ pub export fn kiwi_import_dlpack(
         }
         if (is_host_ptr) {
             const src_bytes: [*]const u8 = @ptrFromInt(base_addr);
-            if (kdt == .bit) {
-                const dst = arr.payloadMut(.bit);
-                @memset(dst, 0);
-                if (is_compact) {
-                    for (src_bytes[0..total], 0..) |b, i| {
-                        if (b != 0) dst[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
-                    }
+            const eb: usize = if (kdt == .bit) 1 else kdt.elemBytes();
+            const dst_bytes = arr.rawBytes() + kiwi.heap.dense_payload_offset;
+            if (kdt == .bit) @memset(arr.payloadMut(.bit), 0);
+            if (is_compact) {
+                if (kdt == .bit) {
+                    kiwi.safetensors.unpackBoolBytes(src_bytes[0..total], arr.payloadMut(.bit));
                 } else {
-                    const st = t.strides.?;
-                    var coord: [8]usize = @splat(0);
-                    for (0..total) |i| {
-                        var off: usize = 0;
-                        for (0..ndim) |ax| off += coord[ax] * @as(usize, @intCast(st[ax]));
-                        if (src_bytes[off] != 0) dst[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
-                        var ax = ndim;
-                        while (ax > 0) {
-                            ax -= 1;
-                            coord[ax] += 1;
-                            if (coord[ax] < dims_buf[ax]) break;
-                            coord[ax] = 0;
-                        }
-                    }
+                    @memcpy(dst_bytes[0 .. total * eb], src_bytes[0 .. total * eb]);
                 }
             } else {
-                const eb = kdt.elemBytes();
-                const dst_bytes = arr.rawBytes() + kiwi.heap.dense_payload_offset;
-                if (is_compact) {
-                    @memcpy(dst_bytes[0 .. total * eb], src_bytes[0 .. total * eb]);
-                } else {
-                    const st = t.strides.?;
-                    var coord: [8]usize = @splat(0);
-                    for (0..total) |i| {
-                        var elem_off: usize = 0;
-                        for (0..ndim) |ax| elem_off += coord[ax] * @as(usize, @intCast(st[ax]));
+                const st = t.strides.?;
+                var coord: [8]usize = @splat(0);
+                for (0..total) |i| {
+                    var elem_off: usize = 0;
+                    for (0..ndim) |ax| elem_off += coord[ax] * @as(usize, @intCast(st[ax]));
+                    if (kdt == .bit) {
+                        if (src_bytes[elem_off] != 0) arr.payloadMut(.bit)[i >> 6] |= (@as(u64, 1) << @intCast(i & 63));
+                    } else {
                         @memcpy(dst_bytes[i * eb .. (i + 1) * eb], src_bytes[elem_off * eb .. (elem_off + 1) * eb]);
-                        var ax = ndim;
-                        while (ax > 0) {
-                            ax -= 1;
-                            coord[ax] += 1;
-                            if (coord[ax] < dims_buf[ax]) break;
-                            coord[ax] = 0;
-                        }
+                    }
+                    var ax = ndim;
+                    while (ax > 0) {
+                        ax -= 1;
+                        coord[ax] += 1;
+                        if (coord[ax] < dims_buf[ax]) break;
+                        coord[ax] = 0;
                     }
                 }
             }
         }
     }
 
-    const val = kiwi.Value.obj(&arr.header);
-    defer h.session.heap.release(val);
-    h.session.vm.setGlobal(sym_id, val) catch |err| return errorToStatus(err);
-    if (managed.deleter) |del| del(managed);
-    return 0;
+    const set_rc = setGlobalValue(h, name_ptr, name_len, kiwi.Value.obj(&arr.header));
+    if (set_rc == 0) if (managed.deleter) |del| del(managed);
+    return set_rc;
 }

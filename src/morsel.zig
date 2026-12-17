@@ -308,13 +308,40 @@ pub const MorselPool = if (supported) struct {
     ) usize {
         const Ctx = @TypeOf(ctx);
         const Adapter = struct {
-            fn call(raw: *anyopaque, worker_idx: usize, range: Range) void {
+            noinline fn call(raw: *anyopaque, worker_idx: usize, range: Range) void {
                 const ptr: *Ctx = @ptrCast(@alignCast(raw));
                 kernel(ptr.*, worker_idx, range);
             }
         };
         var ctx_copy = ctx;
         return self.runErased(len, grain_in, max_job_workers, @ptrCast(&ctx_copy), Adapter.call);
+    }
+
+    pub inline fn runOrSerial(
+        pool_opt: ?*MorselPool,
+        min_len: usize,
+        len: usize,
+        grain_in: usize,
+        max_job_workers: usize,
+        ctx: anytype,
+        comptime kernel: fn (@TypeOf(ctx), usize, Range) void,
+    ) usize {
+        if (len == 0) return 0;
+        const Ctx = @TypeOf(ctx);
+        const Adapter = struct {
+            noinline fn call(raw: *anyopaque, worker_idx: usize, range: Range) void {
+                const ptr: *Ctx = @ptrCast(@alignCast(raw));
+                kernel(ptr.*, worker_idx, range);
+            }
+        };
+        var ctx_copy = ctx;
+        if (pool_opt) |p| {
+            if (len >= min_len) {
+                return p.runErased(len, grain_in, max_job_workers, @ptrCast(&ctx_copy), Adapter.call);
+            }
+        }
+        Adapter.call(@ptrCast(&ctx_copy), 0, .{ .start = 0, .end = len });
+        return 1;
     }
 
     fn stealLoop(self: *MorselPool, worker_idx: usize) void {
@@ -391,6 +418,20 @@ pub const MorselPool = if (supported) struct {
 
     pub fn run(
         _: *MorselPool,
+        len: usize,
+        _: usize,
+        _: usize,
+        ctx: anytype,
+        comptime kernel: fn (@TypeOf(ctx), usize, Range) void,
+    ) usize {
+        if (len == 0) return 0;
+        kernel(ctx, 0, .{ .start = 0, .end = len });
+        return 1;
+    }
+
+    pub inline fn runOrSerial(
+        _: ?*MorselPool,
+        _: usize,
         len: usize,
         _: usize,
         _: usize,

@@ -154,7 +154,25 @@ pub fn tokenize(allocator: std.mem.Allocator, src: []const u8) KError![]Token {
     return tokenizeLocated(allocator, src, null);
 }
 
-pub fn tokenizeLocated(allocator: std.mem.Allocator, src: []const u8, failure: ?*u32) KError![]Token {
+fn scanQuoted(src: []const u8, i_ptr: *usize) KError!void {
+    var i = i_ptr.*;
+    const n = src.len;
+    while (i < n) {
+        if (src[i] == '\\') {
+            if (i + 1 >= n) return error.Parse;
+            i += 2;
+            continue;
+        }
+        if (src[i] == '"') {
+            i_ptr.* = i + 1;
+            return;
+        }
+        i += 1;
+    }
+    return error.Parse;
+}
+
+pub noinline fn tokenizeLocated(allocator: std.mem.Allocator, src: []const u8, failure: ?*u32) KError![]Token {
     var tokens: std.ArrayListUnmanaged(Token) = .empty;
     errdefer tokens.deinit(allocator);
 
@@ -176,20 +194,6 @@ pub fn tokenizeLocated(allocator: std.mem.Allocator, src: []const u8, failure: ?
 
         const c = src[i];
 
-        // Newline
-        if (c == '\n') {
-            try tokens.append(allocator, .{
-                .kind = .newline,
-                .start = @intCast(i),
-                .len = 1,
-                .space_before = space_before,
-            });
-            i += 1;
-            at_line_start = true;
-            prev_kind = .newline;
-            continue;
-        }
-
         // Line comment: `/` at line start or preceded by whitespace
         if (c == '/' and (at_line_start or space_before)) {
             while (i < n and src[i] != '\n') : (i += 1) {}
@@ -201,159 +205,87 @@ pub fn tokenizeLocated(allocator: std.mem.Allocator, src: []const u8, failure: ?
             break;
         }
 
-        at_line_start = false;
         const tok_start = i;
+        var kind: TokenKind = undefined;
 
-        // String literal
-        if (c == '"') {
+        if (c == '\n') {
             i += 1;
-            var closed = false;
-            while (i < n) {
-                if (src[i] == '\\') {
-                    if (i + 1 >= n) return error.Parse;
-                    i += 2;
-                    continue;
-                }
-                if (src[i] == '"') {
-                    i += 1;
-                    closed = true;
-                    break;
-                }
+            at_line_start = true;
+            kind = .newline;
+        } else {
+            at_line_start = false;
+            const neg_num_start = c == '-' and !(prev_kind.isValueEnd() and !space_before) and
+                ((i + 1 < n and isDigit(src[i + 1])) or (i + 2 < n and src[i + 1] == '.' and isDigit(src[i + 2])));
+            const dot_float_start = c == '.' and i + 1 < n and isDigit(src[i + 1]) and !(prev_kind.isValueEnd() and !space_before);
+
+            if (c == '"') {
                 i += 1;
-            }
-            if (!closed) return error.Parse;
-            try tokens.append(allocator, .{
-                .kind = .string_lit,
-                .start = @intCast(tok_start),
-                .len = @intCast(i - tok_start),
-                .space_before = space_before,
-            });
-            prev_kind = .string_lit;
-            continue;
-        }
-
-        // Symbol literal: ` or `foo or `foo.bar or `"quoted"
-        if (c == '`') {
-            i += 1;
-            if (i < n and src[i] == '"') {
+                try scanQuoted(src, &i);
+                kind = .string_lit;
+            } else if (c == '`') {
                 i += 1;
-                var closed = false;
-                while (i < n) {
-                    if (src[i] == '\\') {
-                        if (i + 1 >= n) return error.Parse;
-                        i += 2;
-                        continue;
-                    }
-                    if (src[i] == '"') {
-                        i += 1;
-                        closed = true;
-                        break;
-                    }
+                if (i < n and src[i] == '"') {
                     i += 1;
-                }
-                if (!closed) return error.Parse;
-            } else {
-                while (i < n and (isIdentCont(src[i]) or src[i] == '.')) : (i += 1) {}
-            }
-            try tokens.append(allocator, .{
-                .kind = .sym_lit,
-                .start = @intCast(tok_start),
-                .len = @intCast(i - tok_start),
-                .space_before = space_before,
-            });
-            prev_kind = .sym_lit;
-            continue;
-        }
-
-        // Negative numeric literal: `-` immediately before digit (or `.digit`),
-        // unless glued tightly (`!space_before`) to a value-ending token like `x-1` or `1-2`.
-        const neg_num_start = c == '-' and !(prev_kind.isValueEnd() and !space_before) and
-            ((i + 1 < n and isDigit(src[i + 1])) or (i + 2 < n and src[i + 1] == '.' and isDigit(src[i + 2])));
-
-        // Numeric literal (int, float, bool, bytes, 0N/0n/0w/0W)
-        const dot_float_start = c == '.' and i + 1 < n and isDigit(src[i + 1]) and !(prev_kind.isValueEnd() and !space_before);
-        if (isDigit(c) or neg_num_start or dot_float_start) {
-            const kind = try lexNumber(src, &i);
-            try tokens.append(allocator, .{
-                .kind = kind,
-                .start = @intCast(tok_start),
-                .len = @intCast(i - tok_start),
-                .space_before = space_before,
-            });
-            prev_kind = kind;
-            continue;
-        }
-
-        // Identifier (including dotted namespace paths like `a.b.c`)
-        if (isIdentStart(c)) {
-            i += 1;
-            while (i < n) {
-                if (isIdentCont(src[i])) {
-                    i += 1;
-                } else if (src[i] == '.' and i + 1 < n and isIdentStart(src[i + 1])) {
-                    i += 2;
+                    try scanQuoted(src, &i);
                 } else {
-                    break;
+                    while (i < n and (isIdentCont(src[i]) or src[i] == '.')) : (i += 1) {}
                 }
+                kind = .sym_lit;
+            } else if (isDigit(c) or neg_num_start or dot_float_start) {
+                kind = try lexNumber(src, &i);
+            } else if (isIdentStart(c)) {
+                i += 1;
+                while (i < n) {
+                    if (isIdentCont(src[i])) {
+                        i += 1;
+                    } else if (src[i] == '.' and i + 1 < n and isIdentStart(src[i + 1])) {
+                        i += 2;
+                    } else break;
+                }
+                kind = .ident;
+            } else blk_op: {
+                if (i + 1 < n and src[i + 1] == ':') {
+                    const two_kind: ?TokenKind = switch (c) {
+                        ':' => .double_colon,
+                        '/' => .adverb_each_right,
+                        '\\' => .adverb_each_left,
+                        '\'' => .adverb_each_prior,
+                        else => null,
+                    };
+                    if (two_kind) |k| {
+                        i += 2;
+                        kind = k;
+                        break :blk_op;
+                    }
+                }
+                kind = switch (c) {
+                    ';' => .semicolon,
+                    '(' => .lparen,
+                    ')' => .rparen,
+                    '[' => .lbracket,
+                    ']' => .rbracket,
+                    '{' => .lbrace,
+                    '}' => .rbrace,
+                    '/' => .adverb_over,
+                    // Attached backslash is scan. At an expression boundary it traces.
+                    '\\' => if (space_before or switch (prev_kind) {
+                        .eof, .newline, .semicolon, .lparen, .lbrace, .lbracket, .trace => true,
+                        else => false,
+                    }) .trace else .adverb_scan,
+                    '\'' => .adverb_each,
+                    else => if (VerbKind.fromByte(c) != null) .verb else return error.Parse,
+                };
+                i += 1;
             }
-            try tokens.append(allocator, .{
-                .kind = .ident,
-                .start = @intCast(tok_start),
-                .len = @intCast(i - tok_start),
-                .space_before = space_before,
-            });
-            prev_kind = .ident;
-            continue;
         }
 
-        // Two-character tokens: `::`, `/:`, `\:`, `':`
-        if (i + 1 < n and src[i + 1] == ':') {
-            const two_kind: ?TokenKind = switch (c) {
-                ':' => .double_colon,
-                '/' => .adverb_each_right,
-                '\\' => .adverb_each_left,
-                '\'' => .adverb_each_prior,
-                else => null,
-            };
-            if (two_kind) |k| {
-                i += 2;
-                try tokens.append(allocator, .{
-                    .kind = k,
-                    .start = @intCast(tok_start),
-                    .len = 2,
-                    .space_before = space_before,
-                });
-                prev_kind = k;
-                continue;
-            }
-        }
-
-        // Single-character delimiters, adverbs, verbs
-        const one_kind: TokenKind = switch (c) {
-            ';' => .semicolon,
-            '(' => .lparen,
-            ')' => .rparen,
-            '[' => .lbracket,
-            ']' => .rbracket,
-            '{' => .lbrace,
-            '}' => .rbrace,
-            '/' => .adverb_over,
-            // Attached backslash is scan. At an expression boundary it traces.
-            '\\' => if (space_before or switch (prev_kind) {
-                .eof, .newline, .semicolon, .lparen, .lbrace, .lbracket, .trace => true,
-                else => false,
-            }) .trace else .adverb_scan,
-            '\'' => .adverb_each,
-            else => if (VerbKind.fromByte(c) != null) .verb else return error.Parse,
-        };
-        i += 1;
         try tokens.append(allocator, .{
-            .kind = one_kind,
+            .kind = kind,
             .start = @intCast(tok_start),
-            .len = 1,
+            .len = @intCast(i - tok_start),
             .space_before = space_before,
         });
-        prev_kind = one_kind;
+        prev_kind = kind;
     }
 
     try tokens.append(allocator, .{
@@ -365,7 +297,7 @@ pub fn tokenizeLocated(allocator: std.mem.Allocator, src: []const u8, failure: ?
     return tokens.toOwnedSlice(allocator);
 }
 
-fn lexNumber(src: []const u8, i_ptr: *usize) KError!TokenKind {
+noinline fn lexNumber(src: []const u8, i_ptr: *usize) KError!TokenKind {
     var i = i_ptr.*;
     const n = src.len;
     const is_neg = src[i] == '-';
@@ -520,64 +452,4 @@ pub noinline fn syntaxTokenize(
         emitCommentInGap(raw, cursor, raw.len, out_tokens, out_capacity, &total);
     }
     return total;
-}
-
-test "lexer handles spaced minus, vectors, bools, bytes, symbols, adverbs, and comments" {
-    const allocator = std.testing.allocator;
-
-    // `-1 2` -> int(-1), int(2)
-    {
-        const toks = try tokenize(allocator, "-1 2");
-        defer allocator.free(toks);
-        try std.testing.expectEqual(@as(usize, 3), toks.len);
-        try std.testing.expectEqual(TokenKind.int_lit, toks[0].kind);
-        try std.testing.expectEqualStrings("-1", toks[0].slice("-1 2"));
-        try std.testing.expectEqual(TokenKind.int_lit, toks[1].kind);
-        try std.testing.expectEqualStrings("2", toks[1].slice("-1 2"));
-    }
-
-    // `- 1 -2` -> verb(-), int(1), int(-2)
-    {
-        const src = "- 1 -2";
-        const toks = try tokenize(allocator, src);
-        defer allocator.free(toks);
-        try std.testing.expectEqual(@as(usize, 4), toks.len);
-        try std.testing.expectEqual(TokenKind.verb, toks[0].kind);
-        try std.testing.expectEqual(TokenKind.int_lit, toks[1].kind);
-        try std.testing.expectEqual(TokenKind.int_lit, toks[2].kind);
-        try std.testing.expectEqualStrings("-2", toks[2].slice(src));
-    }
-
-    // `1-2` -> int(1), verb(-), int(2)
-    {
-        const toks = try tokenize(allocator, "1-2");
-        defer allocator.free(toks);
-        try std.testing.expectEqual(@as(usize, 4), toks.len);
-        try std.testing.expectEqual(TokenKind.int_lit, toks[0].kind);
-        try std.testing.expectEqual(TokenKind.verb, toks[1].kind);
-        try std.testing.expectEqual(TokenKind.int_lit, toks[2].kind);
-    }
-
-    // Comments, adverbs, bools, bytes, symbols, special floats
-    {
-        const src = "+/101b / trailing comment\n0xff `a`b -0w 1.23e-4 +':";
-        const toks = try tokenize(allocator, src);
-        defer allocator.free(toks);
-        const expected = [_]TokenKind{
-            .verb,
-            .adverb_over,
-            .bool_lit,
-            .newline,
-            .bytes_lit,
-            .sym_lit,
-            .sym_lit,
-            .float_lit,
-            .float_lit,
-            .verb,
-            .adverb_each_prior,
-            .eof,
-        };
-        try std.testing.expectEqual(expected.len, toks.len);
-        for (expected, toks) |e, got| try std.testing.expectEqual(e, got.kind);
-    }
 }

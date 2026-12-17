@@ -25,7 +25,18 @@ with kiwi.Session(memory_limit_bytes=96 * 1024**2) as k:
 ```
 
 The optional positive byte limit covers live session allocations across
-evaluations. A limited session uses serial CPU execution with pooling disabled.
+evaluations. Specifying just the limit preserves serial CPU execution.
+Pass `workers=0` for automatic CPU parallelism or `workers=1` through
+`workers=16` for an explicit cap including the caller. A limited session
+caps pool capacity at one worker per 8 MiB with a minimum of one, and
+disables the large buffer cache. Individual operations can use fewer workers.
+The `worker_count` property reports pool capacity.
+
+```python
+with kiwi.Session(workers=0, memory_limit_bytes=128 << 20) as k:
+    print(k.worker_count)
+```
+
 A library without this feature cannot open a limited session. Creation can
 raise MemoryError and evaluation can report oom. Discard the session after
 a failed request if partial assignments matter. Counters span the session

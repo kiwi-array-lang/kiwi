@@ -4,7 +4,6 @@ const heap_mod = @import("heap.zig");
 const array_mod = @import("array.zig");
 const table_mod = @import("table.zig");
 const session_mod = @import("session.zig");
-const accounting = @import("accounting_allocator.zig");
 
 const Value = value_mod.Value;
 const KError = value_mod.KError;
@@ -87,7 +86,7 @@ inline fn bitIsValid(validity_opt: ?*const anyopaque, index: usize) bool {
     return ((bytes[index >> 3] >> @intCast(index & 7)) & 1) != 0;
 }
 
-fn hasAnyNulls(array: *const ArrowArray, validity_opt: ?*const anyopaque, offset: usize, len: usize) bool {
+noinline fn hasAnyNulls(array: *const ArrowArray, validity_opt: ?*const anyopaque, offset: usize, len: usize) bool {
     if (validity_opt == null or len == 0) return false;
     if (array.null_count == 0) return false;
     if (array.null_count > 0) return true;
@@ -98,14 +97,14 @@ fn hasAnyNulls(array: *const ArrowArray, validity_opt: ?*const anyopaque, offset
     return false;
 }
 
-const Utf8ViewItem = extern struct {
+pub const Utf8ViewItem = extern struct {
     len: u32,
     prefix: [4]u8,
     buf_idx: u32,
     offset: u32,
 };
 
-fn readUtf8Slice(
+noinline fn readUtf8Slice(
     fmt: []const u8,
     array: *const ArrowArray,
     offset: usize,
@@ -150,7 +149,7 @@ fn readUtf8Slice(
     return error.Unsupported;
 }
 
-fn readIntScalar(fmt: []const u8, data_ptr: *const anyopaque, pos: usize) KError!i64 {
+noinline fn readIntScalar(fmt: []const u8, data_ptr: *const anyopaque, pos: usize) KError!i64 {
     return if (std.mem.eql(u8, fmt, "c"))
         @as([*]const i8, @ptrCast(data_ptr))[pos]
     else if (std.mem.eql(u8, fmt, "C"))
@@ -171,13 +170,124 @@ fn readIntScalar(fmt: []const u8, data_ptr: *const anyopaque, pos: usize) KError
         error.Unsupported;
 }
 
-fn readIntIndex(fmt: []const u8, data_ptr: *const anyopaque, pos: usize) KError!usize {
+pub noinline fn readIntIndex(fmt: []const u8, data_ptr: *const anyopaque, pos: usize) KError!usize {
     const v = try @call(.never_inline, readIntScalar, .{ fmt, data_ptr, pos });
     if (v < 0) return error.Domain;
     return @intCast(v);
 }
 
-fn importIntGeneric(
+pub noinline fn countColNulls(dense: *const DenseHeader, nrows_n: usize) usize {
+    var nc: usize = 0;
+    switch (dense.header.dtype) {
+        .i64 => {
+            for (dense.payloadConst(.i64)[0..nrows_n]) |v| {
+                if (v == value_mod.int_null) nc += 1;
+            }
+        },
+        .f16 => {
+            for (dense.payloadConst(.f16)[0..nrows_n]) |v| {
+                if (std.math.isNan(v)) nc += 1;
+            }
+        },
+        .f32 => {
+            for (dense.payloadConst(.f32)[0..nrows_n]) |v| {
+                if (std.math.isNan(v)) nc += 1;
+            }
+        },
+        .f64 => {
+            for (dense.payloadConst(.f64)[0..nrows_n]) |v| {
+                if (std.math.isNan(v)) nc += 1;
+            }
+        },
+        else => {},
+    }
+    return nc;
+}
+
+pub noinline fn fillValidityBitmap(dense: *const DenseHeader, nrows_n: usize, vslice: []u8) void {
+    @branchHint(.cold);
+    @memset(vslice, 0);
+    const dt = dense.header.dtype;
+    for (0..nrows_n) |i| {
+        const is_n = switch (dt) {
+            .i64 => dense.payloadConst(.i64)[i] == value_mod.int_null,
+            .f16 => std.math.isNan(dense.payloadConst(.f16)[i]),
+            .f32 => std.math.isNan(dense.payloadConst(.f32)[i]),
+            .f64 => std.math.isNan(dense.payloadConst(.f64)[i]),
+            else => false,
+        };
+        if (!is_n) vslice[i >> 3] |= (@as(u8, 1) << @intCast(i & 7));
+    }
+}
+
+pub noinline fn importUtf8OrNull(
+    heap: *Heap,
+    fmt: []const u8,
+    array: *const ArrowArray,
+    offset: usize,
+    len: usize,
+) KError!Value {
+    if (std.mem.eql(u8, fmt, "n")) {
+        const out = try array_mod.initDense(heap, .i64, len);
+        @memset(@as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.i64), value_mod.int_null);
+        return out;
+    }
+    if (len == 0) {
+        const empty_sa = try heap.allocStringArray(0, 0);
+        return Value.obj(&empty_sa.header);
+    }
+    const validity = if (array.n_buffers >= 1 and array.buffers != null) array.buffers.?[0] else null;
+    const any_nulls = hasAnyNulls(array, validity, offset, len);
+
+    if (!any_nulls and (std.mem.eql(u8, fmt, "u") or std.mem.eql(u8, fmt, "z"))) {
+        if (array.n_buffers < 3 or array.buffers == null) return error.Domain;
+        const offs: [*]const i32 = @ptrCast(@alignCast(array.buffers.?[1] orelse return error.Domain));
+        const base_off = offs[offset];
+        const end_off = offs[offset + len];
+        if (base_off >= 0 and end_off >= base_off) {
+            const total_bytes: usize = @intCast(end_off - base_off);
+            const sa = try heap.allocStringArray(len, total_bytes);
+            errdefer heap.releaseHeader(&sa.header);
+            var prev = base_off;
+            for (0..len + 1) |i| {
+                const cur = offs[offset + i];
+                if (cur < prev) return error.Domain;
+                prev = cur;
+                sa.offsets[i] = @intCast(cur - base_off);
+            }
+            if (total_bytes > 0) {
+                const data: [*]const u8 = @ptrCast(array.buffers.?[2] orelse return error.Domain);
+                @memcpy(sa.bytes, data[@intCast(base_off)..@intCast(end_off)]);
+            }
+            return Value.obj(&sa.header);
+        }
+    }
+
+    var total_bytes: usize = 0;
+    for (0..len) |i| {
+        if (!any_nulls or bitIsValid(validity, offset + i)) {
+            const s = try readUtf8Slice(fmt, array, offset, i);
+            total_bytes = std.math.add(usize, total_bytes, s.len) catch return error.OutOfMemory;
+        }
+    }
+    const sa = try heap.allocStringArray(len, total_bytes);
+    errdefer heap.releaseHeader(&sa.header);
+    var bpos: usize = 0;
+    sa.offsets[0] = 0;
+    for (0..len) |i| {
+        if (!any_nulls or bitIsValid(validity, offset + i)) {
+            const s = try readUtf8Slice(fmt, array, offset, i);
+            if (s.len > 0) {
+                @memcpy(sa.bytes[bpos .. bpos + s.len], s);
+                bpos += s.len;
+            }
+        }
+        sa.offsets[i + 1] = @intCast(bpos);
+    }
+    return Value.obj(&sa.header);
+}
+
+noinline fn importIntGeneric(
     heap: *Heap,
     fmt: []const u8,
     validity: ?*const anyopaque,
@@ -228,7 +338,7 @@ fn importIntGeneric(
     return out;
 }
 
-fn importFloatGeneric(
+noinline fn importFloatGeneric(
     heap: *Heap,
     dt: DType,
     validity: ?*const anyopaque,
@@ -260,7 +370,7 @@ fn importFloatGeneric(
 
 /// Imports an `ArrowSchema` + `ArrowArray` into a Kiwi `Value` (vector or `TableObj`).
 /// Does NOT call `release` on the input structs (caller retains ownership per C ABI convention).
-pub fn importArray(session: *Session, schema: *const ArrowSchema, array: *const ArrowArray) KError!Value {
+pub noinline fn importArray(session: *Session, schema: *const ArrowSchema, array: *const ArrowArray) KError!Value {
     @branchHint(.cold);
     const heap = &session.heap;
     const fmt_z = schema.format orelse return error.Domain;
@@ -344,72 +454,12 @@ pub fn importArray(session: *Session, schema: *const ArrowSchema, array: *const 
         return out;
     }
 
-    // 3. Null type (`n`)
-    if (std.mem.eql(u8, fmt, "n")) {
-        const out = try array_mod.initDense(heap, .i64, len);
-        @memset(@as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.i64), value_mod.int_null);
-        return out;
-    }
-
-    // 4. Variable-length strings / binary (`u`, `U`, `vu`, `z`, `Z`, `vz`) -> Arrow-layout `StringArray`
-    if (std.mem.eql(u8, fmt, "u") or std.mem.eql(u8, fmt, "U") or std.mem.eql(u8, fmt, "vu") or
+    // 3. Null type (`n`) & 4. Variable-length strings / binary (`u`, `U`, `vu`, `z`, `Z`, `vz`)
+    if (std.mem.eql(u8, fmt, "n") or
+        std.mem.eql(u8, fmt, "u") or std.mem.eql(u8, fmt, "U") or std.mem.eql(u8, fmt, "vu") or
         std.mem.eql(u8, fmt, "z") or std.mem.eql(u8, fmt, "Z") or std.mem.eql(u8, fmt, "vz"))
     {
-        if (len == 0) {
-            const empty_sa = try heap.allocStringArray(0, 0);
-            return Value.obj(&empty_sa.header);
-        }
-        const validity = if (array.n_buffers >= 1 and array.buffers != null) array.buffers.?[0] else null;
-        const any_nulls = hasAnyNulls(array, validity, offset, len);
-
-        // Fast 2-memcpy path for standard 32-bit-offset Arrow UTF-8 / binary (`u` / `z`) with zero nulls
-        if (!any_nulls and (std.mem.eql(u8, fmt, "u") or std.mem.eql(u8, fmt, "z"))) {
-            if (array.n_buffers < 3 or array.buffers == null) return error.Domain;
-            const offs: [*]const i32 = @ptrCast(@alignCast(array.buffers.?[1] orelse return error.Domain));
-            const base_off = offs[offset];
-            const end_off = offs[offset + len];
-            if (base_off >= 0 and end_off >= base_off) {
-                const total_bytes: usize = @intCast(end_off - base_off);
-                const sa = try heap.allocStringArray(len, total_bytes);
-                errdefer heap.releaseHeader(&sa.header);
-                var prev = base_off;
-                for (0..len + 1) |i| {
-                    const cur = offs[offset + i];
-                    if (cur < prev) return error.Domain;
-                    prev = cur;
-                    sa.offsets[i] = @intCast(cur - base_off);
-                }
-                if (total_bytes > 0) {
-                    const data: [*]const u8 = @ptrCast(array.buffers.?[2] orelse return error.Domain);
-                    @memcpy(sa.bytes, data[@intCast(base_off)..@intCast(end_off)]);
-                }
-                return Value.obj(&sa.header);
-            }
-        }
-
-        // General 2-pass path (`U`, `vu`, `Z`, `vz`, or nullable strings) -> single `StringArray`
-        var total_bytes: usize = 0;
-        for (0..len) |i| {
-            if (!any_nulls or bitIsValid(validity, offset + i)) {
-                const s = try readUtf8Slice(fmt, array, offset, i);
-                total_bytes = std.math.add(usize, total_bytes, s.len) catch return error.OutOfMemory;
-            }
-        }
-        const sa = try heap.allocStringArray(len, total_bytes);
-        errdefer heap.releaseHeader(&sa.header);
-        var bpos: usize = 0;
-        sa.offsets[0] = 0;
-        for (0..len) |i| {
-            if (!any_nulls or bitIsValid(validity, offset + i)) {
-                const s = try readUtf8Slice(fmt, array, offset, i);
-                if (s.len > 0) {
-                    @memcpy(sa.bytes[bpos .. bpos + s.len], s);
-                    bpos += s.len;
-                }
-            }
-            sa.offsets[i + 1] = @intCast(bpos);
-        }
-        return Value.obj(&sa.header);
+        return importUtf8OrNull(heap, fmt, array, offset, len);
     }
 
     // 5. Fixed-width primitives (2 buffers: [validity, data])
@@ -499,7 +549,7 @@ pub fn importArray(session: *Session, schema: *const ArrowSchema, array: *const 
     return error.Unsupported;
 }
 
-fn concatValues(heap: *Heap, items: []const Value) KError!Value {
+noinline fn concatValues(heap: *Heap, items: []const Value) KError!Value {
     if (items.len == 0) return array_mod.initDense(heap, .val, 0);
     if (items.len == 1) return heap.retain(items[0]);
 
@@ -540,7 +590,7 @@ fn concatValues(heap: *Heap, items: []const Value) KError!Value {
     return acc;
 }
 
-fn concatTwoArrays(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
+noinline fn concatTwoArrays(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
     if (!table_mod.isArray(lhs) or !table_mod.isArray(rhs)) return error.Type;
     const lh = lhs.asObj();
     const rh = rhs.asObj();
@@ -582,7 +632,7 @@ fn concatTwoArrays(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
 
 /// Consumes an `ArrowArrayStream` (e.g. DuckDB query result or Polars/PyArrow Table) into one Kiwi `Value`.
 /// Releases the stream before returning per Arrow C Stream Interface ownership semantics.
-pub fn importStream(session: *Session, stream: *ArrowArrayStream) KError!Value {
+pub noinline fn importStream(session: *Session, stream: *ArrowArrayStream) KError!Value {
     defer releaseStream(stream);
     const get_schema = stream.get_schema orelse return error.Domain;
     const get_next = stream.get_next orelse return error.Domain;
@@ -718,7 +768,7 @@ fn retainOwner(owner: OwnerHooks) void {
     }
 }
 
-fn initExportSchema(
+noinline fn initExportSchema(
     owner: OwnerHooks,
     alloc: std.mem.Allocator,
     fmt: [*:0]const u8,
@@ -747,20 +797,12 @@ fn initExportSchema(
     return priv;
 }
 
-fn exportUtf8List(
-    alloc: std.mem.Allocator,
-    heap: *Heap,
-    owner: OwnerHooks,
-    dense_val: *const DenseHeader,
-    name_opt: ?[]const u8,
-    out_schema: *ArrowSchema,
-    out_array: *ArrowArray,
-) KError!void {
-    @branchHint(.cold);
-    const slots = dense_val.payloadConst(.val);
-    const len = slots.len;
+pub const PackedUtf8 = struct {
+    offs: []i32,
+    data: []u8,
+};
 
-    // Verify all items are u8 strings, scalar chars (1-char K strings like "a"), or nil
+pub noinline fn packUtf8List(alloc: std.mem.Allocator, heap: *Heap, slots: []const Value) KError!PackedUtf8 {
     var total_bytes: usize = 0;
     for (slots) |v| {
         if (v.isNil()) continue;
@@ -772,77 +814,58 @@ fn exportUtf8List(
         total_bytes += array_mod.arrayLen(v.asObj());
     }
     if (total_bytes > std.math.maxInt(i32)) return error.OutOfMemory;
-
-    _ = try initExportSchema(owner, alloc, "u", name_opt, out_schema);
-    errdefer releaseSchema(out_schema);
-
-    const priv = alloc.create(ExportArrayPriv) catch return error.OutOfMemory;
-    priv.* = .{ .allocator = alloc, .heap = heap, .owner = owner };
-    retainOwner(owner);
-    errdefer {
-        if (priv.owned_offsets.len > 0) alloc.free(priv.owned_offsets);
-        if (priv.owned_data.len > 0) alloc.free(priv.owned_data);
-        alloc.destroy(priv);
-        if (owner.ctx) |ctx| if (owner.release) |rel| rel(ctx);
-    }
-
-    priv.owned_offsets = alloc.alloc(i32, len + 1) catch return error.OutOfMemory;
-    priv.owned_data = alloc.alloc(u8, @max(total_bytes, 1)) catch return error.OutOfMemory;
+    const offs = alloc.alloc(i32, slots.len + 1) catch return error.OutOfMemory;
+    errdefer alloc.free(offs);
+    const data = alloc.alloc(u8, @max(total_bytes, 1)) catch return error.OutOfMemory;
+    errdefer alloc.free(data);
 
     var cur: usize = 0;
-    priv.owned_offsets[0] = 0;
+    offs[0] = 0;
     for (slots, 0..) |v, i| {
         if (v.isChar()) {
-            priv.owned_data[cur] = v.asChar();
+            data[cur] = v.asChar();
             cur += 1;
         } else if (!v.isNil()) {
             const sd = try array_mod.ensureDense(heap, @constCast(v.asObj()));
             defer heap.releaseHeader(&sd.header);
             const bytes = sd.payloadConst(.u8);
             if (bytes.len > 0) {
-                @memcpy(priv.owned_data[cur .. cur + bytes.len], bytes);
+                @memcpy(data[cur .. cur + bytes.len], bytes);
                 cur += bytes.len;
             }
         }
-        priv.owned_offsets[i + 1] = @intCast(cur);
+        offs[i + 1] = @intCast(cur);
     }
-
-    priv.buffers = .{ null, priv.owned_offsets.ptr, priv.owned_data.ptr };
-    out_array.* = .{
-        .length = @intCast(len),
-        .null_count = 0,
-        .offset = 0,
-        .n_buffers = 3,
-        .n_children = 0,
-        .buffers = &priv.buffers,
-        .release = releaseExportArray,
-        .private_data = priv,
-    };
+    return .{ .offs = offs, .data = data };
 }
 
-fn exportSymDict(
+pub const CompactSymDict = struct {
+    dict_count: usize,
+    indices: []i32,
+    d_offs: []i32,
+    d_data: []u8,
+
+    pub noinline fn deinit(self: CompactSymDict, alloc: std.mem.Allocator) void {
+        alloc.free(self.indices);
+        alloc.free(self.d_offs);
+        alloc.free(self.d_data);
+    }
+};
+
+pub noinline fn buildCompactSymDict(
     alloc: std.mem.Allocator,
-    session: *Session,
-    owner: OwnerHooks,
-    dense_sym: *DenseHeader,
-    name_opt: ?[]const u8,
-    out_schema: *ArrowSchema,
-    out_array: *ArrowArray,
-) KError!void {
-    @branchHint(.cold);
-    const syms = dense_sym.payloadConst(.sym);
+    syms: []const u32,
+    names: []const []const u8,
+    compact: bool,
+) KError!CompactSymDict {
     const len = syms.len;
-    const names = session.symbols.names.items;
     var dict_count = names.len;
-    // Keep the normal Arrow export zero-copy. For the writer build a local
-    // dictionary bounded by column length even in a long-lived session.
-    const compact = owner.compact_symbols;
-    const unique = try alloc.alloc(u32, if (compact) @min(len, names.len) else 0);
+    const unique = alloc.alloc(u32, if (compact) @min(len, names.len) else 0) catch return error.OutOfMemory;
     defer alloc.free(unique);
-    const indices = try alloc.alloc(i32, if (compact) len else 0);
+    const indices = alloc.alloc(i32, if (compact) len else 0) catch return error.OutOfMemory;
     errdefer alloc.free(indices);
     if (compact) {
-        const slots = try alloc.alloc(u32, std.math.ceilPowerOfTwoAssert(usize, @max(2, unique.len * 2)));
+        const slots = alloc.alloc(u32, std.math.ceilPowerOfTwoAssert(usize, @max(2, unique.len * 2))) catch return error.OutOfMemory;
         defer alloc.free(slots);
         @memset(slots, 0);
         dict_count = 0;
@@ -857,8 +880,82 @@ fn exportSymDict(
             index.* = @intCast(slots[slot] - 1);
         }
     }
+    var total_bytes: usize = 0;
+    for (0..dict_count) |i| total_bytes += names[if (compact) unique[i] else i].len;
+    if (total_bytes > std.math.maxInt(i32)) return error.OutOfMemory;
+    const d_offs = alloc.alloc(i32, dict_count + 1) catch return error.OutOfMemory;
+    errdefer alloc.free(d_offs);
+    const d_data = alloc.alloc(u8, @max(total_bytes, 1)) catch return error.OutOfMemory;
+    var cur: usize = 0;
+    d_offs[0] = 0;
+    for (0..dict_count) |i| {
+        const nm = names[if (compact) unique[i] else i];
+        if (nm.len > 0) {
+            @memcpy(d_data[cur .. cur + nm.len], nm);
+            cur += nm.len;
+        }
+        d_offs[i + 1] = @intCast(cur);
+    }
+    return .{ .dict_count = dict_count, .indices = indices, .d_offs = d_offs, .d_data = d_data };
+}
 
-    // Schema: index type `I` (u32), dictionary type `u` (utf8)
+noinline fn exportUtf8List(
+    alloc: std.mem.Allocator,
+    heap: *Heap,
+    owner: OwnerHooks,
+    dense_val: *const DenseHeader,
+    name_opt: ?[]const u8,
+    out_schema: *ArrowSchema,
+    out_array: *ArrowArray,
+) KError!void {
+    @branchHint(.cold);
+    const slots = dense_val.payloadConst(.val);
+    const packed_utf8 = try packUtf8List(alloc, heap, slots);
+    errdefer {
+        alloc.free(packed_utf8.offs);
+        alloc.free(packed_utf8.data);
+    }
+
+    _ = try initExportSchema(owner, alloc, "u", name_opt, out_schema);
+    errdefer releaseSchema(out_schema);
+
+    const priv = alloc.create(ExportArrayPriv) catch return error.OutOfMemory;
+    priv.* = .{
+        .allocator = alloc,
+        .heap = heap,
+        .owner = owner,
+        .owned_offsets = packed_utf8.offs,
+        .owned_data = packed_utf8.data,
+    };
+    retainOwner(owner);
+    priv.buffers = .{ null, priv.owned_offsets.ptr, priv.owned_data.ptr };
+    out_array.* = .{
+        .length = @intCast(slots.len),
+        .null_count = 0,
+        .offset = 0,
+        .n_buffers = 3,
+        .n_children = 0,
+        .buffers = &priv.buffers,
+        .release = releaseExportArray,
+        .private_data = priv,
+    };
+}
+
+noinline fn exportSymDict(
+    alloc: std.mem.Allocator,
+    session: *Session,
+    owner: OwnerHooks,
+    dense_sym: *DenseHeader,
+    name_opt: ?[]const u8,
+    out_schema: *ArrowSchema,
+    out_array: *ArrowArray,
+) KError!void {
+    @branchHint(.cold);
+    const syms = dense_sym.payloadConst(.sym);
+    const compact = owner.compact_symbols;
+    var built = try buildCompactSymDict(alloc, syms, session.symbols.names.items, compact);
+    errdefer built.deinit(alloc);
+
     const s_priv = try initExportSchema(owner, alloc, "I", name_opt, out_schema);
     errdefer releaseSchema(out_schema);
 
@@ -868,82 +965,49 @@ fn exportSymDict(
     _ = try initExportSchema(owner, alloc, "u", null, ds);
     out_schema.dictionary = ds;
 
-    // Build dictionary UTF-8 ArrowArray
-    var total_bytes: usize = 0;
-    for (0..dict_count) |i| total_bytes += names[if (compact) unique[i] else i].len;
-    if (total_bytes > std.math.maxInt(i32)) return error.OutOfMemory;
-
     const priv = alloc.create(ExportArrayPriv) catch return error.OutOfMemory;
-    priv.* = .{ .allocator = alloc, .heap = &session.heap, .owner = owner };
-    retainOwner(owner);
-    errdefer {
-        if (priv.dict_array) |da| {
-            releaseArray(da);
-            alloc.destroy(da);
-        }
-        if (priv.retained_hdr) |hdr| session.heap.releaseHeader(hdr);
+    const da = alloc.create(ArrowArray) catch {
         alloc.destroy(priv);
-        if (owner.ctx) |ctx| if (owner.release) |rel| rel(ctx);
-    }
-
-    const da = alloc.create(ArrowArray) catch return error.OutOfMemory;
-    da.* = .{};
+        return error.OutOfMemory;
+    };
     const d_priv = alloc.create(ExportArrayPriv) catch {
         alloc.destroy(da);
+        alloc.destroy(priv);
         return error.OutOfMemory;
     };
-    d_priv.* = .{ .allocator = alloc, .heap = &session.heap };
-    d_priv.owned_offsets = alloc.alloc(i32, dict_count + 1) catch {
-        alloc.destroy(d_priv);
-        alloc.destroy(da);
-        return error.OutOfMemory;
+
+    d_priv.* = .{
+        .allocator = alloc,
+        .heap = &session.heap,
+        .owner = owner,
+        .owned_offsets = built.d_offs,
+        .owned_data = built.d_data,
     };
-    d_priv.owned_data = alloc.alloc(u8, @max(total_bytes, 1)) catch {
-        alloc.free(d_priv.owned_offsets);
-        alloc.destroy(d_priv);
-        alloc.destroy(da);
-        return error.OutOfMemory;
-    };
-    var cur: usize = 0;
-    d_priv.owned_offsets[0] = 0;
-    for (0..dict_count) |i| {
-        const nm = names[if (compact) unique[i] else i];
-        if (nm.len > 0) {
-            @memcpy(d_priv.owned_data[cur .. cur + nm.len], nm);
-            cur += nm.len;
-        }
-        d_priv.owned_offsets[i + 1] = @intCast(cur);
-    }
-    d_priv.owner = owner;
     retainOwner(owner);
     d_priv.buffers = .{ null, d_priv.owned_offsets.ptr, d_priv.owned_data.ptr };
     da.* = .{
-        .length = @intCast(dict_count),
-        .null_count = 0,
-        .offset = 0,
+        .length = @intCast(built.dict_count),
         .n_buffers = 3,
-        .n_children = 0,
         .buffers = &d_priv.buffers,
         .release = releaseExportArray,
         .private_data = d_priv,
     };
-    priv.dict_array = da;
 
+    priv.* = .{ .allocator = alloc, .heap = &session.heap, .owner = owner, .dict_array = da };
+    retainOwner(owner);
     if (compact) {
-        priv.owned_offsets = indices;
-        priv.buffers = .{ null, indices.ptr, null };
+        priv.owned_offsets = built.indices;
+        priv.buffers = .{ null, built.indices.ptr, null };
     } else {
+        alloc.free(built.indices);
         session.heap.retainHeader(&dense_sym.header);
         priv.retained_hdr = &dense_sym.header;
         priv.buffers = .{ null, syms.ptr, null };
     }
 
     out_array.* = .{
-        .length = @intCast(len),
-        .null_count = 0,
-        .offset = 0,
+        .length = @intCast(syms.len),
         .n_buffers = 2,
-        .n_children = 0,
         .buffers = &priv.buffers,
         .dictionary = da,
         .release = releaseExportArray,
@@ -952,7 +1016,7 @@ fn exportSymDict(
 }
 
 /// Exports any Kiwi array or `TableObj` as an `ArrowSchema` + `ArrowArray` (zero-copy for numeric/bool/sym buffers).
-pub fn exportValue(
+pub noinline fn exportValue(
     alloc: std.mem.Allocator,
     session: *Session,
     owner: OwnerHooks,
@@ -1113,34 +1177,11 @@ pub fn exportValue(
     const len = dense.len;
     dense.syncToHost();
     const payload_ptr: *const anyopaque = @ptrCast(dense.rawBytesConst() + heap_mod.dense_payload_offset);
-    var null_count: usize = 0;
-    const dt = dense.header.dtype;
-    if (dt == .i64 or dt == .f16 or dt == .f32 or dt == .f64) {
-        for (0..len) |i| {
-            const is_null = switch (dt) {
-                .i64 => dense.payloadConst(.i64)[i] == value_mod.int_null,
-                .f16 => std.math.isNan(dense.payloadConst(.f16)[i]),
-                .f32 => std.math.isNan(dense.payloadConst(.f32)[i]),
-                .f64 => std.math.isNan(dense.payloadConst(.f64)[i]),
-                else => false,
-            };
-            if (is_null) null_count += 1;
-        }
-        if (null_count > 0) {
-            const nbytes = (len + 7) / 8;
-            priv.owned_validity = alloc.alloc(u8, nbytes) catch return error.OutOfMemory;
-            @memset(priv.owned_validity, 0);
-            for (0..len) |i| {
-                const is_null = switch (dt) {
-                    .i64 => dense.payloadConst(.i64)[i] == value_mod.int_null,
-                    .f16 => std.math.isNan(dense.payloadConst(.f16)[i]),
-                    .f32 => std.math.isNan(dense.payloadConst(.f32)[i]),
-                    .f64 => std.math.isNan(dense.payloadConst(.f64)[i]),
-                    else => false,
-                };
-                if (!is_null) priv.owned_validity[i >> 3] |= (@as(u8, 1) << @intCast(i & 7));
-            }
-        }
+    const null_count = countColNulls(dense, len);
+    if (null_count > 0) {
+        const nbytes = (len + 7) / 8;
+        priv.owned_validity = alloc.alloc(u8, nbytes) catch return error.OutOfMemory;
+        fillValidityBitmap(dense, len, priv.owned_validity);
     }
 
     // Zero-copy retain!
@@ -1162,105 +1203,4 @@ pub fn exportValue(
         .release = releaseExportArray,
         .private_data = priv,
     };
-}
-
-// ---------------------------------------------------------------------------
-// Zero-Leak Unit Tests (Round-Trip Vectors, Tables, Nulls, Dates, Dicts, Utf8View)
-// ---------------------------------------------------------------------------
-
-test "Arrow C Data Interface round-trips numeric vectors, tables, symbols, strings, nulls, and dates with zero leaks" {
-    var acct = accounting.AccountingAllocator.init(std.testing.allocator);
-    {
-        const s = try Session.create(acct.allocator(), .{ .pool_budget_bytes = 0 });
-        defer s.destroy();
-
-        // 1. Export a Kiwi TableObj (symbols, floats with null, ints with null, strings) -> re-import into Kiwi
-        const tbl = try s.eval("+`sym`px`qty`tag!(`AAPL`MSFT`AAPL;10.5 0n 20.0;2 0N 3;(\"a\";\"bb\";\"ccc\"))");
-        defer s.heap.release(tbl);
-
-        var sc: ArrowSchema = .{};
-        var ar: ArrowArray = .{};
-        try exportValue(acct.allocator(), s, .{}, tbl, null, &sc, &ar);
-        defer releaseSchema(&sc);
-        defer releaseArray(&ar);
-
-        try std.testing.expectEqual(@as(i64, 3), ar.length);
-        try std.testing.expectEqual(@as(i64, 4), ar.n_children);
-        try std.testing.expectEqualStrings("+s", std.mem.span(sc.format.?));
-
-        const reimp = try importArray(s, &sc, &ar);
-        defer s.heap.release(reimp);
-        try s.vm.setGlobal(try s.symbols.intern("t2"), reimp);
-
-        const check = try s.evalRender(
-            acct.allocator(),
-            "(3=#t2)&(t2[`sym]~`AAPL`MSFT`AAPL)&(010b~^t2[`px])&(010b~^t2[`qty])&(t2[`tag][2]~\"ccc\")&(81.0=+/0^t2[`px]*0^t2[`qty])",
-        );
-        defer acct.allocator().free(check);
-        try std.testing.expectEqualStrings("1b", check);
-
-        // 2. Import Arrow date32 (`tdD`) -> K2000 date offset (-10957)
-        const unix_days = [_]i32{ 10957, 10958, 10956 }; // 2000-01-01, 2000-01-02, 1999-12-31
-        var d_bufs = [_]?*const anyopaque{ null, @ptrCast(&unix_days) };
-        const d_schema = ArrowSchema{ .format = "tdD", .name = "dt" };
-        const d_arr = ArrowArray{ .length = 3, .null_count = 0, .n_buffers = 2, .buffers = &d_bufs };
-        const d_val = try importArray(s, &d_schema, &d_arr);
-        defer s.heap.release(d_val);
-        try s.vm.setGlobal(try s.symbols.intern("dts"), d_val);
-        const d_check = try s.evalRender(acct.allocator(), "dts~(date[2000;1;1];date[2000;1;2];date[1999;12;31])");
-        defer acct.allocator().free(d_check);
-        try std.testing.expectEqualStrings("1b", d_check);
-
-        // 3. Import Arrow utf8_view (`vu`: inline <=12B and out-of-line >12B)
-        const long_str = "hello_from_polars_utf8_view";
-        const v0: Utf8ViewItem = .{ .len = 4, .prefix = .{ 'k', 'i', 'w', 'i' }, .buf_idx = 0, .offset = 0 };
-        const v1: Utf8ViewItem = .{
-            .len = long_str.len,
-            .prefix = .{ 'h', 'e', 'l', 'l' },
-            .buf_idx = 0,
-            .offset = 0,
-        };
-        const views = [_]Utf8ViewItem{ v0, v1 };
-        var vu_bufs = [_]?*const anyopaque{ null, @ptrCast(&views), @ptrCast(long_str.ptr) };
-        const vu_schema = ArrowSchema{ .format = "vu", .name = "s" };
-        const vu_arr = ArrowArray{ .length = 2, .null_count = 0, .n_buffers = 3, .buffers = &vu_bufs };
-        const vu_val = try importArray(s, &vu_schema, &vu_arr);
-        defer s.heap.release(vu_val);
-        try s.vm.setGlobal(try s.symbols.intern("vs"), vu_val);
-        const vu_check = try s.evalRender(acct.allocator(), "(vs[0]~\"kiwi\")&(vs[1]~\"hello_from_polars_utf8_view\")");
-        defer acct.allocator().free(vu_check);
-        try std.testing.expectEqualStrings("1b", vu_check);
-    }
-    try acct.expectZeroLeaks();
-}
-
-fn exportOom(alloc: std.mem.Allocator, session: *Session, table: Value) !void {
-    var schema: ArrowSchema = .{};
-    var array: ArrowArray = .{};
-    const Owner = struct {
-        fn retain(ctx: *anyopaque) void {
-            const count: *usize = @ptrCast(@alignCast(ctx));
-            count.* += 1;
-        }
-        fn release(ctx: *anyopaque) void {
-            const count: *usize = @ptrCast(@alignCast(ctx));
-            count.* -= 1;
-        }
-    };
-    var refs: usize = 0;
-    defer std.testing.expectEqual(0, refs) catch @panic("unbalanced Arrow owner hooks");
-    const hooks = OwnerHooks{ .ctx = &refs, .retain = Owner.retain, .release = Owner.release };
-    try exportValue(alloc, session, hooks, table, null, &schema, &array);
-    defer releaseSchema(&schema);
-    defer releaseArray(&array);
-    try std.testing.expectEqual(3, schema.n_children);
-    try std.testing.expectEqual(3, array.length);
-}
-
-test "partial Arrow exports release numeric, UTF-8 and dictionary children on OOM" {
-    const s = try Session.create(std.testing.allocator, .{});
-    defer s.destroy();
-    const table = try s.eval("+`n`s`k!(1.0 0n 3.0;(\"one\";\"two\";\"three\");`a`b`a)");
-    defer s.heap.release(table);
-    try std.testing.checkAllAllocationFailures(std.testing.allocator, exportOom, .{ s, table });
 }
