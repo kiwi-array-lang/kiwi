@@ -152,17 +152,23 @@ inline fn hashBytes(bytes: []const u8) u64 {
     return std.hash.Wyhash.hash(0, bytes);
 }
 
-// Mix the running hash once per column. Numeric parts already have
-// canonical bits. The probe still compares whole keys on a hash hit.
+// Single-key probes are the first step of exactly the same fold as
+// multi-column builds. Keep the seed and mixing rule here for both.
+const row_hash_seed: u64 = 0x9e3779b97f4a7c15;
+
+inline fn extendRowHash(h: u64, part: u64) u64 {
+    return hashU64(h ^ part);
+}
+
 noinline fn hashRowKeys(cols: []const *ObjHeader, classes: []const KeyClass, row: usize) u64 {
-    var h: u64 = 0x9e3779b97f4a7c15;
+    var h = row_hash_seed;
     for (cols, classes) |col, cls| {
         const part: u64 = switch (cls) {
             .int_like, .sym => @bitCast(readKeyInt(asDense(col), row)),
             .float_like => readKeyFloatBits(asDense(col), row),
             .str_val => if (readKeyStr(col, row)) |s| hashBytes(s) else 0x517cc1b727220a95,
         };
-        h = hashU64(h ^ part);
+        h = extendRowHash(h, part);
     }
     return h;
 }
@@ -756,7 +762,7 @@ noinline fn probeHashRange(
             while (i < end) : (i += 1) {
                 const lv = ls[i];
                 const key64: u64 = if (dt == .i32) @bitCast(@as(i64, @as(i32, @bitCast(lv)))) else lv;
-                const h = hashU64(0x9e3779b97f4a7c15 ^ (hashU64(key64) +% 0x9e3779b97f4a7c15));
+                const h = extendRowHash(row_hash_seed, key64);
                 var slot = @as(usize, @truncate(h)) & mask;
                 var found: i32 = -1;
                 while (true) {
@@ -785,7 +791,7 @@ noinline fn probeHashRange(
                         match[i] = prev_res;
                         continue;
                     }
-                    const h = hashU64(0x9e3779b97f4a7c15 ^ (hashBytes(s) +% 0x9e3779b97f4a7c15));
+                    const h = extendRowHash(row_hash_seed, hashBytes(s));
                     var slot = @as(usize, @truncate(h)) & mask;
                     var found: i32 = -1;
                     while (true) {

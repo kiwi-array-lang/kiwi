@@ -1617,3 +1617,31 @@ test "repeated symbol split counts are local to the delimiter" {
         \\u:4097#`aaaa`ba`ab`;({#("aa"\ $x)}'u;1<{#("ba"\ $x)}'u;{#("a"\ $x)}'u)
     );
 }
+
+test "single-key table find and joins agree on duplicates, misses and order" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+    // Wide signed keys bypass the direct lookup table. Repeated right keys
+    // force the inner join to preserve a chain of matches even for symbols.
+    const check =
+        \\;l:+`k`v!(p;10 20 30 40);r:+`k`w!(q;11 12 13 14)
+        \\a:+(,`k)!,p;b:+(,`k)!,q
+        \\((a?b)~1 0 1 0N;(b?a)~1 0 0N 1;ij[`k;l;r][`w]~12 11 13 12;lj[`k;l;r][`w]~12 11 0N 12)
+    ;
+    inline for (.{
+        "p:-100000 200000 42 -100000;q:200000 -100000 200000 900000",
+        "p:`a`b`c`a;q:`b`a`b`d",
+        "p:1 2 3 1;q:2 1 2 4",
+        "p:1.0 2.0 3.0 1.0;q:2.0 1.0 2.0 4.0",
+        \\p:"|"\ "a|b||a";q:"|"\ "b|a|b|d"
+        ,
+        \\p:"|"\ "é|b||é";q:fromjson "[\"b\",\"é\",\"b\",\"d\"]"
+        ,
+    }) |setup| {
+        errdefer std.debug.print("lookup failed for {s}\n", .{setup});
+        const got = try s.evalRender(alloc, setup ++ check);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("1111b", got);
+    }
+}
