@@ -1153,6 +1153,29 @@ pub const Vm = struct {
     fn reduceVector(self: *Vm, input: Value, op: compile_mod.ReductionOp, param: ?Value, threshold: ?Value) KError!?Value {
         const h = array_mod.asArrayHeader(input) orelse return null;
         if (h.rank != 1 or array_mod.arrayLen(h) == 0) return null;
+        if (op == .contains) {
+            const boxed = if (h.kind == .string_array) null else array_mod.contiguousSlice(.val, h) orelse return null;
+            const literal = array_mod.contiguousSlice(.u8, param.?.asObj()) orelse return null;
+            if (literal.len == 0) return null;
+            const n = array_mod.arrayLen(h);
+            const out = try array_mod.initDense(self.heap, .bit, n);
+            var keep = false;
+            defer if (!keep) self.heap.release(out);
+            const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", out.asObj());
+            const bits = dense.payloadMut(.bit);
+            @memset(bits, 0);
+            for (0..n) |i| {
+                try self.checkCancelled();
+                const text = if (boxed) |items| blk: {
+                    const item = array_mod.asArrayHeader(items[i]) orelse return null;
+                    if (item.rank != 1) return null;
+                    break :blk array_mod.contiguousSlice(.u8, item) orelse return null;
+                } else @as(*const heap_mod.StringArray, @fieldParentPtr("header", h)).sliceAt(i);
+                if (array_mod.findBytes(text, 0, literal) != null) array_mod.bitSet(bits, i, true);
+            }
+            keep = true;
+            return out;
+        }
         if (op.selected()) {
             const x = array_mod.contiguousSlice(.i64, h) orelse return null;
             const fields = compile_mod.Fields.fromParam(param.?);
@@ -1187,7 +1210,8 @@ pub const Vm = struct {
             const param = if (op.hasParameter()) regs[1 + @as(u8, call.argc)] else null;
             const sel = 2 + @as(usize, call.argc);
             const threshold = if (op.selected() and !regs[sel].isNil()) regs[sel] else null;
-            const scanned = if (!self.useShortcuts()) null else if (call.argc == 0) try self.reduceVector(callee, op, param, threshold) else if (self.projected_reduction) |scan| try scan(self, callee, args, op, param, threshold) else null;
+            const shortcuts = self.useShortcuts() and (op != .contains or self.max_steps == 0);
+            const scanned = if (!shortcuts) null else if (call.argc == 0) try self.reduceVector(callee, op, param, threshold) else if (self.projected_reduction) |scan| try scan(self, callee, args, op, param, threshold) else null;
             // A reader can return a table when the footer rules out streaming.
             if (scanned) |v| if (!v.isObj() or v.asObj().kind != .table) {
                 if (!call.named) return v;
@@ -1211,6 +1235,11 @@ pub const Vm = struct {
                     1 => .min_over,
                     else => .max_over,
                 }, subset);
+            }
+            if (op == .contains) {
+                const counts = try self.callValue(original, &.{column});
+                defer self.heap.release(counts);
+                return self.evalDyad(.lt, Value.inlineInt(1), counts);
             }
             if (op.hasLambda()) return self.callValue(original, &.{column});
             if (op == .counts) return self.countGroups(column, cache, false);

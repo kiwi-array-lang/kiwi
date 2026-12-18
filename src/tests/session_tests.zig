@@ -1522,6 +1522,8 @@ test "differential dispatch for Parquet projections and failed scans" {
     ;
     for ([_][]const u8{
         mask,
+        \\+/1<{#("aa"\x)}'readparquet[p;`s;();0b][`s]
+        ,
         "#'readparquet[p;`s;();0b][`s]",
         "+/readparquet[p;`v][`v]",
         "|/readparquet[p;`v][`v]",
@@ -1537,4 +1539,81 @@ test "differential dispatch for Parquet projections and failed scans" {
         defer s.heap.release(ok);
         try std.testing.expectEqual(@as(i64, 45), ok.asInt());
     }
+}
+
+test "literal masks agree for immediate, resident, saved and direct calls" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        \\a:"|"\ "|aaaa|aaa|ab|";b:a;(1<{#("aa"\x)}'a;b)
+        ,
+        \\a:"|"\ "abc|a|éé|aa";f:{1<{#("é"\x)}'x};f[a]
+        ,
+        \\a:"|"\ "x|y";1<{#(""\x)}'a
+        ,
+        \\a:"|"\ "x|y";1<{#("x"\x)}'a
+        ,
+        \\a:"|"\ "x|y";1<{#("x"\x)}'0#a
+        ,
+        \\a:"|"\ "a|b|aa|";1<{#("aa"\x)}'a
+        ,
+    }) |expr| try compareDispatch(s, expr);
+}
+
+test "literal masks on JSON strings preserve bytes, aliases and fallback errors" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    const mask = try s.evalRender(std.testing.allocator,
+        \\u:fromjson "[\"http\",\"a\",\"\",\"zhttp\",\"h\"]";1<{#("http"\x)}'u
+    );
+    defer std.testing.allocator.free(mask);
+    try std.testing.expectEqualStrings("10010b", mask);
+    // Numeric predicate fusion must leave the entire text expression intact.
+    const code = try compile_mod.compileSource(std.testing.allocator, &s.heap, &s.symbols,
+        \\+/1<{#("http"\x)}'u
+    );
+    defer code.release(&s.heap);
+    for (code.instructions.items(.inst)) |inst| {
+        if (inst.op == .fast_reduce) break;
+    } else return error.MissingFastOpcode;
+    for ([_][]const u8{
+        \\a:129#u;b:a;(1<{#("http"\x)}'a;b)
+        ,
+        \\+/1<{#("http"\x)}'u
+        ,
+        \\f:{1<{#("aa"\x)}'x};&f[fromjson "[\"aaa\",\"a\",\"aa\"]"]
+        ,
+        \\1<{#("é"\x)}'fromjson "[\"a\\u00e9\",\"éé\",\"e\"]"
+        ,
+        \\1<{#("bc"\x)}'fromjson "[\"ab\",\"cd\",\"a\\u0000bc\"]"
+        ,
+        \\1<{#(""\x)}'u
+        ,
+        \\d:"ht";1<{#(d\x)}'u
+        ,
+        \\1<{#("http"\u[0])}'u
+        ,
+    }) |expr| try compareDispatch(s, expr);
+    for ([_]bool{ false, true }) |generic| {
+        s.vm.force_generic = generic;
+        try std.testing.expectError(error.Type, s.eval(
+            \\1<{#("aa"\x)}'fromjson "[\"aaaa\",\"abc\",\"\",null]"
+        ));
+    }
+}
+
+test "literal masks respect finite steps" {
+    const s = try Session.create(std.testing.allocator, .{ .max_steps = 64 });
+    defer s.destroy();
+    try std.testing.expectError(error.Domain, s.eval(
+        \\1<{#("ab"\x)}'1000#fromjson "[\"abc\",\"de\"]"
+    ));
+}
+
+test "repeated symbol split counts are local to the delimiter" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    try compareDispatch(s,
+        \\u:4097#`aaaa`ba`ab`;({#("aa"\ $x)}'u;1<{#("ba"\ $x)}'u;{#("a"\ $x)}'u)
+    );
 }

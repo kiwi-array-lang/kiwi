@@ -618,6 +618,23 @@ noinline fn textEach(vm: *Vm, base: Value, x: Value) KError!?Value {
     if (len == 0) return null;
     const out = try table_mod.ValListBuilder.init(vm.heap, len);
     errdefer out.deinit();
+    // Session symbols bound the number of distinct inputs. Only memoize
+    // repeated splits, and free the scratch space before packing the counts.
+    const n = vm.symbols.names.items.len;
+    if (names and plan.field == null and plan.separator != null and n <= len / 4) {
+        if (vm.heap.backing.alloc(usize, n) catch null) |counts| {
+            {
+                defer vm.heap.backing.free(counts);
+                @memset(counts, 0); // A split always yields at least one field.
+                for (out.slots, dense.payloadConst(.sym)) |*slot, id| {
+                    try vm.checkCancelled();
+                    if (counts[id] == 0) counts[id] = 1 + splitMatches(vm.symbols.nameOf(id), plan.separator.?);
+                    slot.* = try vm.heap.intValue(@intCast(counts[id]));
+                }
+            }
+            return try out.finishTighten();
+        }
+    }
     for (out.slots, 0..) |*slot, i| {
         try vm.checkCancelled();
         const text = if (names) vm.symbols.nameOf(dense.payloadConst(.sym)[i]) else strings.sliceAt(i);

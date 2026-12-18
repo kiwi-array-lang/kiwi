@@ -919,6 +919,7 @@ const Compiler = struct {
                 _ = try self.emit(.{ .op = .monad_verb, .dst = dst, .a = rhs_reg, .b = @backingInt(m.verb) });
             },
             .dyad => |d| {
+                if (d.verb == .lt and try self.compileReduction(idx, dst, .contains, null)) return;
                 // (?x)?x. Only combine two reads of the same plain name.
                 if (d.verb == .question) {
                     const l = self.ast.nodes.items[d.lhs];
@@ -1597,7 +1598,6 @@ const Compiler = struct {
         return base == .verb and base.verb.kind == .hash;
     }
 
-    // 1 < {#("literal"\x)}'x. Both lambdas must use their own argument.
     noinline fn adverbOnX(self: *const Compiler, idx: NodeIdx, kind: AdverbKind) ?NodeIdx {
         const nodes = self.ast.nodes.items;
         const call = nodes[idx];
@@ -1605,17 +1605,45 @@ const Compiler = struct {
         return self.adverbBase(call.apply.callee, kind);
     }
 
+    // 1 < {#("literal"\x)}'source. Retain the each callable for fallback.
+    const Contains = struct { source: NodeIdx, each: NodeIdx, literal: NodeIdx };
+
+    noinline fn matchContains(self: *const Compiler, idx: NodeIdx) ?Contains {
+        const nodes = self.ast.nodes.items;
+        const body = nodes[idx];
+        if (body != .dyad or body.dyad.verb != .lt) return null;
+        const one = nodes[body.dyad.lhs];
+        if (one != .int_lit or one.int_lit != 1) return null;
+        const each = nodes[body.dyad.rhs];
+        if (each != .apply or each.apply.args_len != 1) return null;
+        const inner = nodes[self.adverbBase(each.apply.callee, .each) orelse return null];
+        if (inner != .lambda or inner.lambda.explicit_params or inner.lambda.implicit_arity != 1) return null;
+        const count = nodes[inner.lambda.body];
+        if (count != .monad or count.monad.verb != .hash) return null;
+        const literal = self.adverbOnX(count.monad.rhs, .scan) orelse return null;
+        if (nodes[literal] != .string_lit) return null;
+        return .{ .source = self.ast.extraSlice(each.apply.args_start, 1)[0], .each = each.apply.callee, .literal = literal };
+    }
+
     noinline fn compileReduction(self: *Compiler, idx: NodeIdx, dst: u8, requested: ReductionOp, lambda: ?NodeIdx) KError!bool {
         const nodes = self.ast.nodes.items;
         var op = requested;
         const above = op == .sum and nodes[idx] == .dyad and nodes[idx].dyad.verb == .gt;
         var source = if (above) nodes[idx].dyad.lhs else idx;
+        var fallback = lambda;
+        var limit: ?NodeIdx = null;
+        if (op == .contains) {
+            const m = self.matchContains(idx) orelse return false;
+            source = m.source;
+            limit = m.literal;
+            fallback = m.each;
+        }
         // A selection is a separate, pure input transformation. Keep its
         // closure so unsupported sources execute the original two calls.
         var selection: ?NodeIdx = null;
         var threshold: ?NodeIdx = null;
         const arg = nodes[source];
-        if (!above and requested != .counts and arg == .apply and arg.apply.args_len == 1 and nodes[arg.apply.callee] == .lambda) sel: {
+        if (!above and requested != .contains and requested != .counts and arg == .apply and arg.apply.args_len == 1 and nodes[arg.apply.callee] == .lambda) sel: {
             const f = nodes[arg.apply.callee].lambda;
             if (f.explicit_params or f.implicit_arity != 1) break :sel;
             threshold = (self.matchSelection(f.body) orelse break :sel).threshold;
@@ -1624,10 +1652,9 @@ const Compiler = struct {
         }
         const file = self.projection(source);
         if (op == .lengths and (file == null or selection != null)) return false;
-        if (file == null and lambda == null and selection == null) return false;
+        if (file == null and fallback == null and selection == null) return false;
         var fields = Fields{};
         var names: ?NodeIdx = null;
-        var limit: ?NodeIdx = null;
         if (above) {
             limit = nodes[idx].dyad.rhs;
             op = .above;
@@ -1644,14 +1671,10 @@ const Compiler = struct {
                 names = body.dyad.lhs;
                 op = .stats;
             } else if (file != null and body == .dyad and body.dyad.verb == .lt) {
-                const one = nodes[body.dyad.lhs];
-                if (one != .int_lit or one.int_lit != 1) return false;
-                const inner = nodes[self.adverbOnX(body.dyad.rhs, .each) orelse return false];
-                if (inner != .lambda or inner.lambda.explicit_params or inner.lambda.implicit_arity != 1) return false;
-                const count = nodes[inner.lambda.body];
-                if (count != .monad or count.monad.verb != .hash) return false;
-                limit = self.adverbOnX(count.monad.rhs, .scan) orelse return false;
-                if (nodes[limit.?] != .string_lit) return false;
+                const m = self.matchContains(f.body) orelse return false;
+                if (!self.isX(m.source)) return false;
+                fallback = m.each;
+                limit = m.literal;
                 op = .contains;
             } else if (body == .list) {
                 fields = self.matchFields(f.body) orelse return false;
@@ -1699,7 +1722,7 @@ const Compiler = struct {
             try self.compileExpr(sel, param + 2);
         }
         if (names) |keys| try self.compileExpr(keys, base + (call.registers() - 2));
-        if (lambda) |l| try self.compileExpr(l, base + (call.registers() - 1));
+        if (fallback) |l| try self.compileExpr(l, base + (call.registers() - 1));
         _ = try self.emit(.{ .op = .fast_reduce, .a = base, .dst = dst, .b = @bitCast(call) });
         return true;
     }
@@ -2050,6 +2073,8 @@ const Compiler = struct {
                         return self.pushNode(.{ .op = if (d.verb == .amp) .min else .max, .a = l_ni, .b = r_ni });
                     },
                     .lt, .gt, .eq => {
+                        // Keep the text comparison intact for the ordinary expression compiler.
+                        if (d.verb == .lt and self.comp.matchContains(idx) != null) return null;
                         const r_ni = self.lowerPredAtom(d.rhs) orelse return null;
                         const l_ni = self.lowerPredAtom(d.lhs) orelse return null;
                         self.op_count += 1;
