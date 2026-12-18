@@ -70,6 +70,10 @@ pub const Vm = struct {
     default_math_fns: [5]?*const anyopaque = @splat(null),
     globals: std.ArrayListUnmanaged(Value) = .empty,
     cancelled: std.atomic.Value(bool) = .init(false),
+    // Tests evaluate the same program through ordinary dispatch. No flag
+    // or runtime branch is present in non-test builds.
+    force_generic: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
+
     max_steps: u64 = 0, // 0 = unlimited
     steps: u64 = 0,
 
@@ -77,6 +81,10 @@ pub const Vm = struct {
     regs: []Value,
     reg_top: usize = 0,
     call_depth: usize = 0,
+
+    pub inline fn useShortcuts(self: *const Vm) bool {
+        return !@import("builtin").is_test or !self.force_generic;
+    }
 
     pub fn errorLocation(self: *const Vm) ?compile_mod.Location {
         return if (ast_mod.locations) self.location else null;
@@ -750,6 +758,22 @@ pub const Vm = struct {
             .monad_verb => {
                 const inst = insts[pc];
                 const verb: VerbKind = @fromBackingInt(inst.b);
+                // Only skip grade when first consumes its last use. Leave
+                // step-limited runs and all other grades on normal dispatch.
+                if (@import("builtin").mode != .small and (verb == .lt or verb == .gt) and self.max_steps == 0 and self.useShortcuts()) {
+                    const next = insts[pc + 1];
+                    if (next.op == .monad_verb and next.b == @backingInt(VerbKind.star) and
+                        next.a == inst.dst and code.move_flags[pc + 1] & MoveFlags.move_a != 0)
+                    {
+                        if (try self.firstSymbolIndex(frame[inst.a], verb)) |index| {
+                            self.writeReg(frame, inst.dst, Value.nil());
+                            self.writeReg(frame, next.dst, index);
+                            pc += 2;
+                            try self.tick();
+                            continue :dispatch insts[pc].op;
+                        }
+                    }
+                }
                 const res = try self.evalMonad(verb, frame[inst.a]);
                 self.writeReg(frame, inst.dst, res);
                 pc += 1;
@@ -1120,7 +1144,7 @@ pub const Vm = struct {
     }
 
     fn countGroups(self: *Vm, k: Value, cache: *verbs_mod.TableGroups, keep: bool) KError!Value {
-        if (try verbs_mod.tryGroupedCount(self, k, cache, keep)) |res| return res;
+        if (self.useShortcuts()) if (try verbs_mod.tryGroupedCount(self, k, cache, keep)) |res| return res;
         const grouped = try verbs_mod.evalMonad(self, .eq, k);
         defer self.heap.release(grouped);
         return adverbs_mod.evalAdverb(self, Value.builtin(.count), .each, &.{grouped});
@@ -1163,7 +1187,7 @@ pub const Vm = struct {
             const param = if (op.hasParameter()) regs[1 + @as(u8, call.argc)] else null;
             const sel = 2 + @as(usize, call.argc);
             const threshold = if (op.selected() and !regs[sel].isNil()) regs[sel] else null;
-            const scanned = if (call.argc == 0) try self.reduceVector(callee, op, param, threshold) else if (self.projected_reduction) |scan| try scan(self, callee, args, op, param, threshold) else null;
+            const scanned = if (!self.useShortcuts()) null else if (call.argc == 0) try self.reduceVector(callee, op, param, threshold) else if (self.projected_reduction) |scan| try scan(self, callee, args, op, param, threshold) else null;
             // A reader can return a table when the footer rules out streaming.
             if (scanned) |v| if (!v.isObj() or v.asObj().kind != .table) {
                 if (!call.named) return v;
@@ -1219,19 +1243,19 @@ pub const Vm = struct {
                 k_val.asObj().kind == .dense_array and v_val.asObj().dtype == .i32 and
                 k_val.asObj().dtype == .i32 and array_mod.arrayLen(v_val.asObj()) <= std.math.maxInt(i32))
             {
-                if (try verbs_mod.tryGroupedAgg(self, .sum, v_val, k_val, cache, false)) |res| return res;
+                if (self.useShortcuts()) if (try verbs_mod.tryGroupedAgg(self, .sum, v_val, k_val, cache, false)) |res| return res;
             }
             const grouped = try verbs_mod.evalMonad(self, .eq, k_val);
             defer self.heap.release(grouped);
-            if (try verbs_mod.tryIndexReduce(self, .sum, v_val, grouped)) |res| return res;
+            if (self.useShortcuts()) if (try verbs_mod.tryIndexReduce(self, .sum, v_val, grouped)) |res| return res;
             break :blk try self.evalDyad(.at, v_val, grouped);
         } else if (saved) blk: {
             if (comptime @import("builtin").mode != .small) {
-                if (try verbs_mod.tryIndexReduce(self, op, v_val, k_val)) |res| return res;
+                if (self.useShortcuts()) if (try verbs_mod.tryIndexReduce(self, op, v_val, k_val)) |res| return res;
             }
             break :blk try self.evalDyad(.at, v_val, k_val);
         } else blk: {
-            if (try verbs_mod.tryGroupedAgg(self, op, v_val, k_val, cache, keep)) |res| return res;
+            if (self.useShortcuts()) if (try verbs_mod.tryGroupedAgg(self, op, v_val, k_val, cache, keep)) |res| return res;
             const grouped = try verbs_mod.evalMonad(self, .eq, k_val);
             defer self.heap.release(grouped);
             break :blk try verbs_mod.evalIndex(self, v_val, &.{grouped});
@@ -1248,11 +1272,55 @@ pub const Vm = struct {
         return adverbs_mod.evalAdverb(self, dval, .each, &.{indexed});
     }
 
+    // Stable grade keeps the earliest equal name. Symbol IDs reflect
+    // insertion order, so compare the borrowed bytes instead.
+    noinline fn firstSymbolIndex(self: *Vm, x: Value, verb: VerbKind) KError!?Value {
+        if (!table_mod.isArray(x) or x.asObj().rank != 1) return null;
+        const ids = array_mod.contiguousSlice(.sym, x.asObj()) orelse return null;
+        if (ids.len == 0 or ids.len > std.math.maxInt(i32)) return null;
+        const better: std.math.Order = if (verb == .lt) .lt else .gt;
+        var best: usize = 0;
+        for (ids[1..], 1..) |id, i| {
+            if (i % 4096 == 0) try self.checkCancelled();
+            if (verbs_mod.compareValuesLex(self, Value.sym(id), Value.sym(ids[best])) == better) best = i;
+        }
+        return try self.heap.intValue(@intCast(best));
+    }
+
     noinline fn evalFastTopK(self: *Vm, k_val: Value, x_val: Value, ascending: bool) KError!Value {
-        if (k_val.isInt() and x_val.isObj()) {
+        if (self.useShortcuts() and k_val.isInt() and x_val.isObj()) {
             const ki = k_val.asInt();
             const xh = x_val.asObj();
             if (ki > 0 and (xh.kind == .dense_array or xh.kind == .strided_view)) {
+                // Keep a stable sorted prefix of row indices for small symbol
+                // grades. Compare names in lexical order, never intern IDs.
+                if (ki <= 32 and xh.rank == 1) {
+                    if (array_mod.contiguousSlice(.sym, xh)) |ids| {
+                        if (ids.len >= ki and ids.len <= std.math.maxInt(i32)) {
+                            const k: usize = @intCast(ki);
+                            const result = try array_mod.initDense(self.heap, .i32, k);
+                            errdefer self.heap.release(result);
+                            const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", result.asObj());
+                            const dst = dense.payloadMut(.i32);
+                            const better: std.math.Order = if (ascending) .lt else .gt;
+                            for (ids, 0..) |id, i| {
+                                if (i % 4096 == 0) try self.checkCancelled();
+                                // Ignore ties at the cutoff. Insert after equal names.
+                                if (i >= k and verbs_mod.compareValuesLex(self, Value.sym(id), Value.sym(ids[@intCast(dst[k - 1])])) != better) continue;
+                                var lo: usize = 0;
+                                var hi = @min(i, k - 1);
+                                while (lo < hi) {
+                                    const mid = (lo + hi) / 2;
+                                    if (verbs_mod.compareValuesLex(self, Value.sym(id), Value.sym(ids[@intCast(dst[mid])])) == better) hi = mid else lo = mid + 1;
+                                }
+                                const end = @min(i + 1, k);
+                                @memmove(dst[lo + 1 .. end], dst[lo .. end - 1]);
+                                dst[lo] = @intCast(i);
+                            }
+                            return result;
+                        }
+                    }
+                }
                 if (try kernels.topKIndices(self.heap, self.pool, xh, @intCast(ki), ascending)) |res| {
                     return res;
                 }

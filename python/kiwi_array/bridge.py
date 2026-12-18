@@ -375,16 +375,19 @@ class EvalResult:
 
 
 class ArrowExport:
-    """Zero-copy Arrow PyCapsule view of a Kiwi global (works directly with Polars, DuckDB, PyArrow, Pandas)."""
+    """Arrow PyCapsule view of a Kiwi global (works directly with Polars, DuckDB, PyArrow, Pandas)."""
 
     def __init__(
         self,
         session: "Session",
         name: str,
         cached_pair: Optional[tuple[_CArrowSchema, _CArrowArray]] = None,
+        *,
+        compact_symbols: bool = False,
     ) -> None:
         self._session = session
         self._name = name
+        self._compact_symbols = compact_symbols
         self._cached_pair: Optional[tuple[_CArrowSchema, _CArrowArray]] = cached_pair
 
     def close(self) -> None:
@@ -411,7 +414,8 @@ class ArrowExport:
         schema = _CArrowSchema()
         array = _CArrowArray()
         raw_name = self._name.encode("utf-8")
-        rc = self._session._lib.kiwi_export_arrow(
+        export = self._session._arrow_exporter(self._compact_symbols)
+        rc = export(
             self._session._require_handle(),
             raw_name,
             len(raw_name),
@@ -449,6 +453,10 @@ class ArrowArray(ArrowExport):
 
 
 class BridgeError(RuntimeError):
+    pass
+
+
+class _ArrowOutOfMemory(BridgeError):
     pass
 
 
@@ -1087,16 +1095,21 @@ class Session:
         batch = PlainEncoder(self.library_path).batch(self, name)
         return write_parquet(path, schema, [batch], compression=compression)
 
-    def _compact_arrow(self, name: str) -> ArrowExport:
+    def _arrow_exporter(self, compact_symbols: bool):
+        if not compact_symbols:
+            return self._lib.kiwi_export_arrow
         export = self._lib.kiwi_export_arrow_compact
         export.argtypes = self._lib.kiwi_export_arrow.argtypes
-        return self._arrow_pair(name, export)
+        return export
 
-    def to_arrow(self, name: str) -> ArrowExport:
-        """Return a zero-copy Arrow PyCapsule handle (ArrowTable for tables -> __arrow_c_stream__, ArrowArray for 1D vectors -> __arrow_c_array__)."""
-        return self._arrow_pair(name, self._lib.kiwi_export_arrow)
+    def to_arrow(self, name: str, *, compact_symbols: bool = False) -> ArrowExport:
+        """Export a table or vector as an Arrow PyCapsule producer.
 
-    def _arrow_pair(self, name: str, export) -> ArrowExport:
+        By default symbol indices are zero-copy. For small results from large
+        sessions, compact_symbols copies and remaps indices to a dictionary
+        containing only the symbols used in each column.
+        """
+        export = self._arrow_exporter(compact_symbols)
         schema = _CArrowSchema()
         array = _CArrowArray()
         raw_name = name.encode("utf-8")
@@ -1104,10 +1117,12 @@ class Session:
             self._require_handle(), raw_name, len(raw_name), ctypes.byref(schema), ctypes.byref(array)
         )
         if rc != 0:
+            if STATUS_NAMES.get(rc) == "oom":
+                raise _ArrowOutOfMemory(f"to_arrow({name!r}) failed: oom")
             raise BridgeError(f"to_arrow({name!r}) failed: {STATUS_NAMES.get(rc, rc)}")
         is_struct = schema.format == b"+s"
         cls = ArrowTable if is_struct else ArrowArray
-        return cls(self, name, cached_pair=(schema, array))
+        return cls(self, name, cached_pair=(schema, array), compact_symbols=compact_symbols)
 
     def get(self, name: str) -> Any:
         """Fetch a Kiwi global in its most natural Python form (NumPy array for dense numerics, ArrowExport for tables/symbols/strings, or Python scalar)."""
@@ -1124,6 +1139,12 @@ class Session:
         # Try Arrow export once (tables, symbol vectors, string lists, bool vectors)
         try:
             return self.to_arrow(name)
+        except _ArrowOutOfMemory:
+            # A large session dictionary may exceed the cap even for a few
+            # rows. Never return rendered text for a failed array export.
+            if not hasattr(self._lib, "kiwi_export_arrow_compact"):
+                raise
+            return self.to_arrow(name, compact_symbols=True)
         except BridgeError:
             pass
         # Fallback: scalar via eval

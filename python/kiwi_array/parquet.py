@@ -132,7 +132,7 @@ class PlainEncoder:
         self.library = library
 
     def batch(self, session, name):
-        return _TypedBatch(self, session._compact_arrow(name))
+        return _TypedBatch(self, session.to_arrow(name, compact_symbols=True))
 
     def columns(self, columns):
         """Encode a bounded mapping of typed sequences without a Kiwi evaluation."""

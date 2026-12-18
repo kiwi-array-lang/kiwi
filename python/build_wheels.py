@@ -75,7 +75,8 @@ def read_version() -> str:
     match = re.search(r'pub const string = "([^"]+)";', text)
     if not match:
         raise RuntimeError(f"Could not parse version from {VERSION_FILE}")
-    return match.group(1)
+    # Convert the SemVer release candidate suffix to PEP 440.
+    return re.sub(r"-rc\.(\d+)$", r"rc\1", match.group(1))
 
 
 def record_hash(data: bytes) -> str:

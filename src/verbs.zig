@@ -807,34 +807,29 @@ noinline fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
 
 // Distinct, group, counts and reductions share a streaming string index.
 // Only group and explicit classification need a per-row buffer.
+const BorrowedNames = @import("compile.zig").BorrowedNames;
 const StringGroups = struct {
     sa: *const heap_mod.StringArray,
-    map: std.StringHashMapUnmanaged(u32) = .empty,
-    rows: std.ArrayListUnmanaged(usize) = .empty,
+    index: BorrowedNames,
     bytes: usize = 0,
     previous: ?[]const u8 = null,
     last: u32 = 0,
 
-    noinline fn id(self: *StringGroups, arena: std.mem.Allocator, i: usize) KError!u32 {
+    noinline fn id(self: *StringGroups, i: usize) KError!u32 {
         const s = self.sa.sliceAt(i);
         if (self.previous) |prev| if (std.mem.eql(u8, s, prev)) return self.last;
-        const entry = try self.map.getOrPut(arena, s);
-        if (!entry.found_existing) {
-            entry.value_ptr.* = @intCast(self.rows.items.len);
-            try self.rows.append(arena, i);
-            self.bytes += s.len;
-        }
+        const n = self.index.names().len;
+        self.last = try self.index.id(s);
+        if (self.last == n) self.bytes += s.len;
         self.previous = s;
-        self.last = entry.value_ptr.*;
         return self.last;
     }
 
     noinline fn keys(self: *StringGroups, heap: *Heap) KError!Value {
-        const out = try heap.allocStringArray(self.rows.items.len, self.bytes);
+        const out = try heap.allocStringArray(self.index.names().len, self.bytes);
         var pos: usize = 0;
         out.offsets[0] = 0;
-        for (self.rows.items, 0..) |row, i| {
-            const s = self.sa.sliceAt(row);
+        for (self.index.names(), 0..) |s, i| {
             @memcpy(out.bytes[pos..][0..s.len], s);
             pos += s.len;
             out.offsets[i + 1] = @intCast(pos);
@@ -847,21 +842,22 @@ noinline fn stringGroups(heap: *Heap, hdr: *const ObjHeader, op: GroupOp) KError
     var scratch = std.heap.ArenaAllocator.init(heap.backing);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    var index = StringGroups{ .sa = @fieldParentPtr("header", hdr) };
-    const n = index.sa.len;
+    var groups = StringGroups{ .sa = @fieldParentPtr("header", hdr), .index = .init(heap.backing) };
+    defer groups.index.deinit();
+    const n = groups.sa.len;
     if (op != .reduce and op != .count) {
         const keep_ids = op == .group or op == .classify;
         const ids = try arena.alloc(u32, if (keep_ids) n else 0);
         for (0..n) |i| {
-            const id = try index.id(arena, i);
+            const id = try groups.id(i);
             if (keep_ids) ids[i] = id;
         }
-        if (op == .cardinality) return heap.intValue(@intCast(index.rows.items.len));
+        if (op == .cardinality) return heap.intValue(@intCast(groups.index.names().len));
         if (op == .classify) return array_mod.fromSlice(heap, .i32, @ptrCast(ids));
-        const keys = try index.keys(heap);
+        const keys = try groups.keys(heap);
         if (op == .unique) return keys;
         defer heap.release(keys);
-        return groupedResult(heap, arena, keys, ids, index.rows.items.len, op);
+        return groupedResult(heap, arena, keys, ids, groups.index.names().len, op);
     }
     const vals = switch (op == .reduce and op.reduce.values.dtype.isFloat()) {
         inline else => |float| blk: {
@@ -873,7 +869,7 @@ noinline fn stringGroups(heap: *Heap, hdr: *const ObjHeader, op: GroupOp) KError
                 const chunk = buf[0..@min(buf.len, n - start)];
                 if (op == .count) @memset(chunk, 1) else kernels.loadChunk(T, op.reduce.values, start, chunk);
                 for (chunk, start..) |v, i| {
-                    const id = try index.id(arena, i);
+                    const id = try groups.id(i);
                     if (id == acc.items.len) try acc.append(arena, v) else acc.items[id] = try combineGroup(T, if (op == .count) .sum else op.reduce.op, acc.items[id], v);
                 }
             }
@@ -881,7 +877,7 @@ noinline fn stringGroups(heap: *Heap, hdr: *const ObjHeader, op: GroupOp) KError
         },
     };
     defer heap.release(vals);
-    const keys = try index.keys(heap);
+    const keys = try groups.keys(heap);
     defer heap.release(keys);
     return table_mod.makeDict(heap, keys, vals);
 }
@@ -1118,6 +1114,10 @@ pub noinline fn classify(heap: *Heap, val: Value) KError!Value {
     return dyadFind(heap, keys, val);
 }
 
+noinline fn freeGroupIds(allocator: std.mem.Allocator, ids: []u32) void {
+    allocator.free(ids);
+}
+
 // Scoped to one straight-line run of direct reductions. Retain the source
 // for identity checks and to prevent in-place mutation between reductions.
 // Group IDs have a separate lifetime from the classifier's hash scratch.
@@ -1130,7 +1130,7 @@ pub const TableGroups = struct {
         if (self.source.isNil()) return;
         heap.release(self.source);
         heap.release(self.keys);
-        heap.backing.free(self.ids);
+        freeGroupIds(heap.backing, self.ids);
         self.* = .{};
     }
 };
@@ -1150,20 +1150,28 @@ noinline fn tableGroupsWithReuse(heap: *Heap, val: Value, op: GroupOp, cache: ?*
         }
         c.clear(heap);
     }
-    const groups = try join.classifyRows(arena, if (keep) heap.backing else arena, heap, val);
+    var groups = try join.classifyRows(arena, keep, heap, val);
+    defer if (!keep) freeGroupIds(groups.allocator, groups.ids);
     if (keep) {
         cache.?.ids = groups.ids;
         cache.?.source = heap.retain(val);
     }
-    if (op == .cardinality) return heap.intValue(@intCast(groups.reps.len));
-    if (op == .classify) return array_mod.fromSlice(heap, .i32, @ptrCast(groups.ids));
-    const idx = try array_mod.fromSlice(heap, .i32, groups.reps);
-    defer heap.release(idx);
-    const keys = try table_mod.tableLookup(heap, @fieldParentPtr("header", val.asObj()), idx);
+    const n = groups.reps.len;
+    // The representatives are dead as soon as the index owns its copy.
+    const idx = blk: {
+        defer groups.releaseReps();
+        if (op == .cardinality) return heap.intValue(@intCast(n));
+        if (op == .classify) return array_mod.fromSlice(heap, .i32, @ptrCast(groups.ids));
+        break :blk try array_mod.fromSlice(heap, .i32, groups.reps);
+    };
+    const keys = blk: {
+        defer heap.release(idx);
+        break :blk try table_mod.tableLookup(heap, @fieldParentPtr("header", val.asObj()), idx);
+    };
     if (op == .unique) return keys;
     defer heap.release(keys);
     if (keep) cache.?.keys = heap.retain(keys);
-    return groupedResult(heap, arena, keys, groups.ids, groups.reps.len, op);
+    return groupedResult(heap, arena, keys, groups.ids, n, op);
 }
 
 // With at most 2^31 - 1 rows all partial sums of i32 inputs fit i64.
@@ -1268,10 +1276,15 @@ noinline fn groupedResult(heap: *Heap, arena: std.mem.Allocator, keys: Value, id
         defer heap.release(vals);
         return table_mod.makeDict(heap, keys, vals);
     }
-    const counts = try arena.alloc(u32, n);
+    // rowClasses bounds the number of rows by maxInt(i32). Fill a
+    // requested count vector directly. Saved groups only need arena scratch.
+    const out = if (op == .count) try heap.allocDense(.i32, n, null) else null;
+    defer if (out) |d| heap.releaseHeader(&d.header);
+    const counts: []u32 = if (out) |d| @ptrCast(d.payloadMut(.i32)) else try arena.alloc(u32, n);
     @memset(counts, 0);
     for (ids) |id| counts[id] += 1;
-    const values = if (op == .count) try array_mod.fromSlice(heap, .i32, @ptrCast(counts)) else try groupIndices(heap, arena, ids, counts);
+    if (out) |d| return table_mod.makeDict(heap, keys, Value.obj(&d.header));
+    const values = try groupIndices(heap, arena, ids, counts);
     defer heap.release(values);
     return table_mod.makeDict(heap, keys, values);
 }
@@ -2078,15 +2091,15 @@ inline fn ptrCacheSlot(raw: u64) usize {
 
 const StrGidState = struct {
     const Res = struct { gid: u32, is_new: bool };
-    map: std.StringHashMapUnmanaged(u32),
+    map: BorrowedNames,
     keys: std.ArrayListUnmanaged(Value),
     cache_raw: [512]u64,
     cache_gid: [512]u32,
     prev_raw: u64,
     prev_gid: u32,
 
-    fn init(self: *StrGidState) void {
-        self.map = .empty;
+    fn init(self: *StrGidState, allocator: std.mem.Allocator) void {
+        self.map = .init(allocator);
         self.keys = .empty;
         @memset(&self.cache_raw, 0);
         self.prev_raw = 0;
@@ -2096,17 +2109,9 @@ const StrGidState = struct {
     noinline fn lookupSlow(self: *StrGidState, alloc: std.mem.Allocator, it: Value, cs: usize) KError!?Res {
         if (!isArray(it) or it.asObj().dtype != .u8 or it.asObj().kind != .dense_array) return null;
         const sd: *const DenseHeader = @fieldParentPtr("header", it.asObj());
-        const gop = try self.map.getOrPut(alloc, sd.payloadConst(.u8));
-        var g: u32 = undefined;
-        var is_new = false;
-        if (!gop.found_existing) {
-            g = @intCast(self.keys.items.len);
-            gop.value_ptr.* = g;
-            try self.keys.append(alloc, it);
-            is_new = true;
-        } else {
-            g = gop.value_ptr.*;
-        }
+        const g = try self.map.id(sd.payloadConst(.u8));
+        const is_new = g == self.keys.items.len;
+        if (is_new) try self.keys.append(alloc, it);
         self.cache_raw[cs] = it.raw;
         self.cache_gid[cs] = g;
         self.prev_raw = it.raw;
@@ -2114,7 +2119,7 @@ const StrGidState = struct {
         return .{ .gid = g, .is_new = is_new };
     }
 
-    inline fn lookup(self: *StrGidState, alloc: std.mem.Allocator, it: Value) KError!?Res {
+    noinline fn lookup(self: *StrGidState, alloc: std.mem.Allocator, it: Value) KError!?Res {
         const raw = it.raw;
         if (raw == self.prev_raw) return .{ .gid = self.prev_gid, .is_new = false };
         const cs = ptrCacheSlot(raw);
@@ -2220,7 +2225,8 @@ noinline fn groupAggStrings(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh_op
     defer scratch_state.deinit();
     const alloc = scratch_state.allocator();
     var st: StrGidState = undefined;
-    st.init();
+    st.init(heap.backing);
+    defer st.map.deinit();
 
     const vals_val = switch (vh_opt != null and vh_opt.?.dtype.isFloat()) {
         inline else => |is_f| blk: {
@@ -2770,14 +2776,11 @@ noinline fn monadString(vm: *Vm, rhs: Value) KError!Value {
         }
         return out;
     }
-    const text = if (rhs.isSym())
-        try vm.allocator.dupe(u8, vm.symbols.nameOf(rhs.asSym()))
-    else if (rhs.isChar())
-        try vm.allocator.dupe(u8, &.{rhs.asChar()})
-    else if (rhs.isBool())
-        try vm.allocator.dupe(u8, if (rhs.asBool()) "1" else "0")
-    else
-        try render_mod.formatValue(vm.allocator, heap, vm.symbols, rhs);
+    // Copy directly into the result while the source bytes are still borrowed.
+    if (rhs.isSym()) return array_mod.fromString(heap, vm.symbols.nameOf(rhs.asSym()));
+    if (rhs.isChar()) return array_mod.fromString(heap, &.{rhs.asChar()});
+    if (rhs.isBool()) return array_mod.fromString(heap, if (rhs.asBool()) "1" else "0");
+    const text = try render_mod.formatValue(vm.allocator, heap, vm.symbols, rhs);
     defer vm.allocator.free(text);
     return array_mod.fromSlice(heap, .u8, text);
 }
@@ -3048,8 +3051,8 @@ noinline fn tryGpuBroadcast2DCol(
 
 noinline fn dyadArithmetic(vm: *Vm, op: kernels.BinaryOp, lhs: Value, rhs: Value, reuse_lhs: bool, reuse_rhs: bool) KError!Value {
     const heap = vm.heap;
-    const l_arr = isArray(lhs);
-    const r_arr = isArray(rhs);
+    const l_arr = array_mod.asArrayHeader(lhs) != null;
+    const r_arr = array_mod.asArrayHeader(rhs) != null;
 
     // Fast SIMD path for numeric arrays (+ O(1) RangeArray +/- RangeArray fusion + COW in-place reuse!)
     if (l_arr and r_arr) {
@@ -3148,8 +3151,8 @@ noinline fn dyadArithmetic(vm: *Vm, op: kernels.BinaryOp, lhs: Value, rhs: Value
 
 fn dyadCompare(vm: *Vm, op: kernels.CompareOp, lhs: Value, rhs: Value) KError!Value {
     const heap = vm.heap;
-    const l_arr = isArray(lhs);
-    const r_arr = isArray(rhs);
+    const l_arr = array_mod.asArrayHeader(lhs) != null;
+    const r_arr = array_mod.asArrayHeader(rhs) != null;
 
     if (l_arr and r_arr) {
         const lh = lhs.asObj();
@@ -3658,8 +3661,8 @@ noinline fn dyadConcat(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
         return table_mod.tableAppendRow(heap, @fieldParentPtr("header", lhs.asObj()), @fieldParentPtr("header", rhs.asObj()));
     }
 
-    const l_arr = isArray(lhs);
-    const r_arr = isArray(rhs);
+    const l_arr = array_mod.asArrayHeader(lhs) != null;
+    const r_arr = array_mod.asArrayHeader(rhs) != null;
 
     if (l_arr and r_arr) {
         const lh = lhs.asObj();
@@ -5577,6 +5580,28 @@ pub noinline fn evalAmend(vm: *Vm, target: Value, idx: Value, func: Value, rhs_o
     if ((isDict(target) or isArray(target)) and isArray(idx)) {
         const ih = idx.asObj();
         const ilen = array_mod.arrayLen(ih);
+        const replacements = if (rhs_opt) |rhs| blk: {
+            if (!isArray(rhs) or rhs.asObj().rank != 1 or array_mod.arrayLen(rhs.asObj()) != ilen) break :blk null;
+            break :blk array_mod.contiguousSlice(.sym, rhs.asObj());
+        } else null;
+        // A homogeneous replacement cannot change the element type.
+        // Clone once so that an alias or a later bad index sees the original.
+        if (ilen > 1 and ih.kind == .dense_array and ih.dtype == .i32 and target.asObj().kind == .dense_array and target.asObj().rank == 1 and
+            target.asObj().dtype == .sym and func.tag() == .builtin and func.asBuiltin() == .identity and
+            rhs_opt != null and (rhs_opt.?.isSym() or replacements != null))
+        {
+            const len = array_mod.arrayLen(target.asObj());
+            const out = try array_mod.materializeFreshWithShape(heap, target.asObj(), &.{len});
+            errdefer heap.releaseHeader(&out.header);
+            const slots = out.payloadMut(.sym);
+            const indices: *const DenseHeader = @fieldParentPtr("header", ih);
+            indices.syncToHost();
+            for (indices.payloadConst(.i32), 0..) |i, k| {
+                if (i < 0 or i >= len) return error.Index;
+                slots[@intCast(i)] = if (replacements) |values| values[k] else rhs_opt.?.asSym();
+            }
+            return Value.obj(&out.header);
+        }
         var cur = heap.retain(target);
         errdefer heap.release(cur);
         for (0..ilen) |k| {

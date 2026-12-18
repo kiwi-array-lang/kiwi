@@ -152,15 +152,17 @@ inline fn hashBytes(bytes: []const u8) u64 {
     return std.hash.Wyhash.hash(0, bytes);
 }
 
+// Mix the running hash once per column. Numeric parts already have
+// canonical bits. The probe still compares whole keys on a hash hit.
 noinline fn hashRowKeys(cols: []const *ObjHeader, classes: []const KeyClass, row: usize) u64 {
     var h: u64 = 0x9e3779b97f4a7c15;
     for (cols, classes) |col, cls| {
         const part: u64 = switch (cls) {
-            .int_like, .sym => hashU64(@bitCast(readKeyInt(asDense(col), row))),
-            .float_like => hashU64(readKeyFloatBits(asDense(col), row)),
+            .int_like, .sym => @bitCast(readKeyInt(asDense(col), row)),
+            .float_like => readKeyFloatBits(asDense(col), row),
             .str_val => if (readKeyStr(col, row)) |s| hashBytes(s) else 0x517cc1b727220a95,
         };
-        h = hashU64(h ^ (part +% 0x9e3779b97f4a7c15));
+        h = hashU64(h ^ part);
     }
     return h;
 }
@@ -3352,14 +3354,21 @@ noinline fn evalWindowJoinInner(
 // Stable row classification for tables
 // ---------------------------------------------------------------------------
 
+// A half-full probe table can represent at most half its slots. Keep a
+// single bounded generation in the arena. When growth is possible, free
+// each old generation on rehash and the last before gathering result keys.
+// Grow after inserting the first key beyond half capacity. A duplicate
+// at the boundary needs no new slots, and rehash includes the new key.
+const initial_slot_limit = 1 << 20;
+
 // A group already has a representative in first-seen order. Keep only a
 // fingerprint and the group ID in the probe table. Always compare actual
 // keys on a fingerprint hit, including after growth.
 const GroupSlot = struct { hash: u32 = 0, id: u32 = std.math.maxInt(u32) };
 const empty_group = std.math.maxInt(u32);
 
-noinline fn rehashGroupTable(arena: std.mem.Allocator, slots: *[]GroupSlot) KError!void {
-    const next = try arena.alloc(GroupSlot, slots.len * 2);
+noinline fn rehashGroupTable(probes: std.mem.Allocator, slots: *[]GroupSlot) KError!void {
+    const next = try probes.alloc(GroupSlot, slots.len * 2);
     @memset(next, .{});
     const mask = next.len - 1;
     for (slots.*) |e| {
@@ -3368,18 +3377,18 @@ noinline fn rehashGroupTable(arena: std.mem.Allocator, slots: *[]GroupSlot) KErr
         while (next[i].id != empty_group) i = (i + 1) & mask;
         next[i] = e;
     }
+    probes.free(slots.*);
     slots.* = next;
 }
 
 noinline fn insertGroupHash(
-    arena: std.mem.Allocator,
+    probes: std.mem.Allocator,
     k_cols: []const *ObjHeader,
     classes: []const KeyClass,
     row: usize,
     slots: *[]GroupSlot,
     reps: *std.ArrayListUnmanaged(i32),
 ) KError!u32 {
-    if (reps.items.len * 2 >= slots.len) try rehashGroupTable(arena, slots);
     const mask = slots.len - 1;
     const h: u32 = @truncate(hashRowKeys(k_cols, classes, row));
     var i = h & mask;
@@ -3387,8 +3396,9 @@ noinline fn insertGroupHash(
         const e = slots.*[i];
         if (e.id == empty_group) {
             const id: u32 = @intCast(reps.items.len);
-            try reps.append(arena, @intCast(row));
+            try reps.append(probes, @intCast(row));
             slots.*[i] = .{ .hash = h, .id = id };
+            if (reps.items.len * 2 > slots.len) try rehashGroupTable(probes, slots);
             return id;
         }
         if (e.hash == h and rowKeysEqual(k_cols, k_cols, classes, @intCast(reps.items[e.id]), row)) return e.id;
@@ -3433,37 +3443,43 @@ noinline fn assignLut(
     return rep_buf[0..ng];
 }
 
+noinline fn growPacked(probes: std.mem.Allocator, ptbl: []PackedKeyEntry) KError![]PackedKeyEntry {
+    const new_cap = ptbl.len * 2;
+    const new_tbl = try probes.alloc(PackedKeyEntry, new_cap);
+    for (new_tbl) |*e| e.* = .{ .key = 0, .val = -1 };
+    const nmask = new_cap - 1;
+    for (ptbl) |e| {
+        if (e.val >= 0) {
+            var ns = @as(usize, @truncate(hashU64(e.key))) & nmask;
+            while (new_tbl[ns].val >= 0) ns = (ns + 1) & nmask;
+            new_tbl[ns] = e;
+        }
+    }
+    probes.free(ptbl);
+    return new_tbl;
+}
+
 // Two bit-packed columns or one precomputed mixed-radix offset per row.
-noinline fn assignPacked(arena: std.mem.Allocator, cols: []const *ObjHeader, gids: []u32) KError![]i32 {
+noinline fn assignPacked(probes: std.mem.Allocator, out_reps: *std.ArrayListUnmanaged(i32), cols: []const *ObjHeader, gids: []u32) KError![]i32 {
+    var rep_list: std.ArrayListUnmanaged(i32) = .empty;
+    // Keep the list local in the probe loop. Transfer ownership even on
+    // failure so the caller can release the last allocation.
+    defer out_reps.* = rep_list;
     const nrows = gids.len;
     const compact = cols.len > 2;
     const kd0 = asDense(cols[0]);
     const kd1 = asDense(cols[1]);
-    var rep_list: std.ArrayListUnmanaged(i32) = .empty;
     var p_cap: usize = 64;
-    const est = @min(nrows * 2, 1 << 20);
+    const est = @min(nrows * 2, initial_slot_limit);
     while (p_cap < est) p_cap <<= 1;
-    var ptbl = try arena.alloc(PackedKeyEntry, p_cap);
+    var ptbl = try probes.alloc(PackedKeyEntry, p_cap);
+    defer probes.free(ptbl);
     for (ptbl) |*e| e.* = .{ .key = 0, .val = -1 };
     const both_32 = !compact and (kd0.header.dtype == .i32 or kd0.header.dtype == .sym) and
         (kd1.header.dtype == .i32 or kd1.header.dtype == .sym);
     const s0: []const u32 = if (both_32) keyBits32(kd0) else &[_]u32{};
     const s1: []const u32 = if (both_32) keyBits32(kd1) else &[_]u32{};
     for (0..nrows) |i| {
-        if (rep_list.items.len * 2 >= ptbl.len) {
-            const new_cap = ptbl.len * 2;
-            const new_tbl = try arena.alloc(PackedKeyEntry, new_cap);
-            for (new_tbl) |*e| e.* = .{ .key = 0, .val = -1 };
-            const nmask = new_cap - 1;
-            for (ptbl) |e| {
-                if (e.val >= 0) {
-                    var ns = @as(usize, @truncate(hashU64(e.key))) & nmask;
-                    while (new_tbl[ns].val >= 0) ns = (ns + 1) & nmask;
-                    new_tbl[ns] = e;
-                }
-            }
-            ptbl = new_tbl;
-        }
         const pk: u64 = if (compact) gids[i] else if (both_32) ((@as(u64, s0[i]) << 32) | @as(u64, s1[i])) else pack2KeysAt(kd0, kd1, i);
         const mask = ptbl.len - 1;
         var slot = @as(usize, @truncate(hashU64(pk))) & mask;
@@ -3472,8 +3488,9 @@ noinline fn assignPacked(arena: std.mem.Allocator, cols: []const *ObjHeader, gid
             if (e.val < 0) {
                 const g: i32 = @intCast(rep_list.items.len);
                 ptbl[slot] = .{ .key = pk, .val = g };
-                try rep_list.append(arena, @intCast(i));
+                try rep_list.append(probes, @intCast(i));
                 gids[i] = @intCast(g);
+                if (rep_list.items.len * 2 > ptbl.len) ptbl = try growPacked(probes, ptbl);
                 break;
             }
             if (e.key == pk) {
@@ -3488,7 +3505,7 @@ noinline fn assignPacked(arena: std.mem.Allocator, cols: []const *ObjHeader, gid
 
 // Accumulate mixed-radix offsets in the ID buffer itself. A failed
 // range check leaves no state for the generic classifier to consume.
-noinline fn boundedRowIds(arena: std.mem.Allocator, cols: []const *ObjHeader, classes: []const KeyClass, ids: []u32) KError!?[]i32 {
+noinline fn boundedRowIds(probes: std.mem.Allocator, rep_list: *std.ArrayListUnmanaged(i32), arena: std.mem.Allocator, cols: []const *ObjHeader, classes: []const KeyClass, ids: []u32) KError!?[]i32 {
     const limit = std.math.maxInt(u32);
     var slots: usize = 1;
     const spans = try arena.alloc(IntKeySpan, cols.len);
@@ -3514,7 +3531,7 @@ noinline fn boundedRowIds(arena: std.mem.Allocator, cols: []const *ObjHeader, cl
         }
     }
     if (slots > std.math.clamp(ids.len, 65_536, 1 << 20))
-        return try assignPacked(arena, cols, ids);
+        return try assignPacked(probes, rep_list, cols, ids);
     const lut = try arena.alloc(u32, slots);
     @memset(lut, std.math.maxInt(u32));
     const reps = try arena.alloc(i32, @min(slots, ids.len));
@@ -3532,6 +3549,8 @@ noinline fn boundedRowIds(arena: std.mem.Allocator, cols: []const *ObjHeader, cl
 }
 
 noinline fn assignGroupIds(
+    rep_list: *std.ArrayListUnmanaged(i32),
+    probes: std.mem.Allocator,
     arena: std.mem.Allocator,
     id_allocator: std.mem.Allocator,
     k_cols: []const *ObjHeader,
@@ -3543,7 +3562,6 @@ noinline fn assignGroupIds(
 } {
     const gids = try id_allocator.alloc(u32, nrows);
     errdefer id_allocator.free(gids);
-    var rep_list: std.ArrayListUnmanaged(i32) = .empty;
     if (nrows == 0) return .{ .gids = gids, .rep_rows = &.{} };
 
     // Symbols from other columns can interleave with a compact key set.
@@ -3559,7 +3577,7 @@ noinline fn assignGroupIds(
     }
 
     if (@import("builtin").mode != .small and k_cols.len > 2) {
-        if (try boundedRowIds(arena, k_cols, classes, gids)) |reps|
+        if (try boundedRowIds(probes, rep_list, arena, k_cols, classes, gids)) |reps|
             return .{ .gids = gids, .rep_rows = reps };
     }
 
@@ -3579,14 +3597,15 @@ noinline fn assignGroupIds(
             }
         }
         if (canPack32Key(kd0) and canPack32Key(kd1)) {
-            return .{ .gids = gids, .rep_rows = try assignPacked(arena, k_cols, gids) };
+            return .{ .gids = gids, .rep_rows = try assignPacked(probes, rep_list, k_cols, gids) };
         }
     }
 
     var cap: usize = 64;
-    const init_est = @min(nrows * 2, 1 << 20);
+    const init_est = @min(nrows * 2, initial_slot_limit);
     while (cap < init_est) cap <<= 1;
-    var slots = try arena.alloc(GroupSlot, cap);
+    var slots = try probes.alloc(GroupSlot, cap);
+    defer probes.free(slots);
     @memset(slots, .{});
 
     if (k_cols.len == 1 and (k_cols[0].kind == .string_array or k_cols[0].dtype == .sym or k_cols[0].dtype == .i32)) {
@@ -3601,7 +3620,6 @@ noinline fn assignGroupIds(
                     continue;
                 }
             }
-            if (rep_list.items.len * 2 >= slots.len) try rehashGroupTable(arena, &slots);
             const hash: u32 = @truncate(if (raw) |keys| hashU64(keys[i]) else hashBytes(bytes));
             const mask = slots.len - 1;
             var slot = hash & mask;
@@ -3610,7 +3628,8 @@ noinline fn assignGroupIds(
                 if (e.id == empty_group) {
                     id.* = @intCast(rep_list.items.len);
                     slots[slot] = .{ .hash = hash, .id = id.* };
-                    try rep_list.append(arena, @intCast(i));
+                    try rep_list.append(probes, @intCast(i));
+                    if (rep_list.items.len * 2 > slots.len) try rehashGroupTable(probes, &slots);
                     break;
                 }
                 if (e.hash != hash) continue;
@@ -3647,7 +3666,7 @@ noinline fn assignGroupIds(
                     prev_gid = g;
                     continue;
                 }
-                const g = try insertGroupHash(arena, k_cols, classes, i, &slots, &rep_list);
+                const g = try insertGroupHash(probes, k_cols, classes, i, &slots, rep_list);
                 gids[i] = g;
                 cache_raw[cs] = raw;
                 cache_gid[cs] = g;
@@ -3660,7 +3679,7 @@ noinline fn assignGroupIds(
 
     // General Path 3: flat open-addressing hash table (multi-key, wide int, float, Wasm string)
     for (0..nrows) |i| {
-        gids[i] = try insertGroupHash(arena, k_cols, classes, i, &slots, &rep_list);
+        gids[i] = try insertGroupHash(probes, k_cols, classes, i, &slots, rep_list);
     }
     return .{ .gids = gids, .rep_rows = rep_list.items };
 }
@@ -3683,14 +3702,28 @@ fn rowClasses(arena: std.mem.Allocator, heap: *Heap, t: *TableView) KError![]Key
     return classes;
 }
 
-pub const RowGroups = struct { ids: []u32, reps: []i32 };
+pub const RowGroups = struct {
+    ids: []u32,
+    reps: []i32,
+    // LUT representatives are arena slices. Hash indexes grow a separate
+    // list with the probe allocator and keep its capacity for deallocation.
+    dynamic: std.ArrayListUnmanaged(i32),
+    allocator: std.mem.Allocator,
 
-pub fn classifyRows(arena: std.mem.Allocator, id_allocator: std.mem.Allocator, heap: *Heap, val: Value) KError!RowGroups {
+    pub fn releaseReps(self: *RowGroups) void {
+        self.dynamic.deinit(self.allocator);
+    }
+};
+
+pub fn classifyRows(arena: std.mem.Allocator, keep: bool, heap: *Heap, val: Value) KError!RowGroups {
     var t = try openTable(arena, heap, val);
     defer releaseTableCols(heap, t.cols);
     const classes = try rowClasses(arena, heap, &t);
-    const groups = try assignGroupIds(arena, id_allocator, t.cols, classes, t.nrows);
-    return .{ .ids = groups.gids, .reps = groups.rep_rows };
+    const probes = if (t.nrows > initial_slot_limit / 2) heap.backing else arena;
+    var dynamic: std.ArrayListUnmanaged(i32) = .empty;
+    errdefer dynamic.deinit(probes);
+    const groups = try assignGroupIds(&dynamic, probes, arena, if (keep) heap.backing else probes, t.cols, classes, t.nrows);
+    return .{ .ids = groups.gids, .reps = groups.rep_rows, .dynamic = dynamic, .allocator = probes };
 }
 
 pub fn findRows(heap: *Heap, lhs: Value, rhs: Value) KError!Value {

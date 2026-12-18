@@ -18,10 +18,89 @@ const FusedPlan = fusion_mod.FusedPlan;
 const FusedOp = fusion_mod.FusedOp;
 const FusedReduce = fusion_mod.FusedReduce;
 
+// Operation-local string IDs borrow their source bytes. Unlike a symbol
+// table this index starts empty and never releases individual names.
+pub const BorrowedNames = struct {
+    table: SymbolTable,
+
+    pub fn init(allocator: std.mem.Allocator) BorrowedNames {
+        return .{ .table = .{ .allocator = allocator } };
+    }
+
+    pub fn deinit(self: *BorrowedNames) void {
+        self.table.deinitIndex();
+    }
+
+    pub fn id(self: *BorrowedNames, name: []const u8) KError!u32 {
+        return self.table.add(name, false);
+    }
+
+    pub fn names(self: *const BorrowedNames) []const []const u8 {
+        return self.table.names.items;
+    }
+};
+
 pub const SymbolTable = struct {
     allocator: std.mem.Allocator,
-    names: std.ArrayListUnmanaged([]u8) = .empty,
-    map: std.StringHashMapUnmanaged(u32) = .empty,
+    names: std.ArrayListUnmanaged([]const u8) = .empty,
+    slots: []Slot = &.{},
+
+    // Keep the byte slices only in ID order. A slot caches the hash so
+    // growth never has to read the string payloads again.
+    const Slot = struct { hash: u32, id: u32 };
+    const vacant = std.math.maxInt(u32);
+
+    fn place(slots: []Slot, slot: Slot) void {
+        const mask = slots.len - 1;
+        var i = slot.hash & mask;
+        while (slots[i].id != vacant) i = (i + 1) & mask;
+        slots[i] = slot;
+    }
+
+    noinline fn grow(self: *SymbolTable) KError!void {
+        const slots = try self.allocator.alloc(Slot, @max(16, self.slots.len *| 2));
+        @memset(slots, .{ .hash = 0, .id = vacant });
+        for (self.slots) |slot| if (slot.id != vacant) place(slots, slot);
+        self.allocator.free(self.slots);
+        self.slots = slots;
+    }
+
+    fn digest(name: []const u8) u32 {
+        return @truncate(std.hash.Wyhash.hash(0, name));
+    }
+
+    noinline fn find(self: *const SymbolTable, name: []const u8, hash: u32) ?u32 {
+        if (self.slots.len == 0) return null;
+        const mask = self.slots.len - 1;
+        var i = hash & mask;
+        while (self.slots[i].id != vacant) : (i = (i + 1) & mask) {
+            const slot = self.slots[i];
+            if (slot.hash == hash and std.mem.eql(u8, self.nameOf(slot.id), name)) return slot.id;
+        }
+        return null;
+    }
+
+    // Failed JSON decoding must remove just the newly interned suffix,
+    // even if growing the index changed probe order. Never allocate here.
+    pub fn rollback(self: *SymbolTable, mark: usize) void {
+        const mask = self.slots.len - 1;
+        while (self.names.items.len > mark) {
+            const name = self.names.pop().?;
+            var hole = digest(name) & mask;
+            while (self.slots[hole].id != self.names.items.len) hole = (hole + 1) & mask;
+            self.allocator.free(name);
+            // Shift a displaced entry only when its probe crosses the hole.
+            var i = (hole + 1) & mask;
+            while (self.slots[i].id != vacant) : (i = (i + 1) & mask) {
+                const slot = self.slots[i];
+                if (((hole -% slot.hash) & mask) < ((i -% slot.hash) & mask)) {
+                    self.slots[hole] = slot;
+                    hole = i;
+                }
+            }
+            self.slots[hole].id = vacant;
+        }
+    }
 
     pub fn init(allocator: std.mem.Allocator) KError!SymbolTable {
         var st = SymbolTable{ .allocator = allocator };
@@ -33,23 +112,33 @@ pub const SymbolTable = struct {
 
     pub noinline fn deinit(self: *SymbolTable) void {
         for (self.names.items) |name| self.allocator.free(name);
+        self.deinitIndex();
+    }
+
+    noinline fn deinitIndex(self: *SymbolTable) void {
         self.names.deinit(self.allocator);
-        self.map.deinit(self.allocator);
+        self.allocator.free(self.slots);
     }
 
     pub noinline fn intern(self: *SymbolTable, name: []const u8) KError!u32 {
-        if (self.map.get(name)) |id| return id;
-        const owned = try self.allocator.dupe(u8, name);
-        errdefer self.allocator.free(owned);
+        return self.add(name, true);
+    }
+
+    noinline fn add(self: *SymbolTable, name: []const u8, own: bool) KError!u32 {
+        const hash = digest(name);
+        if (self.find(name, hash)) |id| return id;
+        if (self.names.items.len >= vacant) return error.OutOfMemory;
+        if (self.names.items.len >= self.slots.len - self.slots.len / 4) try self.grow();
+        try self.names.ensureUnusedCapacity(self.allocator, 1);
+        const owned = if (own) try self.allocator.dupe(u8, name) else name;
         const id: u32 = @intCast(self.names.items.len);
-        try self.names.append(self.allocator, owned);
-        errdefer _ = self.names.pop();
-        try self.map.put(self.allocator, owned, id);
+        self.names.appendAssumeCapacity(owned);
+        place(self.slots, .{ .hash = hash, .id = id });
         return id;
     }
 
     pub fn lookup(self: *const SymbolTable, name: []const u8) ?u32 {
-        return self.map.get(name);
+        return self.find(name, digest(name));
     }
 
     pub fn nameOf(self: *const SymbolTable, id: u32) []const u8 {
@@ -189,17 +278,19 @@ pub const ReductionOp = enum(u4) {
     selected_scalar,
     paired,
     grouped_sum,
+    contains,
+    lengths,
 
     pub fn selected(op: ReductionOp) bool {
         return op == .selected_stats or op == .selected_scalar;
     }
 
     pub fn hasLambda(op: ReductionOp) bool {
-        return op == .selected_stats or op == .filtered or op == .valid or op == .stats or op == .paired or op == .grouped_sum;
+        return op == .lengths or op == .contains or op == .selected_stats or op == .filtered or op == .valid or op == .stats or op == .paired or op == .grouped_sum;
     }
 
     pub fn hasParameter(op: ReductionOp) bool {
-        return op.selected() or op == .stats or op == .above or op == .filtered or op == .paired;
+        return op == .contains or op.selected() or op == .stats or op == .above or op == .filtered or op == .paired;
     }
 };
 
@@ -225,7 +316,7 @@ pub const Fields = packed struct(u16) {
 
 /// Operand b of fast_reduce. Register layout is input (or reader and
 /// arguments), optional parameter, optional selection
-/// (threshold and closure), keys, fallback reduction lambda.
+/// (threshold and closure), keys, fallback callable (lambda or count-each).
 pub const ReductionCall = packed struct(u8) {
     op: ReductionOp,
     argc: u3,
@@ -263,6 +354,71 @@ pub const Code = struct {
     source_start: if (locations) u32 else void = if (locations) 0 else {},
     arity: u8,
     num_regs: u8,
+
+    pub const TextEachPlan = struct {
+        separator: ?[]const u8,
+        field: ?u16,
+        intern: bool,
+    };
+
+    // Recognize a complete pure unary closure. The separator borrows either
+    // a constant of this code object or the caller's single-byte scratch.
+    pub inline fn textEachPlan(code: *const Code, names: bool, single: *[1]u8) ?TextEachPlan {
+        const ops = code.instructions.items(.inst);
+        if (code.arity != 1 or ops.len < 4) return null;
+        const field = ops[0].op == .load_int;
+        var rest = ops[@intFromBool(field)..];
+        if (rest[0].op != .move or rest[0].a != 0) return null;
+        var input = rest[0].dst;
+        rest = rest[1..];
+        if (names) {
+            const fmt = rest[0];
+            if (fmt.op != .monad_verb or fmt.a != input or fmt.b != @backingInt(VerbKind.dollar)) return null;
+            input = fmt.dst;
+            rest = rest[1..];
+        }
+
+        var sep: ?[]const u8 = null;
+        if (rest.len == 5 or (field and rest.len == 7)) {
+            const literal, const scan, const call = rest[0..3].*;
+            if (literal.op != .load_const or literal.dst == input or
+                scan.op != .make_adverb or scan.a != literal.dst or scan.b != @backingInt(AdverbKind.scan) or
+                call.op != .call or call.a != scan.dst or call.b != 1 or input != call.a + 1) return null;
+            const val = code.consts[literal.uimm16()];
+            if (val.isChar()) {
+                single[0] = val.asChar();
+                sep = single;
+            } else {
+                if (!val.isObj() or val.asObj().kind != .dense_array or val.asObj().rank != 1) return null;
+                const bytes = array_mod.contiguousSlice(.u8, val.asObj()) orelse return null;
+                if (bytes.len == 0) return null;
+                sep = bytes;
+            }
+            input = call.dst;
+            rest = rest[3..];
+        }
+        const intern = rest.len == 4;
+        if (field) {
+            if (sep == null or ops[0].imm16() < 0 or (rest.len != 2 and !intern)) return null;
+            const index = rest[0];
+            if (index.op != .call or index.a != input or index.b != 1 or ops[0].dst != input + 1) return null;
+            // The literal index must survive preparation of the split.
+            for (ops[1 .. ops.len - rest.len]) |op| if (op.dst == ops[0].dst) return null;
+            if (intern) {
+                const target = rest[1];
+                const cast = rest[2];
+                if (target.op != .load_const or target.dst == index.dst or cast.op != .cast or
+                    cast.a != target.dst or cast.b != index.dst) return null;
+                const symbol = code.consts[target.uimm16()];
+                if (!symbol.isSym() or symbol.asSym() != 0) return null;
+            }
+        } else if (rest.len != 2 or rest[0].op != .monad_verb or rest[0].a != input or
+            rest[0].b != @backingInt(VerbKind.hash)) return null;
+        const ret = rest[rest.len - 1];
+        if (ret.op != .ret or ret.dst != rest[rest.len - 2].dst) return null;
+
+        return .{ .separator = sep, .field = if (field) @intCast(ops[0].imm16()) else null, .intern = intern };
+    }
 
     pub fn retain(self: *Code) *Code {
         self.refs += 1;
@@ -399,7 +555,7 @@ const Compiler = struct {
         self.next_reg = mark;
     }
 
-    fn declareLocal(self: *Compiler, name: []const u8) KError!u8 {
+    noinline fn declareLocal(self: *Compiler, name: []const u8) KError!u8 {
         return self.declareLocalInit(name, true);
     }
 
@@ -878,6 +1034,9 @@ const Compiler = struct {
                         }
                         if (try self.compileReduction(args[0], dst, .filtered, a.callee)) return;
                     }
+                    if (self.ast.nodes.items[args[0]] == .apply and self.isCountEach(a.callee)) {
+                        if (try self.compileReduction(args[0], dst, .lengths, a.callee)) return;
+                    }
                     // Give a direct file projection priority over predicate fusion.
                     const adverb = self.matchFastAdverb1(a.callee);
                     if (adverb) |fast_op| {
@@ -1310,7 +1469,7 @@ const Compiler = struct {
         k_node: NodeIdx,
     };
 
-    fn matchesColumn(self: *const Compiler, idx: NodeIdx, name: []const u8) bool {
+    noinline fn matchesColumn(self: *const Compiler, idx: NodeIdx, name: []const u8) bool {
         const node = self.ast.nodes.items[idx];
         if (node != .apply or node.apply.args_len != 1) return false;
         const obj = self.ast.nodes.items[node.apply.callee];
@@ -1427,6 +1586,25 @@ const Compiler = struct {
         return null;
     }
 
+    inline fn adverbBase(self: *const Compiler, idx: NodeIdx, kind: AdverbKind) ?NodeIdx {
+        const node = self.ast.nodes.items[idx];
+        if (node != .adverb_mod or node.adverb_mod.adverb != kind) return null;
+        return node.adverb_mod.base;
+    }
+
+    noinline fn isCountEach(self: *const Compiler, idx: NodeIdx) bool {
+        const base = self.ast.nodes.items[self.adverbBase(idx, .each) orelse return false];
+        return base == .verb and base.verb.kind == .hash;
+    }
+
+    // 1 < {#("literal"\x)}'x. Both lambdas must use their own argument.
+    noinline fn adverbOnX(self: *const Compiler, idx: NodeIdx, kind: AdverbKind) ?NodeIdx {
+        const nodes = self.ast.nodes.items;
+        const call = nodes[idx];
+        if (call != .apply or call.apply.args_len != 1 or !self.isX(self.ast.extraSlice(call.apply.args_start, 1)[0])) return null;
+        return self.adverbBase(call.apply.callee, kind);
+    }
+
     noinline fn compileReduction(self: *Compiler, idx: NodeIdx, dst: u8, requested: ReductionOp, lambda: ?NodeIdx) KError!bool {
         const nodes = self.ast.nodes.items;
         var op = requested;
@@ -1445,6 +1623,7 @@ const Compiler = struct {
             source = self.ast.extraSlice(arg.apply.args_start, 1)[0];
         }
         const file = self.projection(source);
+        if (op == .lengths and (file == null or selection != null)) return false;
         if (file == null and lambda == null and selection == null) return false;
         var fields = Fields{};
         var names: ?NodeIdx = null;
@@ -1453,8 +1632,8 @@ const Compiler = struct {
             limit = nodes[idx].dyad.rhs;
             op = .above;
         }
-        if (lambda) |l| {
-            const f = nodes[l].lambda;
+        if (op != .lengths and lambda != null) {
+            const f = nodes[lambda.?].lambda;
             if (f.explicit_params or f.implicit_arity != 1) return false;
             const body = nodes[f.body];
             if (body == .dyad and body.dyad.verb == .bang) {
@@ -1464,6 +1643,16 @@ const Compiler = struct {
                 if (fields.len != keys.sym_vec_lit.tok_count) return false;
                 names = body.dyad.lhs;
                 op = .stats;
+            } else if (file != null and body == .dyad and body.dyad.verb == .lt) {
+                const one = nodes[body.dyad.lhs];
+                if (one != .int_lit or one.int_lit != 1) return false;
+                const inner = nodes[self.adverbOnX(body.dyad.rhs, .each) orelse return false];
+                if (inner != .lambda or inner.lambda.explicit_params or inner.lambda.implicit_arity != 1) return false;
+                const count = nodes[inner.lambda.body];
+                if (count != .monad or count.monad.verb != .hash) return false;
+                limit = self.adverbOnX(count.monad.rhs, .scan) orelse return false;
+                if (nodes[limit.?] != .string_lit) return false;
+                op = .contains;
             } else if (body == .list) {
                 fields = self.matchFields(f.body) orelse return false;
                 op = .stats;
@@ -1491,7 +1680,7 @@ const Compiler = struct {
         // For resident data a count is free. Keep a single distinct
         // reduction on its existing specialized path.
         if (file == null and op == .stats and @popCount(fields.mask & 7) < 2) return false;
-        if (limit) |i| if (nodes[i] != .int_lit or nodes[i].int_lit == value_mod.int_null) return false;
+        if (op != .contains) if (limit) |i| if (nodes[i] != .int_lit or nodes[i].int_lit == value_mod.int_null) return false;
         const mark = self.next_reg;
         defer self.freeRegTo(mark);
         const call = ReductionCall{ .op = op, .argc = if (file) |p| @intCast(p.args.len) else 0, .named = names != null };
@@ -1516,9 +1705,8 @@ const Compiler = struct {
     }
 
     noinline fn matchFastGroup(self: *const Compiler, callee_idx: NodeIdx, arg_idx: NodeIdx) ?FastGroupMatch {
-        const callee = self.ast.nodes.items[callee_idx];
-        if (callee != .adverb_mod or callee.adverb_mod.adverb != .each) return null;
-        const inner = self.ast.nodes.items[callee.adverb_mod.base];
+        const inner_idx = self.adverbBase(callee_idx, .each) orelse return null;
+        const inner = self.ast.nodes.items[inner_idx];
         const arg = self.ast.nodes.items[arg_idx];
 
         // `#' =k`
@@ -1538,8 +1726,7 @@ const Compiler = struct {
         }
 
         // `(+/'|&/'||/') v@=k` or `v[=k]`
-        if (inner != .adverb_mod or inner.adverb_mod.adverb != .over) return null;
-        const base = self.ast.nodes.items[inner.adverb_mod.base];
+        const base = self.ast.nodes.items[self.adverbBase(inner_idx, .over) orelse return null];
         if (base != .verb) return null;
         const op: Opcode = switch (base.verb.kind) {
             .plus => .fast_group_sum,
@@ -1895,7 +2082,7 @@ const Compiler = struct {
         };
     }
 
-    fn matchMathBuiltinName(name: []const u8) ?u3 {
+    noinline fn matchMathBuiltinName(name: []const u8) ?u3 {
         if (std.mem.eql(u8, name, "exp")) return 0;
         if (std.mem.eql(u8, name, "log")) return 1;
         if (std.mem.eql(u8, name, "sin")) return 2;

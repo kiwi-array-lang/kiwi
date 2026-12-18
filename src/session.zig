@@ -1173,6 +1173,12 @@ noinline fn projectedReduction(vm: *Vm, callee: Value, args: []const Value, op: 
         .sum => .auto_sum,
         .min, .max => .{ .extreme = op == .max },
         .stats, .selected_stats, .selected_scalar => .{ .fields = .{ .list = compile_mod.Fields.fromParam(param.?), .selected = op.selected(), .above = if (threshold) |v| v.asInt() else null } },
+        .lengths => .lengths,
+        .contains => blk: {
+            const literal = array_mod.contiguousSlice(.u8, param.?.asObj()) orelse return null;
+            if (literal.len == 0) return null;
+            break :blk .{ .contains = literal };
+        },
         .grouped_sum => .grouped_sum,
         .paired => .{ .paired = if (param.?.isInt()) @floatFromInt(param.?.asInt()) else param.?.asFloat() },
         else => .{ .predicate = .{ .op = op, .limit = if (param) |v| v.asInt() else 0 } },
@@ -1764,13 +1770,36 @@ fn nativeFromJson(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!Value {
     // Failed documents must not permanently intern their keys.
     const symbols = vm.symbols;
     const mark = symbols.names.items.len;
-    errdefer while (symbols.names.items.len > mark) {
-        const name = symbols.names.pop().?;
-        _ = symbols.map.remove(name);
-        symbols.allocator.free(name);
-    };
+    errdefer symbols.rollback(mark);
     return try decodeJson(vm, dense.payloadConst(.u8));
 }
+
+// A string or key vector is always reachable through the value stack or
+// a finished container. Borrow it only for this decode. A hit returns an
+// owned reference, so normal copy-on-write rules still apply.
+const JsonCache = struct {
+    misses: u8 = 0,
+    strings: [8]?*DenseHeader = @splat(null),
+    keys: [8]?*DenseHeader = @splat(null),
+
+    noinline fn copy(self: *JsonCache, heap: *Heap, comptime dt: heap_mod.DType, items: []const dt.ElemType()) KError!Value {
+        // Bound comparisons even on long, mostly identical text.
+        if (items.len > 64) return array_mod.fromSlice(heap, dt, items);
+        const slots = if (dt == .sym) &self.keys else &self.strings;
+        const first = if (items.len == 0) 0 else items[0];
+        const slot = &slots[(3 * items.len +% first) % slots.len];
+        if (slot.*) |d| {
+            if (std.mem.eql(dt.ElemType(), d.payloadConst(dt), items)) {
+                if (dt == .u8) self.misses = 0;
+                return heap.retain(Value.obj(&d.header));
+            }
+        }
+        const v = try array_mod.fromSlice(heap, dt, items);
+        if (dt == .u8) self.misses += 1;
+        slot.* = @fieldParentPtr("header", v.asObj());
+        return v;
+    }
+};
 
 const JsonFrame = struct {
     object: bool,
@@ -1791,14 +1820,34 @@ const JsonFrame = struct {
         if (self.seen.count() == keys.len) return error.Parse;
     }
 
-    noinline fn finish(f: *JsonFrame, heap: *Heap, items: []const Value, keys: []const u32) KError!Value {
+    noinline fn finish(f: *JsonFrame, heap: *Heap, cache: *JsonCache, items: []const Value, keys: []const u32) KError!Value {
         const list = try table_mod.packAtoms(heap, items) orelse try array_mod.fromSlice(heap, .val, items);
         if (!f.object) return list;
         defer heap.release(list);
-        const names = try array_mod.fromSlice(heap, .sym, keys);
+        const names = try cache.copy(heap, .sym, keys);
         defer heap.release(names);
         const dict = try heap.allocDict(names, list);
         return Value.obj(&dict.header);
+    }
+};
+
+// Each entry in values owns one reference until its container is built.
+const JsonScratch = struct {
+    frames: std.ArrayList(JsonFrame) = .empty,
+    keys: std.ArrayList(u32) = .empty,
+    values: std.ArrayList(Value) = .empty,
+    // Reassemble escaped strings only. Other tokens borrow the input.
+    text: std.ArrayList(u8) = .empty,
+    cache: JsonCache = .{},
+
+    noinline fn deinit(self: *JsonScratch, vm: *Vm) void {
+        const a = vm.allocator;
+        for (self.frames.items) |*f| f.seen.deinit(a);
+        self.frames.deinit(a);
+        self.keys.deinit(a);
+        for (self.values.items) |v| vm.heap.release(v);
+        self.values.deinit(a);
+        self.text.deinit(a);
     }
 };
 
@@ -1807,39 +1856,27 @@ fn decodeJson(vm: *Vm, input: []const u8) KError!Value {
     const heap = vm.heap;
     var scanner = std.json.Scanner.initCompleteInput(a, input);
     defer scanner.deinit();
-    // Open containers share scratch space. Each value on the stack owns one reference.
-    var frames: std.ArrayList(JsonFrame) = .empty;
-    defer {
-        for (frames.items) |*f| f.seen.deinit(a);
-        frames.deinit(a);
-    }
-    var keys: std.ArrayList(u32) = .empty;
-    defer keys.deinit(a);
-    var values: std.ArrayList(Value) = .empty;
-    defer {
-        for (values.items) |v| heap.release(v);
-        values.deinit(a);
-    }
-
-    // Complete input lets us borrow numbers and unescaped strings. Reuse
-    // one buffer for the fragments the scanner emits around escapes.
-    var text: std.ArrayList(u8) = .empty;
-    defer text.deinit(a);
+    var scratch: JsonScratch = .{};
+    defer scratch.deinit(vm);
+    const frames = &scratch.frames;
+    const values = &scratch.values;
+    const keys = &scratch.keys;
+    const text = &scratch.text;
     while (true) {
         var token = scanner.next() catch |err|
             return if (err == error.OutOfMemory) error.OutOfMemory else error.Parse;
         defer if (token == .string) text.clearRetainingCapacity();
         switch (token) {
             .partial_string => |s| {
-                try appendJsonText(a, &text, s);
+                try appendJsonText(a, text, s);
                 continue;
             },
             inline .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => |bytes| {
-                try appendJsonText(a, &text, &bytes);
+                try appendJsonText(a, text, &bytes);
                 continue;
             },
             .string => |s| if (text.items.len != 0) {
-                try appendJsonText(a, &text, s);
+                try appendJsonText(a, text, s);
                 token = .{ .string = text.items };
             },
             .end_of_document => return values.pop() orelse error.Parse,
@@ -1847,7 +1884,7 @@ fn decodeJson(vm: *Vm, input: []const u8) KError!Value {
                 var f = frames.pop().?;
                 defer f.seen.deinit(a);
                 const items = values.items[f.values..];
-                const result = try f.finish(heap, items, keys.items[f.keys..]);
+                const result = try f.finish(heap, &scratch.cache, items, keys.items[f.keys..]);
                 for (items) |v| heap.release(v);
                 values.shrinkRetainingCapacity(f.values);
                 keys.shrinkRetainingCapacity(f.keys);
@@ -1876,17 +1913,30 @@ fn decodeJson(vm: *Vm, input: []const u8) KError!Value {
             },
             .null => Value.nil(),
             .true, .false => Value.fromBool(token == .true),
-            .string => |str| try array_mod.fromSlice(heap, .u8, str),
-            .number => |s| switch (std.json.Value.parseFromNumberSlice(s)) {
-                .integer => |i| try heap.intValue(i),
-                .float => |f| Value.float(f),
-                .number_string => Value.float(std.fmt.parseFloat(f64, s) catch return error.Parse),
-                else => unreachable,
-            },
+            // Stop probing when consecutive misses suggest high cardinality.
+            .string => |str| if (scratch.cache.misses >= 16)
+                try array_mod.fromSlice(heap, .u8, str)
+            else
+                try scratch.cache.copy(heap, .u8, str),
+            .number => |s| try jsonNumber(heap, s),
             else => unreachable,
         };
         values.appendAssumeCapacity(value);
     }
+}
+
+// Scanner validated the grammar. Zig classifies -0 as floating point.
+// Integer overflow follows the same float fallback as std.json.Value.
+inline fn jsonNumber(heap: *Heap, s: []const u8) KError!Value {
+    if (std.json.isNumberFormattedLikeAnInteger(s)) {
+        if (s.len <= 9 and s[0] != '-') {
+            var n: i32 = 0;
+            for (s) |c| n = n * 10 + (c - '0');
+            return heap.intValue(n);
+        }
+        if (std.fmt.parseInt(i64, s, 10)) |n| return heap.intValue(n) else |_| {}
+    }
+    return Value.float(std.fmt.parseFloat(f64, s) catch return error.Parse);
 }
 
 noinline fn appendJsonText(a: std.mem.Allocator, text: *std.ArrayList(u8), bytes: []const u8) KError!void {

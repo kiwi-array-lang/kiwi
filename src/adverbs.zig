@@ -17,7 +17,9 @@ const DenseHeader = heap_mod.DenseHeader;
 const AdverbKind = heap_mod.AdverbKind;
 const Vm = vm_mod.Vm;
 
-const isArray = table_mod.isArray;
+inline fn isArray(v: Value) bool {
+    return array_mod.asArrayHeader(v) != null;
+}
 
 pub fn evalAdverb(vm: *Vm, base: Value, adverb: AdverbKind, args: []const Value) KError!Value {
     if (args.len == 0) return error.Arity;
@@ -598,6 +600,38 @@ noinline fn binSearch(vm: *Vm, sorted: *const heap_mod.ObjHeader, query: Value) 
     return heap.intValue(@as(i64, @intCast(lo)) - 1);
 }
 
+// Borrow only for a pure count or field selection. Never expose a slice to
+// user code. Unknown bytecode shapes go through normal each dispatch.
+noinline fn textEach(vm: *Vm, base: Value, x: Value) KError!?Value {
+    const hdr = x.asObj();
+    const names = hdr.kind == .dense_array and hdr.dtype == .sym;
+    if (!names and hdr.kind != .string_array) return null;
+    const cl: *const heap_mod.ClosureObj = @fieldParentPtr("header", base.asHeapHeader());
+    if (cl.payload != .bytecode) return null;
+    const code: *const compile_mod.Code = cl.payload.bytecode.code;
+    var single: [1]u8 = undefined;
+    const plan = code.textEachPlan(names, &single) orelse return null;
+
+    const dense: *const DenseHeader = @fieldParentPtr("header", hdr);
+    const strings: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
+    const len = if (names) dense.len else strings.len;
+    if (len == 0) return null;
+    const out = try table_mod.ValListBuilder.init(vm.heap, len);
+    errdefer out.deinit();
+    for (out.slots, 0..) |*slot, i| {
+        try vm.checkCancelled();
+        const text = if (names) vm.symbols.nameOf(dense.payloadConst(.sym)[i]) else strings.sliceAt(i);
+        if (plan.field) |index| {
+            const part = splitField(text, plan.separator.?, index);
+            slot.* = if (plan.intern) Value.sym(try vm.symbols.intern(part)) else try array_mod.fromString(vm.heap, part);
+            continue;
+        }
+        const count = if (plan.separator) |delimiter| 1 + splitMatches(text, delimiter) else text.len;
+        slot.* = try vm.heap.intValue(@intCast(count));
+    }
+    return try out.finishTighten();
+}
+
 noinline fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
     const heap = vm.heap;
     if (args.len == 1) {
@@ -700,6 +734,10 @@ noinline fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
                     }
                 }
             }
+        }
+
+        if (@import("builtin").mode != .small and hdr.rank == 1 and base.tag() == .closure and vm.max_steps == 0) {
+            if (vm.useShortcuts()) if (try textEach(vm, base, x)) |result| return result;
         }
 
         // Count each directly on string offsets or borrowed list elements.
@@ -951,6 +989,34 @@ noinline fn slidingWindows(vm: *Vm, width_arg: i64, x: Value, apply: ?Value) KEr
     return out.finishTighten();
 }
 
+// Compare overlapping slices, then insert the implicit seed at bit zero.
+// The last word has no input when len is 1 modulo 64.
+noinline fn comparePrior(heap: *Heap, op: kernels.CompareOp, hdr: *const heap_mod.ObjHeader, n: usize) KError!?Value {
+    if (hdr.dtype != .i64 and hdr.dtype != .i32 and !(hdr.dtype == .sym and op == .equal)) return null;
+    const raw = array_mod.contiguousBytes(hdr) orelse return null;
+    const out = try heap.allocDense(.bit, n, null);
+    const words = out.payloadMut(.bit);
+    words[words.len - 1] = 0;
+    var carry: u64 = 0;
+    // Symbol ids support equality only. Ordering requires the symbol text.
+    switch (hdr.dtype) {
+        inline .i64, .i32, .sym => |dt| {
+            const T = if (dt == .i64) i64 else i32;
+            const src = @as([*]const T, @ptrCast(@alignCast(raw)))[0..n];
+            if (dt == .i64) carry = @intFromBool(op == .equal and src[0] == value_mod.int_null);
+            if (dt == .sym) carry = @intFromBool(src[0] == 0);
+            kernels.compareWordRange(T, op, src[1..], src[0 .. n - 1], words, 0, heap_mod.DType.bitWordCount(n - 1), n - 1);
+        },
+        else => unreachable,
+    }
+    for (words) |*word| {
+        const next = word.* >> 63;
+        word.* = (word.* << 1) | carry;
+        carry = next;
+    }
+    return Value.obj(&out.header);
+}
+
 noinline fn evalEachPrior(vm: *Vm, base: Value, args: []const Value) KError!Value {
     const heap = vm.heap;
     if (base.isInt() and args.len == 1) return slidingWindows(vm, base.asInt(), args[0], null);
@@ -996,6 +1062,14 @@ noinline fn evalEachPrior(vm: *Vm, base: Value, args: []const Value) KError!Valu
             else => false,
         };
         if (len == 0) return array_mod.initDense(heap, if (comparison) .bit else hdr.dtype, 0);
+        if (comparison) {
+            const op: kernels.CompareOp = switch (base.asBuiltin()) {
+                .less => .less,
+                .more => .more,
+                else => .equal,
+            };
+            if (vm.useShortcuts()) if (try comparePrior(heap, op, hdr, len)) |result| return result;
+        }
         const out = try table_mod.ValListBuilder.init(heap, len);
         errdefer out.deinit();
         const first = try array_mod.getAxis0Item(heap, hdr, 0);
@@ -1142,6 +1216,39 @@ noinline fn stringJoin(heap: *Heap, sep_val: Value, list_val: Value) KError!Valu
     return array_mod.fromSlice(heap, .u8, out.items);
 }
 
+// Missing string-array entries index as empty byte vectors.
+const Split = struct {
+    text: []const u8,
+    sep: []const u8,
+    pos: ?usize = 0,
+
+    noinline fn next(self: *Split) ?[]const u8 {
+        const start = self.pos orelse return null;
+        const end = array_mod.findBytes(self.text, start, self.sep) orelse {
+            self.pos = null;
+            return self.text[start..];
+        };
+        self.pos = end + self.sep.len;
+        return self.text[start..end];
+    }
+};
+
+noinline fn splitField(text: []const u8, sep: []const u8, field: usize) []const u8 {
+    var it = Split{ .text = text, .sep = sep };
+    for (0..field) |_| _ = it.next() orelse return "";
+    return it.next() orelse "";
+}
+
+noinline fn splitMatches(text: []const u8, sep: []const u8) usize {
+    var matches: usize = 0;
+    var search_pos: usize = 0;
+    while (array_mod.findBytes(text, search_pos, sep)) |hit| {
+        matches += 1;
+        search_pos = hit + sep.len;
+    }
+    return matches;
+}
+
 noinline fn stringSplit(heap: *Heap, sep_val: Value, str_val: Value) KError!Value {
     if (!isArray(str_val) or str_val.asObj().dtype != .u8) return error.Type;
     const str_dense = try array_mod.ensureDense(heap, @constCast(str_val.asObj()));
@@ -1154,19 +1261,19 @@ noinline fn stringSplit(heap: *Heap, sep_val: Value, str_val: Value) KError!Valu
     const sep = try extractSepSlice(heap, sep_val, &sep_single, &sep_owned);
 
     if (sep.len > 0 and text.len <= std.math.maxInt(u32)) {
-        var matches: usize = 0;
-        var search_pos: usize = 0;
-        while (std.mem.indexOfPos(u8, text, search_pos, sep)) |hit| {
-            matches += 1;
-            search_pos = hit + sep.len;
-        }
+        const matches = splitMatches(text, sep);
         const n_parts = matches + 1;
         const total_bytes = text.len - matches * sep.len;
         const sa = try heap.allocStringArray(n_parts, total_bytes);
         var bpos: usize = 0;
         var idx: usize = 0;
         sa.offsets[0] = 0;
-        var it = std.mem.splitSequence(u8, text, sep);
+        if (matches == 0) {
+            @memcpy(sa.bytes, text);
+            sa.offsets[1] = @intCast(text.len);
+            return Value.obj(&sa.header);
+        }
+        var it = Split{ .text = text, .sep = sep };
         while (it.next()) |chunk| {
             if (chunk.len > 0) {
                 @memcpy(sa.bytes[bpos .. bpos + chunk.len], chunk);
@@ -1185,11 +1292,13 @@ noinline fn stringSplit(heap: *Heap, sep_val: Value, str_val: Value) KError!Valu
     }
 
     if (sep.len == 0) {
-        for (text) |c| try parts.append(heap.backing, try array_mod.fromSlice(heap, .u8, &.{c}));
+        try parts.ensureTotalCapacityPrecise(heap.backing, text.len);
+        for (text) |c| parts.appendAssumeCapacity(try array_mod.fromSlice(heap, .u8, &.{c}));
     } else {
-        var it = std.mem.splitSequence(u8, text, sep);
+        var it = Split{ .text = text, .sep = sep };
         while (it.next()) |chunk| {
-            try parts.append(heap.backing, try array_mod.fromSlice(heap, .u8, chunk));
+            try parts.ensureUnusedCapacity(heap.backing, 1);
+            parts.appendAssumeCapacity(try array_mod.fromSlice(heap, .u8, chunk));
         }
     }
     return listFromSliceTighten(heap, parts.items);

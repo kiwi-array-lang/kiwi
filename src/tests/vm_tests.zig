@@ -161,3 +161,67 @@ test "fuzz lex -> parse -> compile -> VM on arbitrary bytes (no panic, step-boun
         },
     });
 }
+
+test "literal mask on a rebound file reader keeps the original lambda" {
+    const alloc = std.testing.allocator;
+    var heap = Heap.init(alloc, 0);
+    defer heap.deinit();
+    var syms = try SymbolTable.init(alloc);
+    defer syms.deinit();
+    var vm = try Vm.init(alloc, &heap, &syms);
+    defer vm.deinit();
+
+    const result = try vm.evalSource(
+        \\readparquet:{[a;b](,`s)!,("baa";"no";"aa")};m:{1<{#("aa"\x)}'x}[readparquet["ignored";`s][`s]];(+/m)+ +/&m
+    );
+    defer heap.release(result);
+    try std.testing.expectEqual(@as(i64, 4), result.asInt());
+}
+
+test "symbol IDs survive full hash collisions, growth and suffix rollback" {
+    var syms = try SymbolTable.init(std.testing.allocator);
+    defer syms.deinit();
+    const a = "key85982";
+    const b = "key146395";
+    try std.testing.expectEqual(@as(u32, @truncate(std.hash.Wyhash.hash(0, a))), @as(u32, @truncate(std.hash.Wyhash.hash(0, b))));
+    const first = try syms.intern(a);
+    const binary = try syms.intern("a\x00b");
+    const mark = syms.names.items.len;
+    const second = try syms.intern(b);
+    try std.testing.expect(first != second);
+    var buf: [32]u8 = undefined;
+    for (0..4096) |i| _ = try syms.intern(try std.fmt.bufPrint(&buf, "temp{d}", .{i}));
+    try std.testing.expectEqual(second, syms.lookup(b).?);
+    try std.testing.expectEqual(first, syms.lookup(a).?);
+    syms.rollback(1000);
+    for (syms.names.items, 0..) |name, i| try std.testing.expectEqual(i, syms.lookup(name).?);
+    syms.rollback(mark);
+    try std.testing.expect(syms.lookup(b) == null);
+    try std.testing.expect(syms.lookup("temp0") == null);
+    try std.testing.expectEqual(binary, syms.lookup("a\x00b").?);
+    try std.testing.expectEqual(first, try syms.intern(a));
+    try std.testing.expectEqual(second, try syms.intern(b));
+    try std.testing.expectEqualStrings(b, syms.nameOf(second));
+}
+
+fn borrowedKeys(allocator: std.mem.Allocator) !void {
+    var names = compile_mod.BorrowedNames.init(allocator);
+    defer names.deinit();
+    // These have the same low 32 hash bits. The empty key is not reserved.
+    const words = [_][]const u8{ "key85982", "key146395", "", "a\x00b", "a" };
+    for (words, 0..) |word, i| try std.testing.expectEqual(i, try names.id(word));
+    var storage: [128][2]u8 = undefined;
+    for (&storage, 0..) |*word, i| {
+        word.* = .{ @intCast(i), 0 };
+        try std.testing.expectEqual(i + words.len, try names.id(word));
+    }
+    for (words, 0..) |word, i| {
+        try std.testing.expectEqual(i, try names.id(word));
+        try std.testing.expectEqualStrings(word, names.names()[i]);
+    }
+    try std.testing.expectEqual(words.len + storage.len, names.names().len);
+}
+
+test "borrowed byte keys preserve insertion order and survive collisions and failed growth" {
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, borrowedKeys, .{});
+}

@@ -324,7 +324,7 @@ pub const StridedView = struct {
 
     /// True iff elements in logical row-major order occupy a single forward
     /// contiguous span `base[elem_offset .. elem_offset + len]`.
-    pub fn isContiguous(self: *const StridedView) bool {
+    pub noinline fn isContiguous(self: *const StridedView) bool {
         if (self.len <= 1) return true;
         var expected: isize = 1;
         var axis: usize = self.header.rank;
@@ -603,7 +603,7 @@ pub const Heap = struct {
         return self.pool.budget_bytes != 0;
     }
 
-    pub fn intValue(self: *Heap, v: i64) KError!Value {
+    pub noinline fn intValue(self: *Heap, v: i64) KError!Value {
         if (Value.fitsInlineInt(v)) return Value.inlineInt(v);
         const box = try self.backing.create(BoxedInt);
         box.* = .{

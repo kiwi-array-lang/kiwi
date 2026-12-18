@@ -17,7 +17,7 @@ fn minimalPanic(msg: []const u8, _: ?usize) noreturn {
     std.c._exit(1);
 }
 
-fn writeAllFd(fd: c_int, data: []const u8) void {
+noinline fn writeAllFd(fd: c_int, data: []const u8) void {
     var off: usize = 0;
     while (off < data.len) {
         const n = std.c.write(fd, data.ptr + off, data.len - off);
@@ -30,7 +30,7 @@ fn writeTrace(line: []const u8) void {
     writeAllFd(std.c.STDOUT_FILENO, line);
 }
 
-fn writeLineFd(fd: c_int, text: []const u8) void {
+noinline fn writeLineFd(fd: c_int, text: []const u8) void {
     writeAllFd(fd, text);
     writeAllFd(fd, "\n");
 }
@@ -68,13 +68,6 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
     const alloc = std.heap.c_allocator;
 
     const arg_count: usize = if (argc > 0) @intCast(argc) else 0;
-    var args_list: std.ArrayListUnmanaged([]const u8) = .empty;
-    defer args_list.deinit(alloc);
-    try args_list.ensureTotalCapacity(alloc, arg_count);
-    for (0..arg_count) |ai| {
-        args_list.appendAssumeCapacity(std.mem.span(argv[ai]));
-    }
-
     var workers: usize = kiwi.morsel.defaultWorkerCount();
     var gpu_mode: kiwi.GpuMode = .off;
     var exprs: std.ArrayListUnmanaged([]const u8) = .empty;
@@ -82,14 +75,14 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
     var script_path: ?[]const u8 = null;
 
     var i: usize = 1;
-    while (i < args_list.items.len) : (i += 1) {
-        const a = args_list.items[i];
-        if (std.mem.eql(u8, a, "-e") and i + 1 < args_list.items.len) {
+    while (i < arg_count) : (i += 1) {
+        const a = std.mem.span(argv[i]);
+        if (std.mem.eql(u8, a, "-e") and i + 1 < arg_count) {
             i += 1;
-            try exprs.append(alloc, args_list.items[i]);
-        } else if (std.mem.eql(u8, a, "--workers") and i + 1 < args_list.items.len) {
+            try exprs.append(alloc, std.mem.span(argv[i]));
+        } else if (std.mem.eql(u8, a, "--workers") and i + 1 < arg_count) {
             i += 1;
-            const w_arg = args_list.items[i];
+            const w_arg = std.mem.span(argv[i]);
             if (std.mem.eql(u8, w_arg, "auto")) {
                 workers = kiwi.morsel.defaultWorkerCount();
             } else {
@@ -98,9 +91,9 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
             }
         } else if (std.mem.eql(u8, a, "--gpu")) {
             gpu_mode = .metal;
-        } else if (std.mem.eql(u8, a, "--device") and i + 1 < args_list.items.len) {
+        } else if (std.mem.eql(u8, a, "--device") and i + 1 < arg_count) {
             i += 1;
-            const d = args_list.items[i];
+            const d = std.mem.span(argv[i]);
             if (std.mem.eql(u8, d, "gpu") or std.mem.eql(u8, d, "metal") or std.mem.eql(u8, d, "cuda")) {
                 gpu_mode = .metal;
             } else if (std.mem.eql(u8, d, "auto")) {
@@ -129,20 +122,7 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
 
     // Mode 1: `-e` expression(s)
     if (exprs.items.len > 0) {
-        for (exprs.items) |expr| {
-            switch (try kiwi.repl_eval.evalLine(alloc, session, expr)) {
-                .empty => {},
-                .quit => return,
-                .ok => |text| {
-                    defer alloc.free(text);
-                    writeLineFd(std.c.STDOUT_FILENO, text);
-                },
-                .err => |name| {
-                    writeFailure(session, name);
-                    std.c._exit(1);
-                },
-            }
-        }
+        for (exprs.items) |expr| if (!try evaluate(alloc, session, expr, false)) return;
         return;
     }
 
@@ -150,17 +130,7 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
     if (script_path) |path| {
         const content = try readFileC(alloc, path, 16 * 1024 * 1024);
         defer alloc.free(content);
-        switch (try kiwi.repl_eval.evalLine(alloc, session, content)) {
-            .empty, .quit => {},
-            .ok => |text| {
-                defer alloc.free(text);
-                writeLineFd(std.c.STDOUT_FILENO, text);
-            },
-            .err => |name| {
-                writeFailure(session, name);
-                std.c._exit(1);
-            },
-        }
+        _ = try evaluate(alloc, session, content, false);
         return;
     }
 
@@ -199,21 +169,27 @@ fn runMain(argc: c_int, argv: [*][*:0]u8) !void {
             writeAllFd(std.c.STDOUT_FILENO, refcard);
             continue;
         }
-        switch (try kiwi.repl_eval.evalLine(alloc, session, line_buf.items)) {
-            .empty => {},
-            .quit => break,
-            .ok => |text| {
-                defer alloc.free(text);
-                writeLineFd(std.c.STDOUT_FILENO, text);
-            },
-            .err => |name| {
-                writeFailure(session, name);
-            },
-        }
+        if (!try evaluate(alloc, session, line_buf.items, true)) break;
     }
 }
 
-fn writeFailure(session: *kiwi.Session, name: []const u8) void {
+noinline fn evaluate(alloc: std.mem.Allocator, session: *kiwi.Session, source: []const u8, interactive: bool) !bool {
+    switch (try kiwi.repl_eval.evalLine(alloc, session, source)) {
+        .empty => {},
+        .quit => return false,
+        .ok => |text| {
+            defer alloc.free(text);
+            writeLineFd(std.c.STDOUT_FILENO, text);
+        },
+        .err => |name| {
+            writeFailure(session, name);
+            if (!interactive) std.c._exit(1);
+        },
+    }
+    return true;
+}
+
+noinline fn writeFailure(session: *kiwi.Session, name: []const u8) void {
     writeAllFd(std.c.STDERR_FILENO, "error: ");
     writeLineFd(std.c.STDERR_FILENO, name);
     if (session.vm.errorLocation()) |loc| {

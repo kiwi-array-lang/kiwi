@@ -14,12 +14,10 @@ const DenseHeader = heap_mod.DenseHeader;
 const DictObj = heap_mod.DictObj;
 const TableObj = heap_mod.TableObj;
 
-pub inline fn isArray(v: Value) bool {
-    if (!v.isObj()) return false;
-    return switch (v.asObj().kind) {
-        .dense_array, .strided_view, .range_array, .string_array => true,
-        else => false,
-    };
+// Share the general check. Scalar dispatch in verbs and adverbs calls
+// asArrayHeader directly so the optimizer can reuse the object tag.
+pub noinline fn isArray(v: Value) bool {
+    return array_mod.asArrayHeader(v) != null;
 }
 
 pub inline fn isDict(v: Value) bool {

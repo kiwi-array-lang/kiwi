@@ -34,7 +34,7 @@ pub inline fn clearUnusedBitTail(words: []u64, bit_len: usize) void {
 }
 
 pub inline fn asArrayHeader(v: Value) ?*ObjHeader {
-    if (v.tag() != .obj) return null;
+    if (!v.isObj()) return null;
     const hdr = v.asObj();
     return switch (hdr.kind) {
         .dense_array, .strided_view, .range_array, .string_array => hdr,
@@ -858,4 +858,32 @@ noinline fn copyStridedIntoDenseAt(heap: *Heap, dst: *DenseHeader, dst_offset: u
             }
         },
     }
+}
+
+/// Search from a valid offset. For short delimiters test both ends of
+/// 16 candidate spans in parallel and verify candidates in byte order.
+/// Bound verification work on repetitive data by keeping long keys on
+/// the standard search path.
+pub noinline fn findBytes(text: []const u8, start: usize, key: []const u8) ?usize {
+    if (key.len == 1) return std.mem.indexOfScalarPos(u8, text, start, key[0]);
+    if (key.len == 0 or key.len > 16) return std.mem.indexOfPos(u8, text, start, key);
+    if (text.len - start < key.len) return null;
+    const V = @Vector(16, u8);
+    const first: V = @splat(key[0]);
+    const last: V = @splat(key[key.len - 1]);
+    const count = text.len - key.len + 1;
+    var i: usize = start;
+    while (count - i >= 16) : (i += 16) {
+        const a: V = text[i..][0..16].*;
+        const b: V = text[i + key.len - 1 ..][0..16].*;
+        var bits = @as(u16, @bitCast(a == first)) & @as(u16, @bitCast(b == last));
+        while (bits != 0) : (bits &= bits - 1) {
+            const j = i + @ctz(bits);
+            if (std.mem.eql(u8, text[j..][0..key.len], key)) return j;
+        }
+    }
+    while (i < count) : (i += 1) {
+        if (text[i] == key[0] and std.mem.eql(u8, text[i..][0..key.len], key)) return i;
+    }
+    return null;
 }

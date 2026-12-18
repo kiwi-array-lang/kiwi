@@ -527,6 +527,9 @@ test "allocation failure cleanup for join overlays, grouped aggregates and IPC r
         "l:+`k`v!(1.0 2.0 3.0;|!3);r:+`k`w!(2.0 1.0 2.0;!3);lj[`k;l;r]",
         "t:+`k`v!(1 2 1 3;3 4 3 5);g:=t;h:t?t;!g",
         "x:!16;k:+`a`b`c!(2!x;3!x;5!x);v:x+100000;s:+/'v@=k;!s",
+        // Packed and general hash scratch must unwind separately from the result.
+        "k:+`a`b!(0 100000 0;0 100000 0);g:#'=k;!g",
+        "k:+`a`b!(0.0 2.5 0.0;1 2 1);g:#'=k;!g",
         "x:1.0+!4;k:+`a`b!(1 1 2 2;3 3 4 4);a:#'=k;b:+/'x@=k;c:|/'x@=k;!c",
         "t:+`k`v!(1 2 1 3;3 4 3 5);g:=t;v:1.0+!4;n:#?t;!((#?)'v@g)",
         "t:+`k`v!(1 2 1 3;3 4 3 5);g:=t;x:1.0+!4;m:x>2;a:#'g;b:+/'m@g;!+/'x@g",
@@ -915,10 +918,20 @@ test "compact group probes resolve fingerprint collisions and grow without reord
     const s = try Session.create(std.testing.allocator, .{});
     defer s.destroy();
     for ([_][]const u8{
+        // Both wide pairs have the same low 32 hash bits (0x2153ccd3).
+        "k:+`a`b!(12814000089698 42067000294469 12814000089698;10 3 10);((?k)?k)~0 1 0",
+        "v:1 2 3;(.+/'v@=k)~4 2",
         // Both i32 keys hash to 0xb02db807 in the low word of hashU64.
         "k:+(,`key)!,791553839 521886439 791553839;((?k)?k)~0 1 0",
         "v:1 2 3;(.+/'v@=k)~4 2",
         "i:!524300;k:+(,`key)!,((1009*i),0 1009);d:(?k)?k;((524300#d)~i)&((-2#d)~0 1)",
+        // A duplicate at half capacity must retain its ID, then the
+        // first new key must survive the resize that its insertion causes.
+        "i:!524288;x:701*(i,0 524288 524288 0);k:+(,`a)!,x;(-4#(?k)?k)~0 524288 524288 0",
+        "k:+`a`b!(x;11!x);(-4#(?k)?k)~0 524288 524288 0",
+        "k:+`a`b!(1000000007*x;11!x);(-4#(?k)?k)~0 524288 524288 0",
+        // Grow the two-column packed index, then probe duplicates after rehash.
+        "i:!524300;x:(1009*i),0 1009;k:+`a`b!(x;11!x);d:(?k)?k;((524300#d)~i)&((-2#d)~0 1)",
         "k:+(,`key)!,1 2 1 2;v:127 -128 127 -128;(.+/'v@=k)~254 -256",
         "v:32767 -32768 32767 -32768;(.+/'v@=k)~65534 -65536",
     }) |expr| {
@@ -1174,7 +1187,7 @@ fn jsonDecodeOom(a: std.mem.Allocator) !void {
     const s = try Session.create(a, .{});
     defer s.destroy();
     const got = try decodeDocument(s,
-        \\[{"a":["\u0041",null,true,{}],"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":8,"j":9,"k":10,"l":11,"m":[1,2.5]}]
+        \\[{"a":["\u0041","A",{"msg":"A"},{"msg":"A"},null,true,{}],"b":1,"c":2,"d":3,"e":4,"f":5,"g":6,"h":7,"i":8,"j":9,"k":10,"l":11,"m":[1,2.5]}]
     );
     defer s.heap.release(got);
 }
@@ -1201,4 +1214,327 @@ test "fromjson packs 100000 decimals within a 4 MiB session" {
     const values = dense.payloadConst(.f64);
     try std.testing.expectEqual(n, values.len);
     for (values) |x| try std.testing.expectEqual(1.5, x);
+}
+
+test "fromjson shared strings and object keys survive independent amendments" {
+    const a = std.testing.allocator;
+    const s = try Session.create(a, .{});
+    defer s.destroy();
+    const doc = try decodeDocument(s,
+        \\[{"key":"abc"},{"key":"a\u0062c"},{"key":"abc"}]
+    );
+    defer s.heap.release(doc);
+    try s.vm.setGlobal(try s.symbols.intern("rows"), doc);
+    const got = try s.evalRender(a,
+        \\x:rows[0;`key];x[0]:"z";rows[1;`key]:"new";(x~"zbc")&(rows[0;`key]~"abc")&(rows[1;`key]~"new")&rows[2;`key]~"abc"
+    );
+    defer a.free(got);
+    try std.testing.expectEqualStrings("1b", got);
+}
+
+test "fromjson cache collisions compare whole payloads and keep key order" {
+    const a = std.testing.allocator;
+    const s = try Session.create(a, .{});
+    defer s.destroy();
+    const input =
+        \\["abc","axc","ibc","abc","",{},[],{"a":1,"b":2},{"a":3,"c":4},{"b":5,"a":6},"",{}]
+    ;
+    const doc = try decodeDocument(s, input);
+    defer s.heap.release(doc);
+    try s.vm.setGlobal(try s.symbols.intern("rows"), doc);
+    const encoded = try s.eval("tojson rows");
+    defer s.heap.release(encoded);
+    const dense: *DenseHeader = @fieldParentPtr("header", encoded.asObj());
+    try std.testing.expectEqualStrings(input, dense.payloadConst(.u8));
+    try std.testing.expectError(error.Parse, decodeDocument(s,
+        \\[{"dup":"abc"},{"dup":"abc","d\u0075p":"abc"}]
+    ));
+}
+
+test "fromjson small decimal integer boundary and numeric fallbacks" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{ "0", "9", "999999999", "1000000000", "-1" }, [_]i64{ 0, 9, 999999999, 1000000000, -1 }) |text, n| {
+        const v = try decodeDocument(s, text);
+        defer s.heap.release(v);
+        try std.testing.expectEqual(n, v.asInt());
+    }
+    for ([_][]const u8{ "-0", "1.25", "1e2", "2E-1" }, [_]f64{ -0.0, 1.25, 100, 0.2 }) |text, n| {
+        const v = try decodeDocument(s, text);
+        defer s.heap.release(v);
+        try std.testing.expectEqual(@as(u64, @bitCast(n)), @as(u64, @bitCast(v.asFloat())));
+    }
+}
+
+test "fromjson long run of distinct strings followed by escaped duplicates" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    const doc = try decodeDocument(s,
+        \\["a","b","c","d","e","f","g","h","i","j","k","l","m","n","o","p","q","a","\u0061",{"x":"x"},{"x":"y"}]
+    );
+    defer s.heap.release(doc);
+    try s.vm.setGlobal(try s.symbols.intern("rows"), doc);
+    const got = try s.evalRender(std.testing.allocator,
+        \\(rows[0]~rows[18])&(rows[17]~,"a")&(rows[19;`x]~,"x")&rows[20;`x]~,"y"
+    );
+    defer std.testing.allocator.free(got);
+    try std.testing.expectEqualStrings("1b", got);
+}
+
+test "symbol scatter agrees with scalar amend and keeps aliases on late index failure" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+    const source = "a:`a`b`c;alias:a;i:&1 2 0;a[i]:`z;(alias~`a`b`c)&a~`z`z`c";
+    try std.testing.checkAllAllocationFailures(alloc, evalRenderOom, .{source});
+    const result = try s.evalRender(alloc, source);
+    defer alloc.free(result);
+    try std.testing.expectEqualStrings("1b", result);
+    try std.testing.expectError(error.Index, s.eval("a[&1 0 0 1]:`x"));
+    try std.testing.expectError(error.Index, s.eval("a[1 -40000]:`x"));
+    const after = try s.evalRender(alloc, "(alias~`a`b`c)&a~`z`z`c");
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings("1b", after);
+    for ([_][]const u8{
+        "a[i]:`d`e`f;a~`d`f`c",
+        "b:0 1 2;b[i]+:2;b~2 5 2",
+    }) |expr| {
+        const got = try s.evalRender(alloc, expr);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("1b", got);
+    }
+}
+
+test "scalar text owns its bytes and split preserves singleton and trailing fields" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        "s:$`abc;s[1]:\"z\";(s~\"azc\")&\"abc\"~$`abc",
+        "($`)~\"\"",
+        "($1b)~,\"1\"",
+        "($\"x\")~,\"x\"",
+        "(\"::\"\\ \"\")~,\"\"",
+        "(\"::\"\\ \"ab\")~,\"ab\"",
+        "(\"::\"/(\"::\"\\ \"a::b::\"))~\"a::b::\"",
+        "(\"aa\"/(\"aa\"\\ \"aaa\"))~\"aaa\"",
+    }) |expr| {
+        const got = try s.evalRender(alloc, expr);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("1b", got);
+        try std.testing.checkAllAllocationFailures(alloc, evalRenderOom, .{expr});
+    }
+}
+
+test "borrowed text counts agree with materialized splits and preserve inputs" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        \\a:"|"\ "|aaaa|aaa|ab|";b:a;(({#("aa"\x)}'a)~1 3 2 1 1)&b~a
+        ,
+        \\a:"|"\ "a::|::b|:|";({#(":"\x)}'a)~{p:":"\x;#p}'a
+        ,
+        \\a:`$("|"\ "|abcd|aa|aaa|aaaa");({#("aa"\ $x)}'a)~1 1 2 2 3
+        ,
+        \\a:`$("|"\ "|é|abc");({#$x}'a)~0 2 3
+        ,
+        \\a:"|"\ "abc|def";({#(""\x)}'a)~{p:""\x;#p}'a
+        ,
+        \\a:"|"\ "aaa|abc";({p:"a"\x;1+#p}'a)~5 3
+        ,
+    }) |expr| {
+        const got = try s.evalRender(alloc, expr);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("1b", got);
+        try std.testing.checkAllAllocationFailures(alloc, evalRenderOom, .{expr});
+    }
+}
+
+test "text count each respects finite VM steps" {
+    const s = try Session.create(std.testing.allocator, .{ .max_steps = 64 });
+    defer s.destroy();
+    try std.testing.expectError(error.Domain, s.eval("{#$x}'1000#`abc`de"));
+}
+
+test "first grade keeps lexical ties, and selected split fields own their bytes" {
+    const alloc = std.testing.allocator;
+    const s = try Session.create(alloc, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        "a:`z`aa`a`a`z;((*>a)~0)&(*<a)~2",
+        "a:57#`z`aa`a`a`z;g:<a;h:>a;((*<a)~*g)&(*>a)~*h",
+        "a:0#`z`a;g:<a;(*<a)~*g",
+        "a:3 1 4;g:>a;(*>a)~*g",
+        "a:`z`a`b;b:a;a[&0 2 1]:a;(b~`z`a`b)&a~`z`a`b",
+        "a:`z`a`b;b:a;a[&0 2 1]:`p`q`r;(b~`z`a`b)&a~`z`q`r",
+        \\a:"|"\ "a::é::x|aa||::z|x::";({("::"\x)[1]}'a)~{p:"::"\x;p[1]}'a
+        ,
+        \\a:`$("|"\ "a::é::x|aa||::z|x::");({`$("::"\ $x)[1]}'a)~{p:"::"\ $x;`$p[1]}'a
+        ,
+        \\a:"|"\ "ab/c/d|aa|//z";b:{("/"\x)[2]}'a;a:0;b~(,"d";"";,"z")
+        ,
+        \\a:"|"\ "aaaaa|aaa|aa";({("aa"\x)[2]}'a)~{p:"aa"\x;p[2]}'a
+        ,
+    }) |expr| {
+        const got = try s.evalRender(alloc, expr);
+        defer alloc.free(got);
+        try std.testing.expectEqualStrings("1b", got);
+        try std.testing.checkAllAllocationFailures(alloc, evalRenderOom, .{expr});
+    }
+    s.heap.release(try s.eval("a:`z`a`b"));
+    try std.testing.expectError(error.Index, s.eval("a[&1 0 0 1]:`p`q"));
+    const after = try s.evalRender(alloc, "a~`z`a`b");
+    defer alloc.free(after);
+    try std.testing.expectEqualStrings("1b", after);
+}
+
+test "symbol top-k agrees with stable full grade at ties and cutoff boundaries" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{ "`z`a`a`b`z`a", "100#`z`b`a`b`a", "40#`a", "40#`a`b`c", "0#`z`a", "1_40#`z`a`b" }) |source| {
+        for ([_]u8{ '<', '>' }) |sign| {
+            for ([_]usize{ 0, 1, 2, 6, 10, 31, 32, 33, 101 }) |k| {
+                var buf: [160]u8 = undefined;
+                const expr = try std.fmt.bufPrint(&buf, "x:{s};p:{c}x;({d}#{c}x)~{d}#p", .{ source, sign, k, sign, k });
+                const result = try s.eval(expr);
+                defer s.heap.release(result);
+                try std.testing.expect(result.isBool() and result.asBool());
+            }
+        }
+    }
+}
+
+test "prior comparisons pack adjacent integers across word boundaries and preserve the implicit null" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    inline for (.{ heap_mod.DType.i32, heap_mod.DType.i64 }) |dt| {
+        for ([_]usize{ 1, 2, 63, 64, 65, 66, 127, 128, 129, 257 }) |n| {
+            const input = try s.heap.allocDense(dt, n, null);
+            defer s.heap.releaseHeader(&input.header);
+            const xs = input.payloadMut(dt);
+            for (xs, 0..) |*x, i| x.* = @as(i32, @intCast((i / 3) % 7)) - 3;
+            if (dt == .i64) {
+                xs[0] = value_mod.int_null;
+                if (n > 1) xs[1] = value_mod.int_null;
+                if (n > 64) {
+                    xs[63] = 1 << 60;
+                    xs[64] = (1 << 60) + 1;
+                }
+            }
+            try s.vm.setGlobal(try s.symbols.intern("xs"), Value.obj(&input.header));
+            for ([_][]const u8{ "=':xs", "~':xs", "<':xs", ">':xs" }) |expr| {
+                const result = try s.eval(expr);
+                defer s.heap.release(result);
+                const words = array_mod.contiguousSlice(.bit, result.asObj()).?;
+                try std.testing.expectEqual(n, array_mod.axis0Len(result.asObj()));
+                for (xs, 0..) |x, i| {
+                    const expected = if (i == 0) (expr[0] == '=' or expr[0] == '~') and dt == .i64 else switch (expr[0]) {
+                        '<' => x < xs[i - 1],
+                        '>' => x > xs[i - 1],
+                        else => x == xs[i - 1],
+                    };
+                    try std.testing.expectEqual(expected, array_mod.bitGet(words, i));
+                }
+                for (n..words.len * 64) |i| try std.testing.expect(!array_mod.bitGet(words, i));
+            }
+        }
+    }
+    const symbols = try s.evalRender(std.testing.allocator, "=':``b`b`a`a`");
+    defer std.testing.allocator.free(symbols);
+    try std.testing.expectEqualStrings("101010b", symbols);
+}
+
+// Evaluate identical source twice in the same symbol namespace. The corpus
+// must initialize its own inputs and return the input alias with the result.
+fn compareDispatch(s: *Session, source: []const u8) !void {
+    errdefer std.debug.print("dispatch mismatch in {s}\n", .{source});
+    const fast = try s.eval(source);
+    defer s.heap.release(fast);
+    s.vm.force_generic = true;
+    defer s.vm.force_generic = false;
+    const generic = try s.eval(source);
+    defer s.heap.release(generic);
+    try std.testing.expect(try verbs_mod.deepMatch(&s.heap, fast, generic));
+}
+
+test "differential dispatch for text, stable grades, packed prior and reductions" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        \\a:"|"\ "|aaaa|aaa|ab|";b:a;({#("aa"\x)}'a;b)
+        ,
+        \\a:"|"\ "a::é::x|aa||::z|x::";b:a;({("::"\x)[1]}'a;b)
+        ,
+        \\a:`$("|"\ "a::é::x|aa||::z|x::");b:a;({`$("::"\ $x)[1]}'a;b)
+        ,
+        \\a:"|"\ "a|b|aa|";b:a;({("a"\x)[2]}'a;b)
+        ,
+        \\a:`$("|"\ "|aa|é");b:a;({#$x}'a;b)
+        ,
+        \\a:"|"\ "x|y";b:a;({#(""\x)}'a;b)
+        ,
+        "x:1 2 3 4;(+/x;x)",
+        "x:1 2 3 4;({+/x@&x>2}x;x)",
+    }) |source| try compareDispatch(s, source);
+    for ([_]usize{ 0, 1, 2, 31, 32, 33, 63, 64, 65, 129 }) |n| {
+        var buf: [200]u8 = undefined;
+        try compareDispatch(s, try std.fmt.bufPrint(&buf, "a:{d}#`z`a`a`b`z;b:a;(*<a;*>a;1#<a;32#>a;33#<a;=':a;b)", .{n}));
+        try compareDispatch(s, try std.fmt.bufPrint(&buf, "a:{d}#1 1 2 0N 0N -3;b:a;(<':a;>':a;=':a;b)", .{n}));
+    }
+    for ([_]bool{ false, true }) |generic| {
+        s.vm.force_generic = generic;
+        try std.testing.expectError(error.Index, s.eval("x:1 2 3;x[99]:4;x"));
+        const intact = try s.eval("x~1 2 3");
+        defer s.heap.release(intact);
+        try std.testing.expect(intact.isBool() and intact.asBool());
+    }
+}
+
+test "differential dispatch for grouped counts, saved groups and compound keys" {
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    for ([_][]const u8{
+        "a",
+        "b",
+        "+`a`b!(a;b)",
+        "a*1000000007",
+        "+`a`b!(a*1000000007;b)",
+    }) |keys| {
+        for ([_]usize{ 1, 17, 65, 1025 }) |n| {
+            var buf: [320]u8 = undefined;
+            try compareDispatch(s, try std.fmt.bufPrint(&buf, "i:!{d};a:17!i;b:(#i)#`x`z`x;v:i-12;k:{s};u:k;g:=k;c:#'=k;t:+/'v@=k;l:&/'v@=k;h:|/'v@=k;(c;t;l;h;+/'v@g;u)", .{ n, keys }));
+        }
+    }
+}
+
+test "differential dispatch for Parquet projections and failed scans" {
+    if (comptime builtin.os.tag == .freestanding) return error.SkipZigTest;
+    var dir = std.testing.tmpDir(.{});
+    defer dir.cleanup();
+    const s = try Session.create(std.testing.allocator, .{});
+    defer s.destroy();
+    var buf: [180]u8 = undefined;
+    const init = try s.eval(try std.fmt.bufPrint(&buf, "p:\".zig-cache/tmp/{s}/test.parquet\";t:+`k`v`s!(1 2 1 1 2;1 5 -4 7 8;`aa`b`c`aaaa`bb);write[p;toparquet t]", .{dir.sub_path}));
+    s.heap.release(init);
+    const mask =
+        \\{1<{#("aa"\x)}'x}[readparquet[p;`s;();0b][`s]]
+    ;
+    for ([_][]const u8{
+        mask,
+        "#'readparquet[p;`s;();0b][`s]",
+        "+/readparquet[p;`v][`v]",
+        "|/readparquet[p;`v][`v]",
+        "#'=readparquet[p;`k][`k]",
+        "{+/'x[`v]@=x[`k]}[readparquet[p;`k`v]]",
+    }) |expr| try compareDispatch(s, expr);
+    const bad = try s.eval("write[p;\"PAR1truncatedPAR1\"]");
+    s.heap.release(bad);
+    for ([_]bool{ false, true }) |generic| {
+        s.vm.force_generic = generic;
+        try std.testing.expectError(error.Parse, s.eval(mask));
+        const ok = try s.eval("+/!10");
+        defer s.heap.release(ok);
+        try std.testing.expectEqual(@as(i64, 45), ok.asInt());
+    }
 }

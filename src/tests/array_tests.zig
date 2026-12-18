@@ -407,3 +407,26 @@ test "fuzz view algebra against naive reference oracle" {
         },
     });
 }
+
+test "byte search matches scalar positions at vector boundaries and nonzero starts" {
+    var text: [96]u8 = undefined;
+    var needle: [19]u8 = @splat('a');
+    for (1..needle.len + 1) |len| {
+        const key = needle[0..len];
+        // Many candidates pass the endpoint test but fail the interior.
+        const pivot = len / 2;
+        key[pivot] = 'b';
+        defer key[pivot] = 'a';
+        for (0..35) |pos| {
+            @memset(&text, 'a');
+            @memcpy(text[pos..][0..len], key);
+            for ([_]usize{ 0, 1, 15, 16, 17, pos, pos + 1, text.len }) |start| {
+                const expected = std.mem.indexOfPos(u8, &text, start, key);
+                try std.testing.expectEqual(expected, array.findBytes(&text, start, key));
+            }
+            const exact = text[0 .. pos + len];
+            try std.testing.expectEqual(@as(?usize, pos), array.findBytes(exact, 0, key));
+            try std.testing.expectEqual(@as(?usize, null), array.findBytes(exact[0 .. exact.len - 1], 0, key));
+        }
+    }
+}
