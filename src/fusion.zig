@@ -911,11 +911,11 @@ noinline fn compareScalarWordDynamic(dt: DType, raw_ptr: [*]const u8, op: kernel
     if (dt.isFloat()) {
         var buf: [64]f64 = undefined;
         const sl = loadPredF64(dt, raw_ptr, base, cnt, &buf);
-        return if (op == .equal) kernels.simdCompareScalarWordDyn(f64, true, false, sl, sc_f) else kernels.simdCompareScalarWordDyn(f64, false, op == .more, sl, sc_f);
+        return kernels.simdCompareScalarWordDyn(f64, op, sl, sc_f);
     }
     var ibuf: [64]i64 = undefined;
     const isl = loadPredI64(dt, raw_ptr, base, cnt, &ibuf);
-    return if (op == .equal) kernels.simdCompareScalarWordDyn(i64, true, false, isl, sc_i) else kernels.simdCompareScalarWordDyn(i64, false, op == .more, isl, sc_i);
+    return kernels.simdCompareScalarWordDyn(i64, op, isl, sc_i);
 }
 
 noinline fn compareArrayWordDynamic(dt: DType, lp: [*]const u8, rp: [*]const u8, op: kernels.CompareOp, base: usize, cnt: usize) u64 {
@@ -926,13 +926,13 @@ noinline fn compareArrayWordDynamic(dt: DType, lp: [*]const u8, rp: [*]const u8,
         var rb: [64]f64 = undefined;
         const ls = loadPredF64(dt, p_lhs, base, cnt, &lb);
         const rs = loadPredF64(dt, p_rhs, base, cnt, &rb);
-        return if (op == .equal) kernels.simdCompareWord(f64, .equal, ls, rs) else kernels.simdCompareWord(f64, .less, ls, rs);
+        return kernels.simdCompareWordDyn(f64, op == .equal, ls, rs);
     }
     var lb: [64]i64 = undefined;
     var rb: [64]i64 = undefined;
     const ls = loadPredI64(dt, p_lhs, base, cnt, &lb);
     const rs = loadPredI64(dt, p_rhs, base, cnt, &rb);
-    return if (op == .equal) kernels.simdCompareWord(i64, .equal, ls, rs) else kernels.simdCompareWord(i64, .less, ls, rs);
+    return kernels.simdCompareWordDyn(i64, op == .equal, ls, rs);
 }
 
 fn evalPredWord(plan: *const FusedPlan, pin: *const PredInputs, ni: u8, wi: usize, cnt: usize) u64 {

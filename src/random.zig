@@ -42,6 +42,80 @@ pub fn uniform(vm: *Vm, count: i64, scale: f64) KError!Value {
 }
 
 // Partial Fisher-Yates. For a full permutation the output is the pool.
+pub const U64Map = struct {
+    const empty_key = std.math.maxInt(u64);
+    const Slot = struct { key: u64 = empty_key, val: u64 = 0 };
+
+    slots: []Slot = &.{},
+    len: usize = 0,
+    has_max: bool = false,
+    max_val: u64 = 0,
+
+    pub noinline fn deinit(self: *U64Map, alloc: std.mem.Allocator) void {
+        if (self.slots.len != 0) alloc.free(self.slots);
+        self.* = .{};
+    }
+
+    pub fn count(self: *const U64Map) usize {
+        return self.len + @intFromBool(self.has_max);
+    }
+
+    pub noinline fn get(self: *const U64Map, key: u64) ?u64 {
+        if (key == empty_key) return if (self.has_max) self.max_val else null;
+        if (self.slots.len == 0) return null;
+        const mask = self.slots.len - 1;
+        var i: usize = @as(usize, @intCast((key *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+        while (self.slots[i].key != empty_key) : (i = (i + 1) & mask) {
+            if (self.slots[i].key == key) return self.slots[i].val;
+        }
+        return null;
+    }
+
+    pub fn contains(self: *const U64Map, key: u64) bool {
+        return self.get(key) != null;
+    }
+
+    noinline fn grow(self: *U64Map, alloc: std.mem.Allocator) KError!void {
+        const cap = @max(@as(usize, 16), self.slots.len *| 2);
+        const next = try alloc.alloc(Slot, cap);
+        @memset(next, .{});
+        const mask = cap - 1;
+        for (self.slots) |s| if (s.key != empty_key) {
+            var i: usize = @as(usize, @intCast((s.key *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+            while (next[i].key != empty_key) i = (i + 1) & mask;
+            next[i] = s;
+        };
+        if (self.slots.len != 0) alloc.free(self.slots);
+        self.slots = next;
+    }
+
+    pub noinline fn putAndGetPrev(self: *U64Map, alloc: std.mem.Allocator, key: u64, val: u64) KError!?u64 {
+        if (key == empty_key) {
+            const prev = if (self.has_max) self.max_val else null;
+            self.has_max = true;
+            self.max_val = val;
+            return prev;
+        }
+        if (self.len >= self.slots.len - self.slots.len / 4) try self.grow(alloc);
+        const mask = self.slots.len - 1;
+        var i: usize = @as(usize, @intCast((key *% 0x9E3779B97F4A7C15) >> 32)) & mask;
+        while (self.slots[i].key != empty_key) : (i = (i + 1) & mask) {
+            if (self.slots[i].key == key) {
+                const prev = self.slots[i].val;
+                self.slots[i].val = val;
+                return prev;
+            }
+        }
+        self.slots[i] = .{ .key = key, .val = val };
+        self.len += 1;
+        return null;
+    }
+
+    pub fn putSet(self: *U64Map, alloc: std.mem.Allocator, key: u64) KError!void {
+        _ = try self.putAndGetPrev(alloc, key, 0);
+    }
+};
+
 // For sparse samples, only remember positions whose contents have changed.
 fn deal(vm: *Vm, rng: std.Random, out: []i64, m: u64) KError!void {
     if (m / 4 <= out.len) {
@@ -59,15 +133,14 @@ fn deal(vm: *Vm, rng: std.Random, out: []i64, m: u64) KError!void {
         }
         return;
     }
-    var swaps: std.AutoHashMapUnmanaged(u64, u64) = .empty;
+    var swaps: U64Map = .{};
     defer swaps.deinit(vm.allocator);
     for (out, 0..) |*v, i| {
         if (i & 0x3fff == 0) try vm.checkCancelled();
         const j = i + rng.uintLessThan(u64, m - i);
         const replacement = swaps.get(i) orelse i;
-        const entry = try swaps.getOrPut(vm.allocator, j);
-        v.* = @intCast(if (entry.found_existing) entry.value_ptr.* else j);
-        entry.value_ptr.* = replacement;
+        const prev = try swaps.putAndGetPrev(vm.allocator, j, replacement);
+        v.* = @intCast(prev orelse j);
     }
 }
 

@@ -3,7 +3,9 @@ const builtin = @import("builtin");
 const value_mod = @import("value.zig");
 const heap_mod = @import("heap.zig");
 const array_mod = @import("array.zig");
+const compile_mod = @import("compile.zig");
 const morsel_mod = @import("morsel.zig");
+const render_mod = @import("render.zig");
 const session_mod = @import("session.zig");
 
 const Value = value_mod.Value;
@@ -39,30 +41,146 @@ noinline fn parseStDType(s: []const u8) ?struct { dt: DType, disk_eb: usize } {
     return null;
 }
 
-noinline fn parseTensorSpec(name: []const u8, obj: std.json.ObjectMap, data_cap: usize) KError!TensorEntry {
-    const dt_v = obj.get("dtype") orelse return error.Parse;
-    if (dt_v != .string) return error.Parse;
-    const dt_info = parseStDType(dt_v.string) orelse return error.Unsupported;
+const StTok = union(enum) {
+    object_begin,
+    object_end,
+    array_begin,
+    array_end,
+    string: []const u8,
+    number: []const u8,
+    scalar,
+    end_of_document,
+};
 
-    const sh_v = obj.get("shape") orelse return error.Parse;
-    if (sh_v != .array or sh_v.array.items.len > heap_mod.max_rank) return error.Rank;
+noinline fn nextStToken(scanner: *std.json.Scanner, arena: std.mem.Allocator, scratch: *std.ArrayListUnmanaged(u8)) KError!StTok {
+    scratch.clearRetainingCapacity();
+    while (true) {
+        const tok = scanner.next() catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Parse;
+        switch (tok) {
+            .partial_string => |s| try render_mod.putBytes(scratch, arena, s),
+            inline .partial_string_escaped_1, .partial_string_escaped_2, .partial_string_escaped_3, .partial_string_escaped_4 => |b| {
+                try render_mod.putBytes(scratch, arena, &b);
+            },
+            .string => |s| {
+                if (scratch.items.len == 0) {
+                    const dup = arena.dupe(u8, s) catch return error.OutOfMemory;
+                    return .{ .string = dup };
+                }
+                try render_mod.putBytes(scratch, arena, s);
+                const dup = arena.dupe(u8, scratch.items) catch return error.OutOfMemory;
+                return .{ .string = dup };
+            },
+            .number => |s| return .{ .number = s },
+            .object_begin => return .object_begin,
+            .object_end => return .object_end,
+            .array_begin => return .array_begin,
+            .array_end => return .array_end,
+            .true, .false, .null => return .scalar,
+            .end_of_document => return .end_of_document,
+            else => unreachable,
+        }
+    }
+}
+
+noinline fn skipStValue(first: StTok, scanner: *std.json.Scanner, arena: std.mem.Allocator, scratch: *std.ArrayListUnmanaged(u8)) KError!void {
+    switch (first) {
+        .string, .number, .scalar => return,
+        .array_begin => {
+            while (true) {
+                const t = try nextStToken(scanner, arena, scratch);
+                if (t == .array_end) return;
+                try skipStValue(t, scanner, arena, scratch);
+            }
+        },
+        .object_begin => {
+            var seen = compile_mod.BorrowedNames.init(arena);
+            var n_keys: u32 = 0;
+            while (true) {
+                const k = try nextStToken(scanner, arena, scratch);
+                if (k == .object_end) return;
+                if (k != .string) return error.Parse;
+                if ((try seen.id(k.string)) < n_keys) return error.Parse;
+                n_keys += 1;
+                const v = try nextStToken(scanner, arena, scratch);
+                try skipStValue(v, scanner, arena, scratch);
+            }
+        },
+        else => return error.Parse,
+    }
+}
+
+noinline fn parseStNonNegInt(tok: StTok) KError!usize {
+    if (tok != .number or !std.json.isNumberFormattedLikeAnInteger(tok.number)) return error.Parse;
+    const v = std.fmt.parseInt(i64, tok.number, 10) catch return error.Parse;
+    if (v < 0) return error.Parse;
+    return std.math.cast(usize, v) orelse error.OutOfMemory;
+}
+
+noinline fn parseTensorObject(
+    name: []const u8,
+    scanner: *std.json.Scanner,
+    arena: std.mem.Allocator,
+    scratch: *std.ArrayListUnmanaged(u8),
+    data_cap: usize,
+) KError!TensorEntry {
+    var seen_keys = compile_mod.BorrowedNames.init(arena);
+    var n_seen: u32 = 0;
+    var dtype_str: ?[]const u8 = null;
+    var has_shape = false;
+    var shape_rank_overflow = false;
+    var ndim: usize = 0;
     var dims: [heap_mod.max_rank]usize = @splat(0);
-    var elem_count: usize = 1;
-    for (sh_v.array.items, 0..) |dv, i| {
-        if (dv != .integer or dv.integer < 0) return error.Parse;
-        const d: usize = @intCast(dv.integer);
-        dims[i] = d;
-        elem_count = std.math.mul(usize, elem_count, d) catch return error.OutOfMemory;
+    var offsets: ?[2]usize = null;
+
+    while (true) {
+        const kt = try nextStToken(scanner, arena, scratch);
+        if (kt == .object_end) break;
+        if (kt != .string) return error.Parse;
+        if ((try seen_keys.id(kt.string)) < n_seen) return error.Parse;
+        n_seen += 1;
+
+        const vt = try nextStToken(scanner, arena, scratch);
+        if (std.mem.eql(u8, kt.string, "dtype")) {
+            if (vt != .string) return error.Parse;
+            dtype_str = vt.string;
+        } else if (std.mem.eql(u8, kt.string, "shape")) {
+            if (vt != .array_begin) return error.Parse;
+            has_shape = true;
+            while (true) {
+                const dt = try nextStToken(scanner, arena, scratch);
+                if (dt == .array_end) break;
+                const d = try parseStNonNegInt(dt);
+                if (ndim < heap_mod.max_rank) {
+                    dims[ndim] = d;
+                } else {
+                    shape_rank_overflow = true;
+                }
+                ndim += 1;
+            }
+        } else if (std.mem.eql(u8, kt.string, "data_offsets")) {
+            if (vt != .array_begin) return error.Parse;
+            const b = try parseStNonNegInt(try nextStToken(scanner, arena, scratch));
+            const e = try parseStNonNegInt(try nextStToken(scanner, arena, scratch));
+            if ((try nextStToken(scanner, arena, scratch)) != .array_end) return error.Parse;
+            offsets = .{ b, e };
+        } else {
+            try skipStValue(vt, scanner, arena, scratch);
+        }
     }
 
-    const off_v = obj.get("data_offsets") orelse return error.Parse;
-    if (off_v != .array or off_v.array.items.len != 2) return error.Parse;
-    const b_v = off_v.array.items[0];
-    const e_v = off_v.array.items[1];
-    if (b_v != .integer or e_v != .integer or b_v.integer < 0 or e_v.integer < b_v.integer) return error.Parse;
-    const begin: usize = @intCast(b_v.integer);
-    const end: usize = @intCast(e_v.integer);
-    if (end > data_cap) return error.Parse;
+    const dt_raw = dtype_str orelse return error.Parse;
+    const dt_info = parseStDType(dt_raw) orelse return error.Unsupported;
+    if (!has_shape) return error.Parse;
+    if (shape_rank_overflow) return error.Rank;
+
+    var elem_count: usize = 1;
+    for (dims[0..ndim]) |d| {
+        elem_count = std.math.mul(usize, elem_count, d) catch return error.OutOfMemory;
+    }
+    const offs = offsets orelse return error.Parse;
+    const begin = offs[0];
+    const end = offs[1];
+    if (end < begin or end > data_cap) return error.Parse;
     const expected_bytes = std.math.mul(usize, elem_count, dt_info.disk_eb) catch return error.OutOfMemory;
     if (end - begin != expected_bytes) return error.Parse;
 
@@ -70,7 +188,7 @@ noinline fn parseTensorSpec(name: []const u8, obj: std.json.ObjectMap, data_cap:
         .name = name,
         .dtype = dt_info.dt,
         .disk_elem_bytes = dt_info.disk_eb,
-        .ndim = @intCast(sh_v.array.items.len),
+        .ndim = @intCast(ndim),
         .dims = dims,
         .elem_count = elem_count,
         .begin = begin,
@@ -78,32 +196,50 @@ noinline fn parseTensorSpec(name: []const u8, obj: std.json.ObjectMap, data_cap:
     };
 }
 
-fn collectSelectedEntries(
+noinline fn collectSelectedEntries(
     arena: std.mem.Allocator,
     header_json: []const u8,
     data_cap: usize,
     names_filter: ?[]const []const u8,
 ) KError![]TensorEntry {
-    const parsed = std.json.parseFromSliceLeaky(std.json.Value, arena, header_json, .{}) catch |err| return if (err == error.OutOfMemory) error.OutOfMemory else error.Parse;
-    if (parsed != .object) return error.Parse;
-    const root = parsed.object;
+    var scanner = std.json.Scanner.initCompleteInput(arena, header_json);
+    defer scanner.deinit();
+    var scratch = std.ArrayListUnmanaged(u8).empty;
 
-    // Always validate ALL tensor entries in the header first (rejects malformed/overlapping/OOB files).
+    if ((try nextStToken(&scanner, arena, &scratch)) != .object_begin) return error.Parse;
+
     var all_entries = std.ArrayListUnmanaged(TensorEntry).empty;
-    var it = root.iterator();
-    while (it.next()) |kv| {
-        if (std.mem.eql(u8, kv.key_ptr.*, "__metadata__")) continue;
-        if (kv.value_ptr.* != .object) return error.Parse;
-        const entry = try parseTensorSpec(kv.key_ptr.*, kv.value_ptr.*.object, data_cap);
+    var seen_names = compile_mod.BorrowedNames.init(arena);
+    var entry_for_id = std.ArrayListUnmanaged(usize).empty;
+
+    while (true) {
+        const kt = try nextStToken(&scanner, arena, &scratch);
+        if (kt == .object_end) break;
+        if (kt != .string) return error.Parse;
+        const id = try seen_names.id(kt.string);
+        if (id < entry_for_id.items.len) return error.Parse;
+
+        const vt = try nextStToken(&scanner, arena, &scratch);
+        if (std.mem.eql(u8, kt.string, "__metadata__")) {
+            entry_for_id.append(arena, std.math.maxInt(usize)) catch return error.OutOfMemory;
+            try skipStValue(vt, &scanner, arena, &scratch);
+            continue;
+        }
+        if (vt != .object_begin) return error.Parse;
+        entry_for_id.append(arena, all_entries.items.len) catch return error.OutOfMemory;
+        const entry = try parseTensorObject(kt.string, &scanner, arena, &scratch, data_cap);
         all_entries.append(arena, entry) catch return error.OutOfMemory;
     }
+
+    if ((try nextStToken(&scanner, arena, &scratch)) != .end_of_document) return error.Parse;
 
     if (names_filter) |wants| {
         const out = arena.alloc(TensorEntry, wants.len) catch return error.OutOfMemory;
         for (wants, 0..) |w, oi| {
-            const val_v = root.get(w) orelse return error.Domain;
-            if (std.mem.eql(u8, w, "__metadata__") or val_v != .object) return error.Domain;
-            out[oi] = try parseTensorSpec(w, val_v.object, data_cap);
+            const id = seen_names.table.lookup(w) orelse return error.Domain;
+            const idx = entry_for_id.items[id];
+            if (idx == std.math.maxInt(usize)) return error.Domain;
+            out[oi] = all_entries.items[idx];
         }
         return out;
     }

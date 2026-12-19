@@ -9,6 +9,7 @@ const vm_mod = @import("vm.zig");
 const gpu_mod = @import("gpu.zig");
 const compile_mod = @import("compile.zig");
 const lexer_mod = @import("lexer.zig");
+const morsel_mod = @import("morsel.zig");
 
 const Value = value_mod.Value;
 const KError = value_mod.KError;
@@ -273,6 +274,10 @@ noinline fn evalOver(vm: *Vm, base: Value, args: []const Value) KError!Value {
     return error.Arity;
 }
 
+noinline fn pushVal(list: *std.ArrayListUnmanaged(Value), a: std.mem.Allocator, v: Value) KError!void {
+    try list.append(a, v);
+}
+
 noinline fn evalScan(vm: *Vm, base: Value, args: []const Value) KError!Value {
     const heap = vm.heap;
 
@@ -327,14 +332,14 @@ noinline fn evalScan(vm: *Vm, base: Value, args: []const Value) KError!Value {
             }
             var cur = heap.retain(x);
             errdefer heap.release(cur);
-            try items.append(heap.backing, cur);
+            try pushVal(&items, heap.backing, cur);
             while (true) {
                 const next = try vm.callValue(base, &.{cur});
                 if (try verbs.deepMatch(heap, cur, next) or try verbs.deepMatch(heap, x, next)) {
                     heap.release(next);
                     break;
                 }
-                try items.append(heap.backing, next);
+                try pushVal(&items, heap.backing, next);
                 cur = next;
             }
             return listFromSliceTighten(heap, items.items);
@@ -383,13 +388,13 @@ noinline fn evalScan(vm: *Vm, base: Value, args: []const Value) KError!Value {
                 }
                 var cur = heap.retain(rhs);
                 errdefer heap.release(cur);
-                try items.append(heap.backing, cur);
+                try pushVal(&items, heap.backing, cur);
                 while (true) {
                     const cond = try vm.callValue(lhs, &.{cur});
                     defer heap.release(cond);
                     if (!try vm_mod.isTruthy(cond)) break;
                     const next = try vm.callValue(base, &.{cur});
-                    try items.append(heap.backing, next);
+                    try pushVal(&items, heap.backing, next);
                     cur = next;
                 }
                 return listFromSliceTighten(heap, items.items);
@@ -600,53 +605,164 @@ noinline fn binSearch(vm: *Vm, sorted: *const heap_mod.ObjHeader, query: Value) 
     return heap.intValue(@as(i64, @intCast(lo)) - 1);
 }
 
-// Borrow only for a pure count or field selection. Never expose a slice to
-// user code. Unknown bytecode shapes go through normal each dispatch.
-noinline fn textEach(vm: *Vm, base: Value, x: Value) KError!?Value {
-    const hdr = x.asObj();
-    const names = hdr.kind == .dense_array and hdr.dtype == .sym;
-    if (!names and hdr.kind != .string_array) return null;
-    const cl: *const heap_mod.ClosureObj = @fieldParentPtr("header", base.asHeapHeader());
-    if (cl.payload != .bytecode) return null;
-    const code: *const compile_mod.Code = cl.payload.bytecode.code;
-    var single: [1]u8 = undefined;
-    const plan = code.textEachPlan(names, &single) orelse return null;
+const TextSource = struct {
+    vm: *const Vm,
+    kind: enum { sym, str, val },
+    dense: *const DenseHeader,
+    strings: *const heap_mod.StringArray,
 
-    const dense: *const DenseHeader = @fieldParentPtr("header", hdr);
-    const strings: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
-    const len = if (names) dense.len else strings.len;
-    if (len == 0) return null;
-    const out = try table_mod.ValListBuilder.init(vm.heap, len);
-    errdefer out.deinit();
-    // Session symbols bound the number of distinct inputs. Only memoize
-    // repeated splits, and free the scratch space before packing the counts.
-    const n = vm.symbols.names.items.len;
-    if (names and plan.field == null and plan.separator != null and n <= len / 4) {
-        if (vm.heap.backing.alloc(usize, n) catch null) |counts| {
-            {
-                defer vm.heap.backing.free(counts);
-                @memset(counts, 0); // A split always yields at least one field.
-                for (out.slots, dense.payloadConst(.sym)) |*slot, id| {
-                    try vm.checkCancelled();
-                    if (counts[id] == 0) counts[id] = 1 + splitMatches(vm.symbols.nameOf(id), plan.separator.?);
-                    slot.* = try vm.heap.intValue(@intCast(counts[id]));
+    noinline fn init(vm: *const Vm, x: Value) ?TextSource {
+        const hdr = array_mod.asArrayHeader(x) orelse return null;
+        if (hdr.rank != 1) return null;
+        if (hdr.kind == .string_array) {
+            const sa: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
+            return if (sa.len == 0) null else .{ .vm = vm, .kind = .str, .dense = undefined, .strings = sa };
+        }
+        if (hdr.kind != .dense_array) return null;
+        const d: *const DenseHeader = @fieldParentPtr("header", hdr);
+        if (d.len == 0) return null;
+        if (hdr.dtype == .sym) return .{ .vm = vm, .kind = .sym, .dense = d, .strings = undefined };
+        if (hdr.dtype != .val) return null;
+        for (d.payloadConst(.val)) |it| {
+            const ih = array_mod.asArrayHeader(it) orelse return null;
+            if (ih.rank != 1 or ih.kind != .dense_array or ih.dtype != .u8) return null;
+        }
+        return .{ .vm = vm, .kind = .val, .dense = d, .strings = undefined };
+    }
+
+    inline fn len(self: TextSource) usize {
+        return if (self.kind == .str) self.strings.len else self.dense.len;
+    }
+
+    noinline fn at(self: TextSource, i: usize) []const u8 {
+        return switch (self.kind) {
+            .sym => self.vm.symbols.nameOf(self.dense.payloadConst(.sym)[i]),
+            .str => self.strings.sliceAt(i),
+            .val => @as(*const DenseHeader, @fieldParentPtr("header", self.dense.payloadConst(.val)[i].asObj())).payloadConst(.u8),
+        };
+    }
+};
+
+noinline fn evalTextCountOrCmp(
+    vm: *Vm,
+    src: *const TextSource,
+    sep: ?[]const u8,
+    cmp: ?compile_mod.Code.TextCountCmp,
+) KError!Value {
+    const n = src.len();
+    const cap = if (cmp) |c| c.matchCap() else std.math.maxInt(usize);
+    const n_syms = vm.symbols.names.items.len;
+    const sym_cache: ?[]u32 = if (src.kind == .sym and sep != null and n_syms <= n / 2)
+        (vm.heap.backing.alloc(u32, n_syms) catch null)
+    else
+        null;
+    defer if (sym_cache) |c| vm.heap.backing.free(c);
+    if (sym_cache) |c| @memset(c, 0);
+
+    var bit_out: Value = Value.nil();
+    var bits: []u64 = &.{};
+    var int_buf: []i64 = &.{};
+    if (cmp != null) {
+        bit_out = try array_mod.initDense(vm.heap, .bit, n);
+        bits = @as(*DenseHeader, @fieldParentPtr("header", bit_out.asObj())).payloadMut(.bit);
+        @memset(bits, 0);
+    } else {
+        int_buf = try vm.heap.backing.alloc(i64, n);
+    }
+    errdefer if (cmp != null) vm.heap.release(bit_out);
+    defer if (int_buf.len != 0) vm.heap.backing.free(int_buf);
+
+    const Job = struct {
+        vm: *const Vm,
+        src: *const TextSource,
+        sep: ?[]const u8,
+        cmp: ?compile_mod.Code.TextCountCmp,
+        cap: usize,
+        sym_cache: ?[]u32,
+        bits: []u64,
+        int_buf: []i64,
+
+        noinline fn run(raw_ptr: *anyopaque, _: usize, r: morsel_mod.Range) void {
+            const ctx: *const @This() = @ptrCast(@alignCast(raw_ptr));
+            for (r.start..r.end) |i| {
+                if ((i & 4095) == 0 and ctx.vm.cancelled.load(.monotonic)) return;
+                const count: usize = if (ctx.sym_cache) |cache| blk: {
+                    const id = ctx.src.dense.payloadConst(.sym)[i];
+                    var v: usize = @atomicLoad(u32, &cache[id], .monotonic);
+                    if (v == 0) {
+                        v = 1 + splitMatchesBounded(ctx.vm.symbols.nameOf(id), ctx.sep.?, ctx.cap);
+                        if (v <= std.math.maxInt(u32)) @atomicStore(u32, &cache[id], @intCast(v), .monotonic);
+                    }
+                    break :blk v;
+                } else blk: {
+                    const text = ctx.src.at(i);
+                    break :blk if (ctx.sep) |d| 1 + splitMatchesBounded(text, d, ctx.cap) else text.len;
+                };
+                if (ctx.cmp) |c| {
+                    if (c.eval(count)) array_mod.bitSet(ctx.bits, i, true);
+                } else {
+                    ctx.int_buf[i] = @intCast(count);
                 }
             }
-            return try out.finishTighten();
         }
+    };
+    var job = Job{
+        .vm = vm,
+        .src = src,
+        .sep = sep,
+        .cmp = cmp,
+        .cap = cap,
+        .sym_cache = sym_cache,
+        .bits = bits,
+        .int_buf = int_buf,
+    };
+    if (comptime morsel_mod.supported) {
+        _ = morsel_mod.MorselPool.runOrSerialErased(vm.pool, 16_384, n, 4096, morsel_mod.default_max_workers, @ptrCast(&job), Job.run);
+    } else {
+        Job.run(@ptrCast(&job), 0, .{ .start = 0, .end = n });
     }
-    for (out.slots, 0..) |*slot, i| {
-        try vm.checkCancelled();
-        const text = if (names) vm.symbols.nameOf(dense.payloadConst(.sym)[i]) else strings.sliceAt(i);
-        if (plan.field) |index| {
-            const part = splitField(text, plan.separator.?, index);
-            slot.* = if (plan.intern) Value.sym(try vm.symbols.intern(part)) else try array_mod.fromString(vm.heap, part);
-            continue;
+    try vm.checkCancelled();
+    if (cmp != null) return bit_out;
+    return try verbs.packTightInts(vm.heap, int_buf);
+}
+
+pub noinline fn containsLiteralMask(vm: *Vm, input: Value, literal: []const u8) KError!?Value {
+    if (literal.len == 0) return null;
+    const src = TextSource.init(vm, input) orelse return null;
+    if (src.kind == .sym) return null;
+    return try evalTextCountOrCmp(vm, &src, literal, .{ .op = .gt, .rhs = 1 });
+}
+
+// Borrow only for a pure count, comparison, or field selection. Never expose a
+// slice to user code. Unknown bytecode shapes go through normal each dispatch.
+noinline fn textEach(vm: *Vm, base: Value, x: Value) KError!?Value {
+    const src = TextSource.init(vm, x) orelse return null;
+    const cl: *const heap_mod.ClosureObj = @fieldParentPtr("header", base.asHeapHeader());
+    if (cl.payload != .bytecode) return null;
+    var single: [1]u8 = undefined;
+    const plan = cl.payload.bytecode.code.textEachPlan(src.kind == .sym, &single) orelse return null;
+    const len = src.len();
+
+    if (plan.field) |index| {
+        if (plan.intern) {
+            const out = try array_mod.initDense(vm.heap, .sym, len);
+            errdefer vm.heap.release(out);
+            for (@as(*DenseHeader, @fieldParentPtr("header", out.asObj())).payloadMut(.sym), 0..) |*slot, i| {
+                if (i % 4096 == 0) try vm.checkCancelled();
+                slot.* = try vm.symbols.intern(splitField(src.at(i), plan.separator.?, index));
+            }
+            return out;
         }
-        const count = if (plan.separator) |delimiter| 1 + splitMatches(text, delimiter) else text.len;
-        slot.* = try vm.heap.intValue(@intCast(count));
+        const out = try table_mod.ValListBuilder.init(vm.heap, len);
+        errdefer out.deinit();
+        for (out.slots, 0..) |*slot, i| {
+            if (i % 4096 == 0) try vm.checkCancelled();
+            slot.* = try array_mod.fromString(vm.heap, splitField(src.at(i), plan.separator.?, index));
+        }
+        return out.val;
     }
-    return try out.finishTighten();
+
+    return try evalTextCountOrCmp(vm, &src, plan.separator, plan.cmp);
 }
 
 noinline fn evalEach(vm: *Vm, base: Value, args: []const Value) KError!Value {
@@ -962,10 +1078,13 @@ noinline fn evalEachLeft(vm: *Vm, base: Value, args: []const Value) KError!Value
     }
 
     const len = array_mod.axis0Len(lh);
-    // Each-left over zero integer divisors still produces an integer vector.
-    // Preserve the typed empty without building and re-packing a boxed list.
-    if (len == 0 and lh.rank == 1 and lh.dtype.isSignedInt() and rhs.isInt() and
-        base.tag() == .builtin and base.asBuiltin() == .iota) return heap.retain(lhs);
+    // Each-left over integer divisors (`divs !\: x`) produces a tightened integer vector.
+    if (lh.rank == 1 and lh.dtype.isSignedInt() and rhs.isInt() and
+        base.tag() == .builtin and base.asBuiltin() == .iota)
+    {
+        if (len == 0) return heap.retain(lhs);
+        if (vm.useShortcuts()) return verbs.eachLeftDivModInt(heap, lh, len, rhs.asInt());
+    }
     const out = try table_mod.ValListBuilder.init(heap, len);
     errdefer out.deinit();
     for (0..len) |i| {
@@ -1016,15 +1135,14 @@ noinline fn comparePrior(heap: *Heap, op: kernels.CompareOp, hdr: *const heap_mo
     words[words.len - 1] = 0;
     var carry: u64 = 0;
     // Symbol ids support equality only. Ordering requires the symbol text.
-    switch (hdr.dtype) {
-        inline .i64, .i32, .sym => |dt| {
-            const T = if (dt == .i64) i64 else i32;
-            const src = @as([*]const T, @ptrCast(@alignCast(raw)))[0..n];
-            if (dt == .i64) carry = @intFromBool(op == .equal and src[0] == value_mod.int_null);
-            if (dt == .sym) carry = @intFromBool(src[0] == 0);
-            kernels.compareWordRange(T, op, src[1..], src[0 .. n - 1], words, 0, heap_mod.DType.bitWordCount(n - 1), n - 1);
-        },
-        else => unreachable,
+    if (hdr.dtype == .i64) {
+        const src = @as([*]const i64, @ptrCast(@alignCast(raw)))[0..n];
+        carry = @intFromBool(op == .equal and src[0] == value_mod.int_null);
+        kernels.compareWordRange(i64, op, src[1..], src[0 .. n - 1], words, 0, heap_mod.DType.bitWordCount(n - 1), n - 1);
+    } else {
+        const src = @as([*]const i32, @ptrCast(@alignCast(raw)))[0..n];
+        if (hdr.dtype == .sym) carry = @intFromBool(src[0] == 0);
+        kernels.compareWordRange(i32, op, src[1..], src[0 .. n - 1], words, 0, heap_mod.DType.bitWordCount(n - 1), n - 1);
     }
     for (words) |*word| {
         const next = word.* >> 63;
@@ -1256,14 +1374,33 @@ noinline fn splitField(text: []const u8, sep: []const u8, field: usize) []const 
     return it.next() orelse "";
 }
 
-noinline fn splitMatches(text: []const u8, sep: []const u8) usize {
+noinline fn splitMatchesBounded(text: []const u8, sep: []const u8, limit: usize) usize {
     var matches: usize = 0;
+    if (sep.len == 1) {
+        const b = sep[0];
+        if (limit >= text.len) {
+            for (text) |c| matches += @intFromBool(c == b);
+            return matches;
+        }
+        var pos: usize = 0;
+        while (matches < limit) {
+            const hit = std.mem.indexOfScalarPos(u8, text, pos, b) orelse break;
+            matches += 1;
+            pos = hit + 1;
+        }
+        return matches;
+    }
     var search_pos: usize = 0;
-    while (array_mod.findBytes(text, search_pos, sep)) |hit| {
+    while (matches < limit) {
+        const hit = array_mod.findBytes(text, search_pos, sep) orelse break;
         matches += 1;
         search_pos = hit + sep.len;
     }
     return matches;
+}
+
+inline fn splitMatches(text: []const u8, sep: []const u8) usize {
+    return splitMatchesBounded(text, sep, std.math.maxInt(usize));
 }
 
 noinline fn stringSplit(heap: *Heap, sep_val: Value, str_val: Value) KError!Value {

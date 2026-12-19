@@ -285,7 +285,7 @@ pub const MorselPool = if (supported) struct {
         return effective;
     }
 
-    noinline fn runErased(
+    pub noinline fn runErased(
         self: *MorselPool,
         len: usize,
         grain_in: usize,
@@ -294,6 +294,25 @@ pub const MorselPool = if (supported) struct {
         func: KernelFn,
     ) usize {
         return self.runErasedWithMain(len, grain_in, max_job_workers, ctx_ptr, func, null, null);
+    }
+
+    pub noinline fn runOrSerialErased(
+        pool_opt: ?*MorselPool,
+        min_len: usize,
+        len: usize,
+        grain_in: usize,
+        max_job_workers: usize,
+        ctx_ptr: *anyopaque,
+        func: KernelFn,
+    ) usize {
+        if (len == 0) return 0;
+        if (pool_opt) |p| {
+            if (len >= min_len) {
+                return p.runErasedWithMain(len, grain_in, max_job_workers, ctx_ptr, func, null, null);
+            }
+        }
+        func(ctx_ptr, 0, .{ .start = 0, .end = len });
+        return 1;
     }
 
     /// Execute `kernel(ctx, worker_idx, range)` across `[0, len)`.
@@ -326,7 +345,6 @@ pub const MorselPool = if (supported) struct {
         ctx: anytype,
         comptime kernel: fn (@TypeOf(ctx), usize, Range) void,
     ) usize {
-        if (len == 0) return 0;
         const Ctx = @TypeOf(ctx);
         const Adapter = struct {
             noinline fn call(raw: *anyopaque, worker_idx: usize, range: Range) void {
@@ -335,13 +353,7 @@ pub const MorselPool = if (supported) struct {
             }
         };
         var ctx_copy = ctx;
-        if (pool_opt) |p| {
-            if (len >= min_len) {
-                return p.runErased(len, grain_in, max_job_workers, @ptrCast(&ctx_copy), Adapter.call);
-            }
-        }
-        Adapter.call(@ptrCast(&ctx_copy), 0, .{ .start = 0, .end = len });
-        return 1;
+        return runOrSerialErased(pool_opt, min_len, len, grain_in, max_job_workers, @ptrCast(&ctx_copy), Adapter.call);
     }
 
     fn stealLoop(self: *MorselPool, worker_idx: usize) void {
@@ -359,7 +371,15 @@ pub const MorselPool = if (supported) struct {
         }
     }
 
+    const darwin_qos = struct {
+        extern "c" fn pthread_set_qos_class_self_np(qos_class: c_uint, relative_priority: c_int) c_int;
+    };
+
     fn workerMainC(raw: ?*anyopaque) callconv(.c) ?*anyopaque {
+        if (comptime builtin.os.tag.isDarwin()) {
+            // QOS_CLASS_USER_INITIATED (0x19): schedule pool workers on P-cores.
+            _ = darwin_qos.pthread_set_qos_class_self_np(0x19, 0);
+        }
         const wctx: *WorkerCtx = @ptrCast(@alignCast(raw.?));
         workerMain(wctx);
         return null;

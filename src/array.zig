@@ -868,22 +868,57 @@ pub noinline fn findBytes(text: []const u8, start: usize, key: []const u8) ?usiz
     if (key.len == 1) return std.mem.indexOfScalarPos(u8, text, start, key[0]);
     if (key.len == 0 or key.len > 16) return std.mem.indexOfPos(u8, text, start, key);
     if (text.len - start < key.len) return null;
-    const V = @Vector(16, u8);
-    const first: V = @splat(key[0]);
-    const last: V = @splat(key[key.len - 1]);
     const count = text.len - key.len + 1;
     var i: usize = start;
-    while (count - i >= 16) : (i += 16) {
-        const a: V = text[i..][0..16].*;
-        const b: V = text[i + key.len - 1 ..][0..16].*;
-        var bits = @as(u16, @bitCast(a == first)) & @as(u16, @bitCast(b == last));
-        while (bits != 0) : (bits &= bits - 1) {
-            const j = i + @ctz(bits);
-            if (std.mem.eql(u8, text[j..][0..key.len], key)) return j;
+    if (comptime @import("builtin").cpu.arch == .aarch64) {
+        // ARM64 NEON lacks pmovmskb; pack 16 lane matches into 16 4-bit nibbles via shrn (#4).
+        const V = @Vector(16, u8);
+        const first: V = @splat(key[0]);
+        const last: V = @splat(key[key.len - 1]);
+        const ff: V = @splat(0xff);
+        const zero: V = @splat(0);
+        while (count - i >= 16) : (i += 16) {
+            const a: V = text[i..][0..16].*;
+            const b: V = text[i + key.len - 1 ..][0..16].*;
+            const m: @Vector(8, u16) = @bitCast(@select(u8, a == first, ff, zero) & @select(u8, b == last, ff, zero));
+            var nibbles: u64 = @bitCast(@as(@Vector(8, u8), @truncate(m >> @splat(4))));
+            while (nibbles != 0) {
+                const bit = @ctz(nibbles);
+                const j = i + (bit >> 2);
+                if (key.len == 2 or std.mem.eql(u8, text[j + 1 ..][0 .. key.len - 2], key[1 .. key.len - 1])) return j;
+                nibbles &= ~(@as(u64, 0xf) << @intCast(bit));
+            }
+        }
+    } else if (comptime @import("builtin").cpu.arch == .x86_64) {
+        const V = @Vector(32, u8);
+        const first: V = @splat(key[0]);
+        const last: V = @splat(key[key.len - 1]);
+        while (count - i >= 32) : (i += 32) {
+            const a: V = text[i..][0..32].*;
+            const b: V = text[i + key.len - 1 ..][0..32].*;
+            var bits = @as(u32, @bitCast(a == first)) & @as(u32, @bitCast(b == last));
+            while (bits != 0) : (bits &= bits - 1) {
+                const j = i + @ctz(bits);
+                if (key.len == 2 or std.mem.eql(u8, text[j + 1 ..][0 .. key.len - 2], key[1 .. key.len - 1])) return j;
+            }
+        }
+    } else {
+        const V = @Vector(16, u8);
+        const first: V = @splat(key[0]);
+        const last: V = @splat(key[key.len - 1]);
+        while (count - i >= 16) : (i += 16) {
+            const a: V = text[i..][0..16].*;
+            const b: V = text[i + key.len - 1 ..][0..16].*;
+            var bits = @as(u16, @bitCast(a == first)) & @as(u16, @bitCast(b == last));
+            while (bits != 0) : (bits &= bits - 1) {
+                const j = i + @ctz(bits);
+                if (key.len == 2 or std.mem.eql(u8, text[j + 1 ..][0 .. key.len - 2], key[1 .. key.len - 1])) return j;
+            }
         }
     }
     while (i < count) : (i += 1) {
-        if (text[i] == key[0] and std.mem.eql(u8, text[i..][0..key.len], key)) return i;
+        if (text[i] == key[0] and text[i + key.len - 1] == key[key.len - 1] and
+            (key.len == 2 or std.mem.eql(u8, text[i + 1 ..][0 .. key.len - 2], key[1 .. key.len - 1]))) return i;
     }
     return null;
 }

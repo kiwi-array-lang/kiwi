@@ -43,6 +43,14 @@ pub const AccountingAllocator = struct {
         return if (a.vtable == &vtable) a else std.heap.c_allocator;
     }
 
+    pub fn isThreadSafe(a: std.mem.Allocator) bool {
+        if (a.vtable == &vtable or a.vtable == std.heap.page_allocator.vtable) return true;
+        if (comptime @import("builtin").link_libc) {
+            if (a.vtable == std.heap.c_allocator.vtable) return true;
+        }
+        return false;
+    }
+
     pub fn init(child: std.mem.Allocator) AccountingAllocator {
         return .{ .child = child };
     }

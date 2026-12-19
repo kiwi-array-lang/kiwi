@@ -188,7 +188,7 @@ fn toBlasUnaryOp(op: gpu_mod.UnaryOp) blas_mod.UnaryMathOp {
     };
 }
 
-inline fn evalUnaryScalarF64(op: gpu_mod.UnaryOp, x: f64) f64 {
+noinline fn evalUnaryScalarSlow(op: gpu_mod.UnaryOp, x: f64) f64 {
     return switch (op) {
         .exp => @exp(x),
         .log => @log(x),
@@ -199,14 +199,15 @@ inline fn evalUnaryScalarF64(op: gpu_mod.UnaryOp, x: f64) f64 {
     };
 }
 
+inline fn evalUnaryScalarF64(op: gpu_mod.UnaryOp, x: f64) f64 {
+    if (op == .sqrt) return @sqrt(x);
+    return evalUnaryScalarSlow(op, x);
+}
+
 noinline fn evalUnaryFallbackSlice(comptime T: type, op: gpu_mod.UnaryOp, src: []const T, dst: []T) void {
-    switch (op) {
-        inline else => |cop| {
-            for (src, dst) |v, *d| {
-                const r = evalUnaryScalarF64(cop, v);
-                d.* = if (T == f32) @floatCast(r) else r;
-            }
-        },
+    for (src, dst) |v, *d| {
+        const r = evalUnaryScalarF64(op, v);
+        d.* = if (T == f32) @floatCast(r) else r;
     }
 }
 
@@ -518,6 +519,10 @@ const CsvCellSpan = struct {
     quoted: bool,
 };
 
+noinline fn pushCsvCell(list: *std.ArrayListUnmanaged(CsvCellSpan), alloc: std.mem.Allocator, span: CsvCellSpan) KError!void {
+    try list.append(alloc, span);
+}
+
 noinline fn nextCsvRow(
     alloc: std.mem.Allocator,
     text: []const u8,
@@ -544,7 +549,7 @@ noinline fn nextCsvRow(
             }
             const end = pos.*;
             if (pos.* < text.len and text[pos.*] == '"') pos.* += 1;
-            try out_cells.append(alloc, .{ .start = start, .end = end, .quoted = true });
+            try pushCsvCell(out_cells, alloc, .{ .start = start, .end = end, .quoted = true });
             while (pos.* < text.len and (text[pos.*] == ' ' or text[pos.*] == '\t')) : (pos.* += 1) {}
             if (pos.* < text.len and text[pos.*] == ',') {
                 pos.* += 1;
@@ -554,7 +559,7 @@ noinline fn nextCsvRow(
             const start = pos.*;
             while (pos.* < text.len and text[pos.*] != ',' and text[pos.*] != '\n' and text[pos.*] != '\r') : (pos.* += 1) {}
             const end = pos.*;
-            try out_cells.append(alloc, .{ .start = start, .end = end, .quoted = false });
+            try pushCsvCell(out_cells, alloc, .{ .start = start, .end = end, .quoted = false });
             if (pos.* < text.len and text[pos.*] == ',') {
                 pos.* += 1;
                 continue;
@@ -632,7 +637,7 @@ noinline fn nativeFromCsv(_: ?*anyopaque, vm: *Vm, args: []const Value) KError!V
                 row_cells.items[c]
             else
                 .{ .start = 0, .end = 0, .quoted = false };
-            try all_cells.append(alloc, span);
+            try pushCsvCell(&all_cells, alloc, span);
             if (kinds[c] == .str) continue;
             const field = try @call(.never_inline, unescapeCsvField, .{ alloc, text[span.start..span.end], span.quoted, &scratch });
             if (field.len == 0) {
@@ -851,56 +856,63 @@ fn nativeToParquet(ctx: ?*anyopaque, _: *Vm, args: []const Value) KError!Value {
 }
 
 /// Extracts a list of column-name slices from a K symbol, symbol vector, string, or list of strings/symbols.
+noinline fn dupeOwnedStr(
+    alloc: std.mem.Allocator,
+    vm: *Vm,
+    hdr: *const heap_mod.ObjHeader,
+    owned_bufs: *std.ArrayListUnmanaged([]u8),
+) KError![]u8 {
+    const d = try array_mod.ensureDense(vm.heap, @constCast(hdr));
+    defer vm.heap.releaseHeader(&d.header);
+    const copy = try alloc.dupe(u8, d.payloadConst(.u8));
+    errdefer alloc.free(copy);
+    try owned_bufs.append(alloc, copy);
+    return copy;
+}
+
 noinline fn extractColNames(
     alloc: std.mem.Allocator,
     vm: *Vm,
     val: Value,
     owned_bufs: *std.ArrayListUnmanaged([]u8),
 ) KError![]const []const u8 {
-    var names: std.ArrayListUnmanaged([]const u8) = .empty;
-    errdefer names.deinit(alloc);
     if (val.isSym()) {
-        try names.append(alloc, vm.symbols.nameOf(val.asSym()));
-        return names.toOwnedSlice(alloc);
+        const out = try alloc.alloc([]const u8, 1);
+        out[0] = vm.symbols.nameOf(val.asSym());
+        return out;
     }
     if (table_mod.isArray(val)) {
         const hdr = val.asObj();
         const len = array_mod.arrayLen(hdr);
         if (hdr.dtype == .sym) {
-            try names.ensureTotalCapacity(alloc, len);
+            const out = try alloc.alloc([]const u8, len);
+            errdefer alloc.free(out);
             for (0..len) |i| {
                 const e = try array_mod.getElement(vm.heap, hdr, i);
                 defer vm.heap.release(e);
-                names.appendAssumeCapacity(vm.symbols.nameOf(e.asSym()));
+                out[i] = vm.symbols.nameOf(e.asSym());
             }
-            return names.toOwnedSlice(alloc);
+            return out;
         }
         if (hdr.dtype == .u8) {
-            const d = try array_mod.ensureDense(vm.heap, @constCast(hdr));
-            defer vm.heap.releaseHeader(&d.header);
-            const copy = try alloc.dupe(u8, d.payloadConst(.u8));
-            errdefer alloc.free(copy);
-            try owned_bufs.append(alloc, copy);
-            try names.append(alloc, copy);
-            return names.toOwnedSlice(alloc);
+            const copy = try dupeOwnedStr(alloc, vm, hdr, owned_bufs);
+            const out = try alloc.alloc([]const u8, 1);
+            out[0] = copy;
+            return out;
         }
         if (hdr.dtype == .val) {
-            try names.ensureTotalCapacity(alloc, len);
+            const out = try alloc.alloc([]const u8, len);
+            errdefer alloc.free(out);
             for (0..len) |i| {
                 const e = try array_mod.getElement(vm.heap, hdr, i);
                 defer vm.heap.release(e);
                 if (e.isSym()) {
-                    names.appendAssumeCapacity(vm.symbols.nameOf(e.asSym()));
+                    out[i] = vm.symbols.nameOf(e.asSym());
                 } else if (table_mod.isArray(e) and e.asObj().dtype == .u8) {
-                    const d = try array_mod.ensureDense(vm.heap, @constCast(e.asObj()));
-                    defer vm.heap.releaseHeader(&d.header);
-                    const copy = try alloc.dupe(u8, d.payloadConst(.u8));
-                    errdefer alloc.free(copy);
-                    try owned_bufs.append(alloc, copy);
-                    names.appendAssumeCapacity(copy);
+                    out[i] = try dupeOwnedStr(alloc, vm, e.asObj(), owned_bufs);
                 } else return error.Type;
             }
-            return names.toOwnedSlice(alloc);
+            return out;
         }
     }
     return error.Type;
@@ -953,12 +965,7 @@ noinline fn parseOnePredicate(
     if (c_val.isSym()) {
         col_name = vm.symbols.nameOf(c_val.asSym());
     } else if (table_mod.isArray(c_val) and c_val.asObj().dtype == .u8) {
-        const d = try array_mod.ensureDense(vm.heap, @constCast(c_val.asObj()));
-        defer vm.heap.releaseHeader(&d.header);
-        const copy = try alloc.dupe(u8, d.payloadConst(.u8));
-        errdefer alloc.free(copy);
-        try owned_bufs.append(alloc, copy);
-        col_name = copy;
+        col_name = try dupeOwnedStr(alloc, vm, c_val.asObj(), owned_bufs);
     } else return error.Type;
 
     const op = try parsePredOp(vm, op_val);
@@ -1018,11 +1025,7 @@ noinline fn extractPaths(
     if (!table_mod.isArray(v)) return error.Type;
     const hdr = v.asObj();
     if (hdr.dtype == .u8) {
-        const d = try array_mod.ensureDense(vm.heap, @constCast(hdr));
-        defer vm.heap.releaseHeader(&d.header);
-        const copy = try alloc.dupe(u8, d.payloadConst(.u8));
-        errdefer alloc.free(copy);
-        try owned_bufs.append(alloc, copy);
+        const copy = try dupeOwnedStr(alloc, vm, hdr, owned_bufs);
         const out = try alloc.alloc([]const u8, 1);
         out[0] = copy;
         return out;
@@ -1036,12 +1039,7 @@ noinline fn extractPaths(
             const e = try array_mod.getElement(vm.heap, hdr, i);
             defer vm.heap.release(e);
             if (!table_mod.isArray(e) or e.asObj().dtype != .u8) return error.Type;
-            const d = try array_mod.ensureDense(vm.heap, @constCast(e.asObj()));
-            defer vm.heap.releaseHeader(&d.header);
-            const copy = try alloc.dupe(u8, d.payloadConst(.u8));
-            errdefer alloc.free(copy);
-            try owned_bufs.append(alloc, copy);
-            out[i] = copy;
+            out[i] = try dupeOwnedStr(alloc, vm, e.asObj(), owned_bufs);
         }
         return out;
     }
@@ -1168,6 +1166,15 @@ noinline fn projectedReduction(vm: *Vm, callee: Value, args: []const Value, op: 
     if (callee.tag() != .closure) return null;
     const c: *heap_mod.ClosureObj = @fieldParentPtr("header", callee.asHeapHeader());
     if (c.payload != .native or c.payload.native.fn_ptr != @as(*const anyopaque, @ptrCast(&nativeReadParquet))) return null;
+    if (op.isGather()) {
+        const idx_val = param orelse return null;
+        const idx_h = array_mod.asArrayHeader(idx_val) orelse return null;
+        if (idx_h.rank != 1 or !idx_h.dtype.isSignedInt()) return null;
+        const res = try parquetFileCall(c.payload.native.user_ctx, vm, args, .{
+            .gather = .{ .idx_hdr = idx_h, .single_col = op == .gather_col },
+        });
+        return if (res.isNil()) null else res;
+    }
     const mode: parquet_mod.ScanMode = switch (op) {
         .counts => .auto_counts,
         .sum => .auto_sum,
@@ -1210,7 +1217,8 @@ noinline fn parquetFileCall(ctx: ?*anyopaque, vm: *Vm, args: []const Value, mode
         opts.cols_opt = try extractColNames(vm.allocator, vm, args[1], &opts.owned_bufs);
     }
     if (mode == .paired or mode == .grouped_sum) return parquet_mod.scanFiles(sess, paths, opts.cols_opt, &.{}, .{}, null, mode);
-    if (mode != .table and (opts.cols_opt == null or opts.cols_opt.?.len != 1)) return error.Domain;
+    const allow_multi = mode == .table or (mode == .gather and !mode.gather.single_col);
+    if (!allow_multi and (opts.cols_opt == null or opts.cols_opt.?.len != 1)) return error.Domain;
 
     try opts.parseTail(
         vm,
@@ -1805,7 +1813,7 @@ const JsonFrame = struct {
     object: bool,
     values: usize,
     keys: usize,
-    seen: std.AutoHashMapUnmanaged(u64, void) = .empty,
+    seen: @import("random.zig").U64Map = .{},
 
     noinline fn checkKey(self: *JsonFrame, a: std.mem.Allocator, keys: []const u32, id: u32) KError!void {
         // Keep small records allocation-free without quadratic work on wide objects.
@@ -1814,9 +1822,9 @@ const JsonFrame = struct {
             return;
         }
         if (keys.len == 12) {
-            for (keys) |key| try self.seen.put(a, key, {});
+            for (keys) |key| try self.seen.putSet(a, key);
         }
-        try self.seen.put(a, id, {});
+        try self.seen.putSet(a, id);
         if (self.seen.count() == keys.len) return error.Parse;
     }
 

@@ -307,6 +307,10 @@ const Parser = struct {
         return idx;
     }
 
+    noinline fn pushU32(self: *Parser, list: *std.ArrayListUnmanaged(u32), v: u32) KError!void {
+        try list.append(self.allocator, v);
+    }
+
     noinline fn appendExtra(self: *Parser, items: []const u32) KError!struct { start: u32, len: u32 } {
         const start: u32 = @intCast(self.ast.extra.items.len);
         try self.ast.extra.appendSlice(self.allocator, items);
@@ -381,7 +385,7 @@ const Parser = struct {
             if (self.cur().kind == stop_kind or self.cur().kind == .eof) break;
 
             const expr = try self.parseExpr();
-            try items.append(self.allocator, expr);
+            try self.pushU32(&items, expr);
 
             if (self.cur().kind == .semicolon or self.cur().kind == .newline) {
                 _ = self.advance();
@@ -735,20 +739,20 @@ const Parser = struct {
         // General list `(e1; e2; ...)`
         var items: std.ArrayListUnmanaged(u32) = .empty;
         defer items.deinit(self.allocator);
-        try items.append(self.allocator, first);
+        try self.pushU32(&items, first);
 
         while (self.cur().kind == .semicolon) {
             _ = self.advance();
             self.skipNewlines();
             if (self.cur().kind == .rparen) {
-                try items.append(self.allocator, try self.addNode(.nil_lit));
+                try self.pushU32(&items, try self.addNode(.nil_lit));
                 break;
             }
             if (self.cur().kind == .semicolon) {
-                try items.append(self.allocator, try self.addNode(.nil_lit));
+                try self.pushU32(&items, try self.addNode(.nil_lit));
                 continue;
             }
-            try items.append(self.allocator, try self.parseExpr());
+            try self.pushU32(&items, try self.parseExpr());
             self.skipNewlines();
         }
         if (self.cur().kind != .rparen) return error.Parse;
@@ -771,12 +775,12 @@ const Parser = struct {
         while (true) {
             self.skipNewlines();
             if (self.cur().kind == .semicolon) {
-                try args.append(self.allocator, try self.addNode(.nil_lit));
+                try self.pushU32(&args, try self.addNode(.nil_lit));
             } else if (self.cur().kind == .rbracket) {
-                try args.append(self.allocator, try self.addNode(.nil_lit));
+                try self.pushU32(&args, try self.addNode(.nil_lit));
                 break;
             } else {
-                try args.append(self.allocator, try self.parseExpr());
+                try self.pushU32(&args, try self.parseExpr());
             }
             self.skipNewlines();
             if (self.cur().kind == .semicolon) {
@@ -811,7 +815,7 @@ const Parser = struct {
                 while (true) {
                     self.skipNewlines();
                     if (self.cur().kind != .ident) return error.Parse;
-                    try params.append(self.allocator, self.pos);
+                    try self.pushU32(&params, self.pos);
                     _ = self.advance();
                     self.skipNewlines();
                     if (self.cur().kind == .semicolon) {

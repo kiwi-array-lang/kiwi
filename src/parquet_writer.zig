@@ -40,6 +40,9 @@ const Compact = struct {
     noinline fn byte(c: *Compact, alloc: std.mem.Allocator, b: u8) !void {
         try c.buf.append(alloc, b);
     }
+    noinline fn bytes(c: *Compact, alloc: std.mem.Allocator, data: []const u8) !void {
+        try c.buf.appendSlice(alloc, data);
+    }
     noinline fn uint(c: *Compact, alloc: std.mem.Allocator, value: u64) !void {
         var n = value;
         while (n >= 128) : (n >>= 7) try c.byte(alloc, @as(u8, @truncate(n)) | 128);
@@ -53,7 +56,7 @@ const Compact = struct {
     noinline fn binary(c: *Compact, alloc: std.mem.Allocator, header: u8, data: []const u8) !void {
         try c.byte(alloc, header);
         try c.uint(alloc, data.len);
-        try c.buf.appendSlice(alloc, data);
+        try c.bytes(alloc, data);
     }
     noinline fn list(c: *Compact, alloc: std.mem.Allocator, header: u8, wire: u8, len: usize) !void {
         try c.byte(alloc, header);
@@ -76,7 +79,7 @@ const Compact = struct {
                 0, 2, 5 => {},
                 6 => try c.number(alloc, 0x25, 0), // UTF8
                 // LogicalType.TIMESTAMP(false, MICROS)
-                10 => try c.buf.appendSlice(alloc, &.{ 0x6c, 0x8c, 0x12, 0x1c, 0x2c, 0, 0, 0, 0 }),
+                10 => try c.bytes(alloc, &.{ 0x6c, 0x8c, 0x12, 0x1c, 0x2c, 0, 0, 0, 0 }),
                 else => return error.Invalid,
             }
             try c.byte(alloc, 0);
@@ -171,7 +174,7 @@ const Writer = struct {
         try c.list(a, 0x19, 8, 1);
         const name = std.mem.span(f.name);
         try c.uint(a, name.len);
-        try c.buf.appendSlice(a, name);
+        try c.bytes(a, name);
         try c.number(a, 0x15, info.codec);
         try c.number(a, 0x16, w.batch);
         try c.number(a, 0x16, info.raw);
@@ -184,7 +187,7 @@ const Writer = struct {
             try c.binary(a, if (info.nulls >= 0) 0x28 else 0x58, info.max.?[0..info.max_len]);
             try c.binary(a, 0x18, info.min.?[0..info.min_len]);
         }
-        try c.buf.appendSlice(a, &.{ 0, 0, 0 });
+        try c.bytes(a, &.{ 0, 0, 0 });
         w.raw_size = try std.math.add(u64, w.raw_size, info.raw);
         w.col += 1;
         if (w.col == w.fields.len) {
@@ -220,7 +223,7 @@ const Writer = struct {
             try h.number(a, 0x15, 3);
             try h.number(a, 0x15, 3);
         }
-        try h.buf.appendSlice(a, &.{ 0, 0 });
+        try h.bytes(a, &.{ 0, 0 });
         try w.write(h.buf.items);
         try w.write(data);
         return h.buf.items.len + raw.len;
@@ -356,7 +359,7 @@ const Writer = struct {
         c.buf.clearRetainingCapacity();
         try c.binary(a, 0x28, "Kiwi");
         try c.list(a, 0x19, 12, w.fields.len);
-        for (w.fields) |_| try c.buf.appendSlice(a, &.{ 0x1c, 0, 0 });
+        for (w.fields) |_| try c.bytes(a, &.{ 0x1c, 0, 0 });
         try c.byte(a, 0);
         try w.write(c.buf.items);
         var length: [4]u8 = undefined;

@@ -91,4 +91,31 @@ test "safetensors rejects duplicate tensor names even with disjoint offsets" {
     std.mem.writeInt(u64, blob[0..8], header.len, .little);
     @memcpy(blob[8..][0..header.len], header);
     try std.testing.expectError(error.Parse, decodeSafetensors(s, &blob, null));
+
+    // Escaped tensor names, arbitrary field order, nested metadata, and exact error codes
+    const h2 =
+        \\{"__metadata__":{"nested":[1,true,null,{"k":"v"}]},
+        \\"w\u0031":{"data_offsets":[0,2],"shape":[2],"extra":123,"dtype":"U8"}}
+    ;
+    var b2: [8 + h2.len + 2]u8 = @splat(0);
+    std.mem.writeInt(u64, b2[0..8], h2.len, .little);
+    @memcpy(b2[8..][0..h2.len], h2);
+    b2[8 + h2.len] = 7;
+    b2[8 + h2.len + 1] = 9;
+    const d2 = try decodeSafetensors(s, &b2, &[_][]const u8{"w1"});
+    defer s.heap.release(d2);
+    try std.testing.expectError(error.Domain, decodeSafetensors(s, &b2, &[_][]const u8{"missing"}));
+    try std.testing.expectError(error.Domain, decodeSafetensors(s, &b2, &[_][]const u8{"__metadata__"}));
+
+    const bad_dt = "{\"x\":{\"dtype\":\"FP4\",\"shape\":[1],\"data_offsets\":[0,1]}}";
+    var b_dt: [8 + bad_dt.len + 1]u8 = @splat(0);
+    std.mem.writeInt(u64, b_dt[0..8], bad_dt.len, .little);
+    @memcpy(b_dt[8..][0..bad_dt.len], bad_dt);
+    try std.testing.expectError(error.Unsupported, decodeSafetensors(s, &b_dt, null));
+
+    const bad_rk = "{\"x\":{\"dtype\":\"U8\",\"shape\":[1,1,1,1,1,1,1,1,1],\"data_offsets\":[0,1]}}";
+    var b_rk: [8 + bad_rk.len + 1]u8 = @splat(0);
+    std.mem.writeInt(u64, b_rk[0..8], bad_rk.len, .little);
+    @memcpy(b_rk[8..][0..bad_rk.len], bad_rk);
+    try std.testing.expectError(error.Rank, decodeSafetensors(s, &b_rk, null));
 }

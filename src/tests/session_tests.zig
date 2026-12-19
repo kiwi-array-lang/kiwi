@@ -1524,6 +1524,10 @@ test "differential dispatch for Parquet projections and failed scans" {
         mask,
         \\+/1<{#("aa"\x)}'readparquet[p;`s;();0b][`s]
         ,
+        \\+/{1<#("aa"\x)}'readparquet[p;`s;();0b][`s]
+        ,
+        \\+/({#("aa"\x)}'readparquet[p;`s;();0b][`s])>1
+        ,
         "#'readparquet[p;`s;();0b][`s]",
         "+/readparquet[p;`v][`v]",
         "|/readparquet[p;`v][`v]",
@@ -1546,6 +1550,12 @@ test "literal masks agree for immediate, resident, saved and direct calls" {
     defer s.destroy();
     for ([_][]const u8{
         \\a:"|"\ "|aaaa|aaa|ab|";b:a;(1<{#("aa"\x)}'a;b)
+        ,
+        \\a:"|"\ "|aaaa|aaa|ab|";b:a;({1<#("aa"\x)}'a;{(#("aa"\x))>1}'a;{2=#("aa"\x)}'a;{2>#("aa"\x)}'a;{0<#x}'a;b)
+        ,
+        \\a:`$("|"\ "|aaaa|aaa|ab|a/b/c/d");b:a;({1<#("aa"\ $x)}'a;{3<#("/"\ $x)}'a;{1=#("\n"\ $x)}'a;{0<#$x}'a;b)
+        ,
+        \\a:fromjson "[\"http\",\"a\",\"\",\"zhttp\",\"h\"]";({1<#("http"\x)}'a;{(#("http"\x))>1}'a;{#("http"\x)}'a;{("t"\x)[1]}'a;{`$("t"\x)[0]}'a)
         ,
         \\a:"|"\ "abc|a|éé|aa";f:{1<{#("é"\x)}'x};f[a]
         ,
@@ -1640,8 +1650,89 @@ test "single-key table find and joins agree on duplicates, misses and order" {
         ,
     }) |setup| {
         errdefer std.debug.print("lookup failed for {s}\n", .{setup});
+        try compareDispatch(s, setup ++ check);
         const got = try s.evalRender(alloc, setup ++ check);
         defer alloc.free(got);
         try std.testing.expectEqualStrings("1111b", got);
     }
+    // Exercise 1-key, 2-key, and 3-key table grouping, joins, unique, classify, grade, and vector find
+    // against generic hash/radix fallbacks when LUT/bitset/packed shortcuts are disabled.
+    for ([_][]const u8{
+        "x:100#10 -5 10 0N 7 0N 3;(?x;#?x;(?x)?x;<x;>x;x?7 99 0N;=x)",
+        "x:100#`b`a``b`c;(?x;#?x;(?x)?x;<x;>x;x?`a`z`;=x)",
+        "x:100#1.5 -0.0 0.0 1.5 0n;(?x;#?x;(?x)?x;<x;>x;x?1.5 9.0;=x)",
+        "l:+`a`b`v!(1 2 1 3;`x`y`x`z;10 20 30 40);r:+`a`b`w!(2 1 2 9;`y`x`y`q;1 2 3 4);(ij[`a`b;l;r];lj[`a`b;l;r];?l;#?l;=l;#'=l)",
+        "t:+`a`b`c!(12#1 2 1;12#`x`y`x;12#10 20 10);(?t;#?t;=t;#'=t)",
+    }) |expr| try compareDispatch(s, expr);
+
+    // Exercise parallel radix-partitioned table classification, parallel `.sym` direct grouping,
+    // wide (>65,535) bitset `?x`/`#?x`, and `.sym` ordered/compact `u?x` with worker threads and 0 leaks.
+    var acct = accounting.AccountingAllocator.init(alloc);
+    {
+        const ps = try Session.create(acct.allocator(), .{ .max_workers = 4 });
+        defer ps.destroy();
+        for ([_][]const u8{
+            "n:70000;i:!n;k:100000+66000!i*37;(#?k;(?k)[!8];((?k)?k)[!16])",
+            "n:70000;s:n#(`$$!6000);u:?s;(#u;#'=s;(u?s)~((?s)?s))",
+            "n:70000;i:!n;t:+`a`b`c!(1000000007*17!i;n#`a`b`c`d`e;3!i);(#'=t;#?t;?t;+/'i@=t)",
+        }) |expr| try compareDispatch(ps, expr);
+        // Also verify high-cardinality (>10,000 groups) parallel table classification directly:
+        const hi = try ps.evalRender(acct.allocator(), "n:70000;i:!n;t:+`a`b!(1000000007*5003!i;7!i);(#?t)=+/0<.#'=t");
+        defer acct.allocator().free(hi);
+        try std.testing.expectEqualStrings("1b", hi);
+
+        if (comptime builtin.os.tag != .freestanding and builtin.os.tag != .windows) {
+            const tmp_pq = "/tmp/kiwi_v2_par_sym_unit_test.parquet";
+            defer _ = std.c.unlink(tmp_pq);
+            const s1 = try Session.create(acct.allocator(), .{ .max_workers = 1 });
+            defer s1.destroy();
+            // 40,000 rows (>= 32,768) with >256 KiB payload to exercise `decodeSymColsParallel`
+            const build_pq =
+                \\u:`$(("https://example.org/path/segment/item/",)'$!5000);
+                \\u[0]:`;
+                \\t:+(,`url)!,40000#u;
+                \\write["/tmp/kiwi_v2_par_sym_unit_test.parquet";toparquet t];
+            ;
+            const built = try ps.eval(build_pq);
+            ps.heap.release(built);
+
+            const q = "r:readparquet[\"/tmp/kiwi_v2_par_sym_unit_test.parquet\";`url;();1b];(#r;+/r[`url]=` ;#?r[`url];(#'=r[`url])[`$\"https://example.org/path/segment/item/42\"])";
+            const got_par = try ps.evalRender(acct.allocator(), q);
+            defer acct.allocator().free(got_par);
+            const got_ser = try s1.evalRender(acct.allocator(), q);
+            defer acct.allocator().free(got_ser);
+            try std.testing.expectEqualStrings(got_ser, got_par);
+
+            // Differential tests for page-skipping indexed Parquet gather (`readparquet[...][j]`, `@ j`, projected col `[j]` & `@ j`)
+            const gather_pq = "/tmp/kiwi_v2_gather_unit_test.parquet";
+            defer _ = std.c.unlink(gather_pq);
+            const build_gather_pq =
+                \\n:40000;i:!n;
+                \\u:(("https://site.test/item/",)'$500!i);
+                \\u[0]:"";u[19999]:"";u[39999]:"tail";
+                \\v:i*3;v[7]:0N;v[25001]:0N;
+                \\b:0=(5!i);
+                \\t:+`url`num`flag!(u;v;b);
+                \\write["/tmp/kiwi_v2_gather_unit_test.parquet";toparquet t];
+            ;
+            const built_g = try ps.eval(build_gather_pq);
+            ps.heap.release(built_g);
+
+            for ([_][]const u8{
+                "readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";();();1b][0 7 19999 25001 39999]",
+                "(readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";`url`num;();0b])@39999 7 0 7 25001",
+                "readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";`url;();1b][`url][39999 0 12345 19999 12345]",
+                "(readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";`url;();0b][`url])@25001 0 39999 42",
+                "(readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";`num;();1b][`num])@25001 7 0 39999",
+                "(readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";`flag;();1b][`flag])@!15",
+                "readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";();();1b][!0]",
+                "readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";`url;();0b][`url][!0]",
+                "readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";`num;();1b][`num][-1 0 -2]",
+                "(readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";`num;();1b][`num])@-1 0 50000",
+                "(readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";`url;();0b][`url])@-1 0 50000",
+                "readparquet[\"/tmp/kiwi_v2_gather_unit_test.parquet\";`num;();1b][`num][!15000]",
+            }) |gexpr| try compareDispatch(ps, gexpr);
+        }
+    }
+    try acct.expectZeroLeaks();
 }

@@ -472,7 +472,7 @@ inline fn compareLanes(comptime T: type) usize {
 }
 
 /// Packs `count <= 64` comparison results into a single `u64` bitmask word using Zig `@Vector`.
-pub fn simdCompareWord(comptime T: type, comptime op: CompareOp, a: []const T, b: []const T) u64 {
+pub noinline fn simdCompareWordDyn(comptime T: type, is_eq: bool, a: []const T, b: []const T) u64 {
     std.debug.assert(a.len == b.len and a.len <= 64);
     const n = a.len;
     const lanes = compareLanes(T);
@@ -481,26 +481,32 @@ pub fn simdCompareWord(comptime T: type, comptime op: CompareOp, a: []const T, b
 
     var word: u64 = 0;
     var i: usize = 0;
-    while (i + lanes <= n) : (i += lanes) {
-        const va: Vec = a[i..][0..lanes].*;
-        const vb: Vec = b[i..][0..lanes].*;
-        const cmp = switch (op) {
-            .less => va < vb,
-            .more => va > vb,
-            .equal => va == vb,
-        };
-        const bits: MaskInt = @bitCast(cmp);
-        word |= @as(u64, bits) << @intCast(i);
-    }
-    while (i < n) : (i += 1) {
-        const hit = switch (op) {
-            .less => a[i] < b[i],
-            .more => a[i] > b[i],
-            .equal => a[i] == b[i],
-        };
-        if (hit) word |= @as(u64, 1) << @intCast(i);
+    if (is_eq) {
+        while (i + lanes <= n) : (i += lanes) {
+            const va: Vec = a[i..][0..lanes].*;
+            const vb: Vec = b[i..][0..lanes].*;
+            const bits: MaskInt = @bitCast(va == vb);
+            word |= @as(u64, bits) << @intCast(i);
+        }
+        while (i < n) : (i += 1) {
+            if (a[i] == b[i]) word |= @as(u64, 1) << @intCast(i);
+        }
+    } else {
+        while (i + lanes <= n) : (i += lanes) {
+            const va: Vec = a[i..][0..lanes].*;
+            const vb: Vec = b[i..][0..lanes].*;
+            const bits: MaskInt = @bitCast(va < vb);
+            word |= @as(u64, bits) << @intCast(i);
+        }
+        while (i < n) : (i += 1) {
+            if (a[i] < b[i]) word |= @as(u64, 1) << @intCast(i);
+        }
     }
     return word;
+}
+
+pub inline fn simdCompareWord(comptime T: type, comptime op: CompareOp, a: []const T, b: []const T) u64 {
+    return simdCompareWordDyn(T, op == .equal, if (op == .more) b else a, if (op == .more) a else b);
 }
 
 // ---------------------------------------------------------------------------
@@ -1001,7 +1007,7 @@ fn simdFloatBinaryScalar(
     }
 }
 
-pub fn simdCompareScalarWordDyn(comptime T: type, comptime is_eq: bool, swap_lt: bool, a: []const T, sc: T) u64 {
+pub noinline fn simdCompareScalarWordDyn(comptime T: type, op: CompareOp, a: []const T, sc: T) u64 {
     std.debug.assert(a.len <= 64);
     const n = a.len;
     // Pack 16 comparison bits/iter for <= 32-bit lanes and 8 bits/iter (4 NEON regs) for 64-bit lanes on ARM64.
@@ -1012,39 +1018,43 @@ pub fn simdCompareScalarWordDyn(comptime T: type, comptime is_eq: bool, swap_lt:
 
     var word: u64 = 0;
     var i: usize = 0;
-    if (is_eq) {
-        while (i + lanes <= n) : (i += lanes) {
-            const va: Vec = a[i..][0..lanes].*;
-            const bits: MaskInt = @bitCast(va == vsc);
-            word |= @as(u64, bits) << @intCast(i);
-        }
-        while (i < n) : (i += 1) {
-            if (a[i] == sc) word |= @as(u64, 1) << @intCast(i);
-        }
-    } else if (swap_lt) {
-        while (i + lanes <= n) : (i += lanes) {
-            const va: Vec = a[i..][0..lanes].*;
-            const bits: MaskInt = @bitCast(vsc < va);
-            word |= @as(u64, bits) << @intCast(i);
-        }
-        while (i < n) : (i += 1) {
-            if (sc < a[i]) word |= @as(u64, 1) << @intCast(i);
-        }
-    } else {
-        while (i + lanes <= n) : (i += lanes) {
-            const va: Vec = a[i..][0..lanes].*;
-            const bits: MaskInt = @bitCast(va < vsc);
-            word |= @as(u64, bits) << @intCast(i);
-        }
-        while (i < n) : (i += 1) {
-            if (a[i] < sc) word |= @as(u64, 1) << @intCast(i);
-        }
+    switch (op) {
+        .equal => {
+            while (i + lanes <= n) : (i += lanes) {
+                const va: Vec = a[i..][0..lanes].*;
+                const bits: MaskInt = @bitCast(va == vsc);
+                word |= @as(u64, bits) << @intCast(i);
+            }
+            while (i < n) : (i += 1) {
+                if (a[i] == sc) word |= @as(u64, 1) << @intCast(i);
+            }
+        },
+        .more => {
+            while (i + lanes <= n) : (i += lanes) {
+                const va: Vec = a[i..][0..lanes].*;
+                const bits: MaskInt = @bitCast(vsc < va);
+                word |= @as(u64, bits) << @intCast(i);
+            }
+            while (i < n) : (i += 1) {
+                if (sc < a[i]) word |= @as(u64, 1) << @intCast(i);
+            }
+        },
+        .less => {
+            while (i + lanes <= n) : (i += lanes) {
+                const va: Vec = a[i..][0..lanes].*;
+                const bits: MaskInt = @bitCast(va < vsc);
+                word |= @as(u64, bits) << @intCast(i);
+            }
+            while (i < n) : (i += 1) {
+                if (a[i] < sc) word |= @as(u64, 1) << @intCast(i);
+            }
+        },
     }
     return word;
 }
 
 pub inline fn simdCompareScalarWord(comptime T: type, comptime op: CompareOp, a: []const T, sc: T) u64 {
-    return simdCompareScalarWordDyn(T, op == .equal, op == .more, a, sc);
+    return simdCompareScalarWordDyn(T, op, a, sc);
 }
 
 pub fn binaryArrayScalar(
@@ -1286,14 +1296,12 @@ pub noinline fn compareWordRange(
 ) void {
     const lhs = if (op == .more) b else a;
     const rhs = if (op == .more) a else b;
+    const is_eq = op == .equal;
     var wi = w_start;
     while (wi < w_end) : (wi += 1) {
         const base = wi << 6;
         const cnt = @min(@as(usize, 64), total_len - base);
-        dst_words[wi] = if (op == .equal)
-            simdCompareWord(T, .equal, lhs[base .. base + cnt], rhs[base .. base + cnt])
-        else
-            simdCompareWord(T, .less, lhs[base .. base + cnt], rhs[base .. base + cnt]);
+        dst_words[wi] = simdCompareWordDyn(T, is_eq, lhs[base .. base + cnt], rhs[base .. base + cnt]);
     }
 }
 
@@ -1307,16 +1315,11 @@ pub noinline fn compareScalarWordRange(
     w_end: usize,
     total_len: usize,
 ) void {
-    const is_eq = op == .equal;
-    const swap_lt = op == .more;
     var wi = w_start;
     while (wi < w_end) : (wi += 1) {
         const b = wi << 6;
         const cnt = @min(@as(usize, 64), total_len - b);
-        dst_words[wi] = if (is_eq)
-            simdCompareScalarWordDyn(T, true, false, src[b .. b + cnt], sc)
-        else
-            simdCompareScalarWordDyn(T, false, swap_lt, src[b .. b + cnt], sc);
+        dst_words[wi] = simdCompareScalarWordDyn(T, op, src[b .. b + cnt], sc);
     }
 }
 
@@ -1358,9 +1361,7 @@ pub noinline fn compareArrayScalar(
                 loadChunk(u8, arr_hdr, base, buf[0..count]);
                 break :b buf[0..count];
             };
-            dst_words[w_idx] = switch (op) {
-                inline else => |cop| simdCompareScalarWord(u8, cop, slice, sc),
-            };
+            dst_words[w_idx] = simdCompareScalarWordDyn(u8, op, slice, sc);
         }
         return Value.obj(&out.header);
     }
@@ -2545,6 +2546,13 @@ inline fn topRadixKey(x: anytype, ascending: bool) u64 {
     };
 }
 
+noinline fn replaceTopKIfBetter(buf: []TopEntry, k: usize, e: TopEntry) bool {
+    if (!entryWorse(buf[0], e)) return false;
+    buf[0] = e;
+    siftDownMaxHeap(buf[0..k], 0);
+    return true;
+}
+
 noinline fn scanTopKTyped(
     comptime T: type,
     all_items: [*]const T,
@@ -2581,21 +2589,14 @@ noinline fn scanTopKTyped(
         var lane: usize = 0;
         while (lane < 4) : (lane += 1) {
             const pos = i + lane;
-            const e = TopEntry{ .key = topRadixKey(all_items[pos], ascending), .idx = @intCast(pos) };
-            if (entryWorse(buf[0], e)) {
-                buf[0] = e;
-                siftDownMaxHeap(buf[0..k], 0);
+            if (replaceTopKIfBetter(buf, k, .{ .key = topRadixKey(all_items[pos], ascending), .idx = @intCast(pos) })) {
                 worst_val = all_items[@intCast(buf[0].idx)];
                 worst_valid = if (is_float) !std.math.isNan(worst_val) else true;
             }
         }
     }
     while (i < end) : (i += 1) {
-        const e = TopEntry{ .key = topRadixKey(all_items[i], ascending), .idx = @intCast(i) };
-        if (entryWorse(buf[0], e)) {
-            buf[0] = e;
-            siftDownMaxHeap(buf[0..k], 0);
-        }
+        _ = replaceTopKIfBetter(buf, k, .{ .key = topRadixKey(all_items[i], ascending), .idx = @intCast(i) });
     }
 }
 
@@ -3457,25 +3458,38 @@ pub const CompactKeys = struct {
     }
 };
 
+noinline fn fillIdentityGrade(dst: []i32) void {
+    for (dst, 0..) |*slot, i| slot.* = @intCast(i);
+}
+
+noinline fn allocZeroedCounts(heap: *Heap, count: usize) KError![]u32 {
+    const counts = try heap.backing.alloc(u32, count);
+    @memset(counts, 0);
+    return counts;
+}
+
+noinline fn prefixCounts(counts: []u32, ascending: bool) void {
+    var acc: u32 = 0;
+    for (0..counts.len) |i| {
+        const slot = &counts[if (ascending) i else counts.len - 1 - i];
+        const n = slot.*;
+        slot.* = acc;
+        acc += n;
+    }
+}
+
 noinline fn gradeCompactOrRadix(comptime T: type, comptime K: type, heap: *Heap, pool: ?*MorselPool, items: []const T, dst: []i32, ascending: bool) KError!void {
     const len = items.len;
-    if (len >= 64) {
+    if (heap.useShortcuts() and len >= 64) {
         if (CompactKeys.from(items, @min(131072, len * 2))) |bins| {
             if (bins.count == 1) {
-                for (dst, 0..) |*slot, i| slot.* = @intCast(i);
+                fillIdentityGrade(dst);
                 return;
             }
-            const counts = try heap.backing.alloc(u32, bins.count);
+            const counts = try allocZeroedCounts(heap, bins.count);
             defer heap.backing.free(counts);
-            @memset(counts, 0);
             for (items) |x| counts[bins.index(x)] += 1;
-            var acc: u32 = 0;
-            for (0..counts.len) |i| {
-                const slot = &counts[if (ascending) i else counts.len - 1 - i];
-                const n = slot.*;
-                slot.* = acc;
-                acc += n;
-            }
+            prefixCounts(counts, ascending);
             for (items, 0..) |x, i| {
                 const slot = &counts[bins.index(x)];
                 dst[slot.*] = @intCast(i);
@@ -3846,9 +3860,10 @@ noinline fn orderedFind(comptime T: type, hay: []const T, queries: []const T, ds
         if (key == prev) consecutive = false;
     }
     if (consecutive) {
+        const lo = hay[0];
+        const hi = hay[hay.len - 1];
         for (queries, dst) |q, *d| {
-            const i = q -% hay[0];
-            d.* = if (i >= 0 and i <= span) @intCast(i) else missing;
+            d.* = if (q >= lo and q <= hi) @intCast(q - lo) else missing;
         }
         return true;
     }
@@ -3881,8 +3896,37 @@ pub noinline fn findFirstRows(alloc: std.mem.Allocator, hay_dense: *const DenseH
     std.debug.assert(hay_dense.header.dtype == qry_dense.header.dtype);
     std.debug.assert(dst.len == qry_dense.len and hay_dense.len <= std.math.maxInt(i32));
     switch (hay_dense.header.dtype) {
-        inline .i32, .i64 => |dt| if (orderedFind(dt.ElemType(), hay_dense.payloadConst(dt), qry_dense.payloadConst(dt), dst, not_found)) return,
+        .i32 => if (orderedFind(i32, hay_dense.payloadConst(.i32), qry_dense.payloadConst(.i32), dst, not_found)) return,
+        .sym => if (hay_dense.len > 0 and hay_dense.payloadConst(.sym)[0] <= std.math.maxInt(i32)) {
+            if (orderedFind(i32, @ptrCast(hay_dense.payloadConst(.sym)), @ptrCast(qry_dense.payloadConst(.sym)), dst, not_found)) return;
+        },
+        .i64 => if (orderedFind(i64, hay_dense.payloadConst(.i64), qry_dense.payloadConst(.i64), dst, not_found)) return,
         else => {},
+    }
+    if (comptime @import("builtin").mode != .small) {
+        const dt = hay_dense.header.dtype;
+        if (hay_dense.len >= 64 and (dt == .i16 or dt == .i32 or dt == .sym or dt == .i64)) {
+            hay_dense.syncToHost();
+            qry_dense.syncToHost();
+            const hay_raw = hay_dense.rawBytesConst() + heap_mod.dense_payload_offset;
+            const qry_raw = qry_dense.rawBytesConst() + heap_mod.dense_payload_offset;
+            const lut_lim = @min(@max(@as(usize, 65535), hay_dense.len *| 2), 1 << 22);
+            if (CompactKeys.fromDenseInts(hay_raw, dt, hay_dense.len, lut_lim)) |bins| {
+                if (alloc.alloc(i32, bins.count) catch null) |lut| {
+                    defer alloc.free(lut);
+                    @memset(lut, not_found);
+                    for (0..hay_dense.len) |i| {
+                        const off: usize = @intCast(CompactKeys.readIntKey(hay_raw, dt, i) - bins.low);
+                        if (lut[off] == not_found) lut[off] = @intCast(i);
+                    }
+                    for (dst, 0..) |*d, i| {
+                        const qk = CompactKeys.readIntKey(qry_raw, dt, i) -% bins.low;
+                        d.* = if (qk < bins.count) lut[@intCast(qk)] else not_found;
+                    }
+                    return;
+                }
+            }
+        }
     }
     const map = try KeyIndex.init(alloc, hay_dense, .rows);
     defer map.deinit(alloc);

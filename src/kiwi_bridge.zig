@@ -181,14 +181,17 @@ noinline fn createSession(device: c_int, limit: ?usize, workers: usize) ?*anyopa
     };
     const h = c_alloc.create(BridgeHandle) catch return null;
     h.* = .{ .allocator = c_alloc, .session = undefined };
+    var pool_bytes: usize = 64 * 1024 * 1024;
     if (limit) |max_bytes| {
         h.budget = .initWithLimit(c_alloc, max_bytes);
-        // Avoid retaining large freed scans in the macOS malloc cache.
-        if (@import("builtin").os.tag == .macos) h.budget.page_threshold = 1 << 20;
+        // Bypass macOS malloc cache only for large multi-column scans (>= 16 MiB),
+        // keeping 1-8 MiB per-shard Parquet windows and scratch warm in user space.
+        if (@import("builtin").os.tag == .macos) h.budget.page_threshold = 16 << 20;
         h.allocator = h.budget.allocator();
+        pool_bytes = if (max_bytes >= 64 << 20) @min(32 << 20, max_bytes / 32) else 0;
     }
     h.session = kiwi.Session.create(h.allocator, .{
-        .pool_budget_bytes = if (limit == null) 64 * 1024 * 1024 else 0,
+        .pool_budget_bytes = pool_bytes,
         .max_workers = workers,
         .gpu_mode = gpu_mode,
     }) catch {

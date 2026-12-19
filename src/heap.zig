@@ -4,6 +4,7 @@ const value_mod = @import("value.zig");
 const Value = value_mod.Value;
 const Code = @import("compile.zig").Code;
 const KError = value_mod.KError;
+const accounting_mod = @import("accounting_allocator.zig");
 
 const is_apple_page_align: bool = switch (builtin.os.tag) {
     .macos, .ios, .tvos, .visionos => builtin.cpu.arch == .aarch64 or builtin.cpu.arch == .x86_64,
@@ -580,6 +581,11 @@ pub const Heap = struct {
     dict_pool: ObjectPool(DictObj, 128) = .{},
     table_pool: ObjectPool(TableObj, 64) = .{},
     closure_pool: ObjectPool(ClosureObj, 256) = .{},
+    force_generic: if (builtin.is_test) bool else void = if (builtin.is_test) false else {},
+
+    pub inline fn useShortcuts(self: *const Heap) bool {
+        return !builtin.is_test or !self.force_generic;
+    }
 
     pub fn init(backing: std.mem.Allocator, pool_budget_bytes: usize) Heap {
         return .{
@@ -601,6 +607,12 @@ pub const Heap = struct {
 
     inline fn poolEnabled(self: *const Heap) bool {
         return self.pool.budget_bytes != 0;
+    }
+
+    noinline fn drainPoolIfTight(self: *Heap, need: usize) void {
+        if (self.pool.pooled_bytes > 0 and accounting_mod.AccountingAllocator.remaining(self.backing) < need) {
+            self.pool.drain(self.backing);
+        }
     }
 
     pub noinline fn intValue(self: *Heap, v: i64) KError!Value {
@@ -636,6 +648,7 @@ pub const Heap = struct {
         errdefer if (shape_ptr) |m| self.shape_pool.free(self.backing, m, self.poolEnabled());
 
         const raw: []align(dense_align_bytes) u8 = self.pool.take(total_bytes) orelse blk: {
+            if (self.pool.pooled_bytes > 0) self.drainPoolIfTight(total_bytes);
             if (comptime is_apple_page_align) {
                 if (total_bytes >= page_align_threshold) {
                     const p = try self.backing.alignedAlloc(u8, page_alignment, total_bytes);
@@ -664,7 +677,7 @@ pub const Heap = struct {
         return hdr;
     }
 
-    pub fn allocStrided(
+    pub noinline fn allocStrided(
         self: *Heap,
         base: *DenseHeader,
         elem_offset: usize,
@@ -705,8 +718,9 @@ pub const Heap = struct {
         return r;
     }
 
-    pub fn allocStringArray(self: *Heap, len: usize, total_bytes: usize) KError!*StringArray {
+    pub noinline fn allocStringArray(self: *Heap, len: usize, total_bytes: usize) KError!*StringArray {
         if (total_bytes > std.math.maxInt(u32)) return error.OutOfMemory;
+        if (self.pool.pooled_bytes > 0) self.drainPoolIfTight(total_bytes +| (len +| 1) * @sizeOf(u32));
         const sa = try self.string_pool.alloc(self.backing);
         errdefer self.string_pool.free(self.backing, sa, self.poolEnabled());
         const offs: []u32 = if (len == 0)
@@ -731,7 +745,7 @@ pub const Heap = struct {
         return sa;
     }
 
-    pub fn allocDict(self: *Heap, keys: Value, values: Value) KError!*DictObj {
+    pub noinline fn allocDict(self: *Heap, keys: Value, values: Value) KError!*DictObj {
         const d = try self.dict_pool.alloc(self.backing);
         d.* = .{
             .header = ObjHeader.init(.dict, .val),
@@ -741,7 +755,7 @@ pub const Heap = struct {
         return d;
     }
 
-    pub fn allocTable(self: *Heap, columns: Value, values: Value) KError!*TableObj {
+    pub noinline fn allocTable(self: *Heap, columns: Value, values: Value) KError!*TableObj {
         const t = try self.table_pool.alloc(self.backing);
         t.* = .{
             .header = ObjHeader.init(.table, .val),
@@ -763,7 +777,7 @@ pub const Heap = struct {
         return c;
     }
 
-    fn dupeRetainedValues(self: *Heap, vals: []const Value) KError![]Value {
+    noinline fn dupeRetainedValues(self: *Heap, vals: []const Value) KError![]Value {
         if (vals.len == 0) return &.{};
         const dup = try self.backing.alloc(Value, vals.len);
         for (vals, 0..) |v, i| dup[i] = self.retain(v);

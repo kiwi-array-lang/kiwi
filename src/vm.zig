@@ -192,6 +192,13 @@ pub const Vm = struct {
     /// Uses an explicit call-frame stack for bytecode-to-bytecode calls (zero native recursion!).
     /// Returns an owned `Value` (caller must `heap.release`).
     pub fn runCode(self: *Vm, init_code: *const Code, init_args: []const Value, init_upvalues: []const Value) KError!Value {
+        if (comptime @import("builtin").is_test) {
+            const saved = self.heap.force_generic;
+            self.heap.force_generic = self.force_generic;
+            defer self.heap.force_generic = saved;
+            try self.checkCancelled();
+            return self.runCodeOpts(init_code, init_args, init_upvalues, false);
+        }
         try self.checkCancelled();
         return self.runCodeOpts(init_code, init_args, init_upvalues, false);
     }
@@ -409,7 +416,7 @@ pub const Vm = struct {
                     const draws = try self.evalMonad(.question, arg);
                     defer self.heap.release(draws);
                     break :blk if (count) try self.evalMonad(.hash, draws) else try self.evalDyad(.question, draws, arg);
-                } else if (count) try verbs_mod.cardinality(self.heap, arg) else try verbs_mod.classify(self.heap, arg);
+                } else if (count) try verbs_mod.cardinality(self.heap, self.pool, arg) else try verbs_mod.classify(self.heap, self.pool, arg);
                 self.writeReg(frame, inst.dst, res);
                 pc += 1;
                 try self.tick();
@@ -953,7 +960,7 @@ pub const Vm = struct {
                     },
                     .composition => |comp| {
                         if (@import("builtin").mode != .small and args.len == 1 and !args[0].isNil() and !args[0].isInt() and self.max_steps == 0 and join.isCountUnique(callee))
-                            return verbs_mod.cardinality(self.heap, args[0]);
+                            return verbs_mod.cardinality(self.heap, self.pool, args[0]);
                         const mid = try self.callValue(comp.g, args);
                         defer self.heap.release(mid);
                         return self.callValue(comp.f, &.{mid});
@@ -1154,27 +1161,9 @@ pub const Vm = struct {
         const h = array_mod.asArrayHeader(input) orelse return null;
         if (h.rank != 1 or array_mod.arrayLen(h) == 0) return null;
         if (op == .contains) {
-            const boxed = if (h.kind == .string_array) null else array_mod.contiguousSlice(.val, h) orelse return null;
+            if (comptime @import("builtin").mode == .small) return null;
             const literal = array_mod.contiguousSlice(.u8, param.?.asObj()) orelse return null;
-            if (literal.len == 0) return null;
-            const n = array_mod.arrayLen(h);
-            const out = try array_mod.initDense(self.heap, .bit, n);
-            var keep = false;
-            defer if (!keep) self.heap.release(out);
-            const dense: *heap_mod.DenseHeader = @fieldParentPtr("header", out.asObj());
-            const bits = dense.payloadMut(.bit);
-            @memset(bits, 0);
-            for (0..n) |i| {
-                try self.checkCancelled();
-                const text = if (boxed) |items| blk: {
-                    const item = array_mod.asArrayHeader(items[i]) orelse return null;
-                    if (item.rank != 1) return null;
-                    break :blk array_mod.contiguousSlice(.u8, item) orelse return null;
-                } else @as(*const heap_mod.StringArray, @fieldParentPtr("header", h)).sliceAt(i);
-                if (array_mod.findBytes(text, 0, literal) != null) array_mod.bitSet(bits, i, true);
-            }
-            keep = true;
-            return out;
+            return adverbs_mod.containsLiteralMask(self, input, literal);
         }
         if (op.selected()) {
             const x = array_mod.contiguousSlice(.i64, h) orelse return null;
@@ -1208,6 +1197,18 @@ pub const Vm = struct {
             const callee = regs[0];
             const args = regs[1..][0..call.argc];
             const param = if (op.hasParameter()) regs[1 + @as(u8, call.argc)] else null;
+            if (op.isGather()) {
+                if (self.useShortcuts() and self.max_steps == 0) {
+                    if (self.projected_reduction) |scan| {
+                        if (try scan(self, callee, args, op, param, null)) |v| return v;
+                    }
+                }
+                const table = try self.callValue(callee, args);
+                defer self.heap.release(table);
+                const target = if (op == .gather_col) try self.callValue(table, args[1..2]) else self.heap.retain(table);
+                defer self.heap.release(target);
+                return if (call.named) self.callValue(target, &.{param.?}) else self.evalDyad(.at, target, param.?);
+            }
             const sel = 2 + @as(usize, call.argc);
             const threshold = if (op.selected() and !regs[sel].isNil()) regs[sel] else null;
             const shortcuts = self.useShortcuts() and (op != .contains or self.max_steps == 0);
@@ -1238,6 +1239,7 @@ pub const Vm = struct {
             }
             if (op == .contains) {
                 const counts = try self.callValue(original, &.{column});
+                if (counts.isObj() and counts.asObj().dtype == .bit) return counts;
                 defer self.heap.release(counts);
                 return self.evalDyad(.lt, Value.inlineInt(1), counts);
             }

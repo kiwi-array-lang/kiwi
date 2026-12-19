@@ -58,7 +58,7 @@ pub fn evalMonad(vm: *Vm, verb: VerbKind, rhs: Value) KError!Value {
         .pipe => monadReverse(heap, rhs),
         .lt => monadGrade(vm, rhs, true),
         .gt => monadGrade(vm, rhs, false),
-        .eq => monadGroup(heap, rhs),
+        .eq => monadGroup(heap, vm.pool, rhs),
         .tilde => monadNot(vm, rhs),
         .bang => monadIota(vm, rhs),
         .comma => table_mod.enlistScalar(heap, rhs),
@@ -66,7 +66,7 @@ pub fn evalMonad(vm: *Vm, verb: VerbKind, rhs: Value) KError!Value {
         .hash => monadCount(heap, rhs),
         .underscore => monadFloorLower(vm, rhs),
         .dollar => monadString(vm, rhs),
-        .question => if (rhs.isInt()) random.uniform(vm, rhs.asInt(), 1) else monadUnique(heap, rhs),
+        .question => if (rhs.isInt()) random.uniform(vm, rhs.asInt(), 1) else monadUnique(heap, vm.pool, rhs),
         .at => monadType(vm, rhs),
         .dot => monadValue(vm, rhs),
     };
@@ -746,8 +746,8 @@ pub noinline fn compareValuesLex(vm: *Vm, a: Value, b: Value) std.math.Order {
 
 /// O(N) hash / 256-LUT `=x` (group): returns Dict mapping unique elements -> `i32` index vectors,
 /// or on non-negative integer scalar `n`, returns `n x n` unit/identity matrix.
-noinline fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
-    if (isTable(rhs)) return tableGroups(heap, rhs, .group);
+noinline fn monadGroup(heap: *Heap, pool: ?*morsel_mod.MorselPool, rhs: Value) KError!Value {
+    if (isTable(rhs)) return tableGroups(heap, pool, rhs, .group);
     if (rhs.isInt()) {
         const n_i = rhs.asInt();
         if (n_i < 0) return error.Domain;
@@ -767,7 +767,7 @@ noinline fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
     }
     if (isDict(rhs)) {
         const d: *const DictObj = @fieldParentPtr("header", rhs.asObj());
-        const grp = try monadGroup(heap, d.values);
+        const grp = try monadGroup(heap, pool, d.values);
         defer heap.release(grp);
         const gd: *const DictObj = @fieldParentPtr("header", grp.asObj());
         const ng = array_mod.arrayLen(gd.keys.asObj());
@@ -795,13 +795,15 @@ noinline fn monadGroup(heap: *Heap, rhs: Value) KError!Value {
     }
     // Fast 2-pass direct-indexed counting group for 1D 8-bit (`i8`/`u8`) and small-range (`<= 4096`) `i32`/`sym`/`i64`
     if (len > 0 and hdr.rank == 1) {
-        if (try groupDirectFast(heap, hdr)) |dict_val| return dict_val;
+        if (heap.useShortcuts()) {
+            if (try groupDirectFast(heap, hdr)) |dict_val| return dict_val;
+        }
         switch (hdr.dtype) {
-            .i16, .i32, .i64, .f32, .f64, .sym => return groupHashNumeric(heap, hdr),
+            .i16, .i32, .i64, .f32, .f64, .sym => return groupHashNumeric(heap, pool, hdr),
             else => {},
         }
     }
-    if (hdr.kind == .string_array) return stringGroups(heap, hdr, .group);
+    if (hdr.kind == .string_array) return stringGroups(heap, pool, hdr, .group);
     return groupItems(heap, hdr, .group);
 }
 
@@ -838,11 +840,39 @@ const StringGroups = struct {
     }
 };
 
-noinline fn stringGroups(heap: *Heap, hdr: *const ObjHeader, op: GroupOp) KError!Value {
+noinline fn stringGroups(heap: *Heap, pool: ?*morsel_mod.MorselPool, hdr: *const ObjHeader, op: GroupOp) KError!Value {
     var scratch = std.heap.ArenaAllocator.init(heap.backing);
     defer scratch.deinit();
     const arena = scratch.allocator();
-    var groups = StringGroups{ .sa = @fieldParentPtr("header", hdr), .index = .init(heap.backing) };
+    const sa: *const heap_mod.StringArray = @fieldParentPtr("header", hdr);
+    if (heap.useShortcuts()) {
+        if (try join.partitionSingleCol(heap.backing, pool, hdr, switch (op) {
+            .cardinality => .count_only,
+            .unique => .unique_only,
+            else => .full_gids,
+        })) |part_val| {
+            var part = part_val;
+            defer part.deinit(heap.backing);
+            if (op == .cardinality) return heap.intValue(@intCast(part.unique_count));
+            if (op == .classify) return array_mod.fromSlice(heap, .i32, @ptrCast(part.gids));
+            var total_b: usize = 0;
+            for (part.reps) |ri| total_b += sa.sliceAt(@intCast(ri)).len;
+            const out_sa = try heap.allocStringArray(part.reps.len, total_b);
+            var bpos: usize = 0;
+            out_sa.offsets[0] = 0;
+            for (part.reps, 0..) |ri, gi| {
+                const s = sa.sliceAt(@intCast(ri));
+                if (s.len > 0) @memcpy(out_sa.bytes[bpos..][0..s.len], s);
+                bpos += s.len;
+                out_sa.offsets[gi + 1] = @intCast(bpos);
+            }
+            const keys = Value.obj(&out_sa.header);
+            if (op == .unique) return keys;
+            defer heap.release(keys);
+            return groupedResult(heap, arena, keys, part.gids, part.reps.len, op);
+        }
+    }
+    var groups = StringGroups{ .sa = sa, .index = .init(heap.backing) };
     defer groups.index.deinit();
     const n = groups.sa.len;
     if (op != .reduce and op != .count) {
@@ -975,13 +1005,30 @@ noinline fn groupDirectFast(heap: *Heap, hdr: *const ObjHeader) KError!?Value {
     };
 }
 
-noinline fn groupHashNumeric(heap: *Heap, hdr: *const ObjHeader) KError!Value {
+noinline fn pushU32Slow(list: *std.ArrayListUnmanaged(u32), a: std.mem.Allocator, v: u32) KError!void {
+    try list.append(a, v);
+}
+
+inline fn pushU32(list: *std.ArrayListUnmanaged(u32), a: std.mem.Allocator, v: u32) KError!void {
+    if (list.items.len < list.capacity) list.appendAssumeCapacity(v) else try pushU32Slow(list, a, v);
+}
+
+noinline fn groupHashNumeric(heap: *Heap, pool: ?*morsel_mod.MorselPool, hdr: *const ObjHeader) KError!Value {
     const dense = try array_mod.ensureDense(heap, @constCast(hdr));
     defer heap.releaseHeader(&dense.header);
     const len = dense.len;
     var scratch_state = std.heap.ArenaAllocator.init(heap.backing);
     defer scratch_state.deinit();
     const scratch = scratch_state.allocator();
+    if (heap.useShortcuts()) {
+        if (try join.partitionSingleCol(heap.backing, pool, &dense.header, .full_gids)) |part_val| {
+            var part = part_val;
+            defer part.deinit(heap.backing);
+            const keys_val = try buildTypedKeysFromIndices(heap, &dense.header, @ptrCast(part.reps));
+            defer heap.release(keys_val);
+            return groupedResult(heap, scratch, keys_val, part.gids, part.reps.len, .group);
+        }
+    }
 
     const row_gid = scratch.alloc(u32, len) catch return error.OutOfMemory;
     var map = try kernels.KeyIndex.init(heap.backing, dense, .groups);
@@ -994,8 +1041,8 @@ noinline fn groupHashNumeric(heap: *Heap, hdr: *const ObjHeader) KError!Value {
         const id = try map.groupId(heap.backing, i, first_idx.items);
         row_gid[i] = id;
         if (id == next_id) {
-            try counts.append(scratch, 1);
-            try first_idx.append(scratch, @intCast(i));
+            try pushU32(&counts, scratch, 1);
+            try pushU32(&first_idx, scratch, @intCast(i));
         } else {
             counts.items[id] += 1;
         }
@@ -1054,11 +1101,11 @@ noinline fn classifySparse(heap: *Heap, dense: *const DenseHeader, dst: []i32) K
     }
 }
 
-pub noinline fn classify(heap: *Heap, val: Value) KError!Value {
-    if (isTable(val)) return tableGroups(heap, val, .classify);
+pub noinline fn classify(heap: *Heap, pool: ?*morsel_mod.MorselPool, val: Value) KError!Value {
+    if (isTable(val)) return tableGroups(heap, pool, val, .classify);
     if (isArray(val)) {
         const h = val.asObj();
-        if (h.kind == .string_array) return stringGroups(heap, h, .classify);
+        if (h.kind == .string_array) return stringGroups(heap, pool, h, .classify);
         if (h.rank == 2 and h.dtype != .val and array_mod.axis0Len(h) != 0) return groupItems(heap, h, .classify);
         if ((comptime @import("builtin").mode != .small) and h.rank == 1 and h.kind == .dense_array and array_mod.arrayLen(h) > 0) switch (h.dtype) {
             .i16, .i32, .i64, .sym, .f64, .f32 => {
@@ -1069,7 +1116,7 @@ pub noinline fn classify(heap: *Heap, val: Value) KError!Value {
                 errdefer heap.releaseHeader(&out.header);
                 const dst = out.payloadMut(.i32);
                 const dt = h.dtype;
-                if (dt == .f64) {
+                if (heap.useShortcuts() and dt == .f64) {
                     if (kernels.CompactKeys.from(dense.payloadConst(.f64), 65535)) |bins| {
                         const slots = try heap.backing.alloc(i32, bins.count);
                         defer heap.backing.free(slots);
@@ -1085,7 +1132,7 @@ pub noinline fn classify(heap: *Heap, val: Value) KError!Value {
                         }
                         return Value.obj(&out.header);
                     }
-                } else if (dt != .f32) {
+                } else if (heap.useShortcuts() and dt != .f64 and dt != .f32) {
                     const raw = dense.rawBytesConst() + heap_mod.dense_payload_offset;
                     if (kernels.CompactKeys.fromDenseInts(raw, dt, dense.len, 65535)) |bins| {
                         const slots = try heap.backing.alloc(i32, bins.count);
@@ -1109,7 +1156,7 @@ pub noinline fn classify(heap: *Heap, val: Value) KError!Value {
             else => {},
         };
     }
-    const keys = try monadUnique(heap, val);
+    const keys = try monadUnique(heap, pool, val);
     defer heap.release(keys);
     return dyadFind(heap, keys, val);
 }
@@ -1135,11 +1182,11 @@ pub const TableGroups = struct {
     }
 };
 
-fn tableGroups(heap: *Heap, val: Value, op: GroupOp) KError!Value {
-    return tableGroupsWithReuse(heap, val, op, null, false);
+fn tableGroups(heap: *Heap, pool: ?*morsel_mod.MorselPool, val: Value, op: GroupOp) KError!Value {
+    return tableGroupsWithReuse(heap, pool, val, op, null, false);
 }
 
-noinline fn tableGroupsWithReuse(heap: *Heap, val: Value, op: GroupOp, cache: ?*TableGroups, keep: bool) KError!Value {
+noinline fn tableGroupsWithReuse(heap: *Heap, pool: ?*morsel_mod.MorselPool, val: Value, op: GroupOp, cache: ?*TableGroups, keep: bool) KError!Value {
     var scratch = std.heap.ArenaAllocator.init(heap.backing);
     defer scratch.deinit();
     const arena = scratch.allocator();
@@ -1150,7 +1197,7 @@ noinline fn tableGroupsWithReuse(heap: *Heap, val: Value, op: GroupOp, cache: ?*
         }
         c.clear(heap);
     }
-    var groups = try join.classifyRows(arena, keep, heap, val);
+    var groups = try join.classifyRows(arena, keep, heap, pool, val);
     defer if (!keep) freeGroupIds(groups.allocator, groups.ids);
     if (keep) {
         cache.?.ids = groups.ids;
@@ -1386,14 +1433,22 @@ fn reduceIndices(vm: *Vm, op: ?GroupAggOp, h: *const ObjHeader, vals: Value) KEr
     var size: usize = 0;
     var rows: usize = 0;
     var batch_width: usize = 0;
+    const dist_cap_limit: usize = 16_384;
+    var dist_rows: usize = 0;
+    var dist_width: usize = 0;
     for (items) |item| {
         if (!isArray(item)) return null;
         const idx = item.asObj();
         if (idx.rank != 1 or idx.kind != .dense_array or idx.dtype != .i32) return null;
-        size = @max(size, array_mod.arrayLen(idx));
-        if (array_mod.arrayLen(idx) < kernels.parallel_min_len) {
-            rows +|= array_mod.arrayLen(idx);
-            batch_width = @max(batch_width, array_mod.arrayLen(idx));
+        const ilen = array_mod.arrayLen(idx);
+        size = @max(size, ilen);
+        if (ilen < kernels.parallel_min_len) {
+            rows +|= ilen;
+            batch_width = @max(batch_width, ilen);
+        }
+        if (ilen < dist_cap_limit) {
+            dist_rows +|= ilen;
+            dist_width = @max(dist_width, ilen);
         }
     }
     // Leave potential GPU reductions on the normal dispatch path.
@@ -1443,8 +1498,124 @@ fn reduceIndices(vm: *Vm, op: ?GroupAggOp, h: *const ObjHeader, vals: Value) KEr
                 if (invalid.load(.monotonic)) return null;
                 small_done = true;
             };
+        } else if (op == null and (h.dtype == .i64 or h.dtype == .i32 or h.dtype == .sym) and
+            slen <= std.math.maxInt(i32) and dist_width > 0 and dist_rows >= 16_384 and items.len >= 8 and vm.pool != null)
+        {
+            if (array_mod.contiguousBytes(h)) |src_raw| {
+                const pool = vm.pool.?;
+                const max_tcap = if (dist_width <= 8)
+                    @as(usize, 0)
+                else
+                    (@as(usize, 1) << @intCast(32 - @clz(@as(u32, @intCast(@max(@as(usize, 15), dist_width * 2 - 1))))));
+                const nw = @min(pool.workerCount(), items.len, @max(@as(usize, 2), dist_rows / 8192));
+                if (nw > 1) {
+                    const keys_buf: ?[]u64 = if (max_tcap == 0) @as([]u64, &.{}) else (heap.backing.alloc(u64, nw * max_tcap) catch null);
+                    if (keys_buf) |kbuf| {
+                        defer if (kbuf.len != 0) heap.backing.free(kbuf);
+                        const stamps_buf: ?[]u32 = if (max_tcap == 0) @as([]u32, &.{}) else (heap.backing.alloc(u32, nw * max_tcap) catch null);
+                        if (stamps_buf) |sbuf| {
+                            defer if (sbuf.len != 0) heap.backing.free(sbuf);
+                            if (sbuf.len != 0) @memset(sbuf, 0);
+                            var gens_arr: [morsel_mod.max_workers]u32 = @splat(0);
+                            var invalid = std.atomic.Value(bool).init(false);
+                            const DistJob = struct {
+                                items: []const Value,
+                                src: [*]const u8,
+                                slen: usize,
+                                is_64: bool,
+                                slots: []Value,
+                                kbuf: []u64,
+                                sbuf: []u32,
+                                gens: []u32,
+                                max_tcap: usize,
+                                invalid: *std.atomic.Value(bool),
+
+                                noinline fn run(j: @This(), w: usize, r: morsel_mod.Range) void {
+                                    const wk: []u64 = if (j.max_tcap != 0) j.kbuf[w * j.max_tcap ..][0..j.max_tcap] else &.{};
+                                    const ws: []u32 = if (j.max_tcap != 0) j.sbuf[w * j.max_tcap ..][0..j.max_tcap] else &.{};
+                                    var gen: u32 = j.gens[w];
+                                    defer j.gens[w] = gen;
+                                    for (j.items[r.start..r.end], j.slots[r.start..r.end]) |item, *slot| {
+                                        if (j.invalid.load(.monotonic)) return;
+                                        const idx_d: *const DenseHeader = @fieldParentPtr("header", item.asObj());
+                                        const ids = idx_d.payloadConst(.i32);
+                                        if (ids.len >= dist_cap_limit) continue;
+                                        if (ids.len <= 8) {
+                                            var small: [8]u64 = undefined;
+                                            var d: usize = 0;
+                                            outer: for (ids) |ri| {
+                                                if (ri < 0 or @as(usize, @intCast(ri)) >= j.slen) {
+                                                    j.invalid.store(true, .monotonic);
+                                                    return;
+                                                }
+                                                const ui: usize = @intCast(ri);
+                                                const k: u64 = if (j.is_64)
+                                                    @as([*]const u64, @ptrCast(@alignCast(j.src)))[ui]
+                                                else
+                                                    @as([*]const u32, @ptrCast(@alignCast(j.src)))[ui];
+                                                for (small[0..d]) |prev| if (prev == k) continue :outer;
+                                                small[d] = k;
+                                                d += 1;
+                                            }
+                                            slot.* = Value.inlineInt(@intCast(d));
+                                            continue;
+                                        }
+                                        const log2_cap: u6 = @intCast(32 - @clz(@as(u32, @intCast(@max(@as(usize, 15), ids.len * 2 - 1)))));
+                                        const tcap = @as(usize, 1) << log2_cap;
+                                        const mask = tcap - 1;
+                                        const shift: u6 = @intCast(64 - @as(u7, log2_cap));
+                                        gen +%= 1;
+                                        if (gen == 0) {
+                                            @memset(ws, 0);
+                                            gen = 1;
+                                        }
+                                        var d: usize = 0;
+                                        for (ids) |ri| {
+                                            if (ri < 0 or @as(usize, @intCast(ri)) >= j.slen) {
+                                                j.invalid.store(true, .monotonic);
+                                                return;
+                                            }
+                                            const ui: usize = @intCast(ri);
+                                            const k: u64 = if (j.is_64)
+                                                @as([*]const u64, @ptrCast(@alignCast(j.src)))[ui]
+                                            else
+                                                @as([*]const u32, @ptrCast(@alignCast(j.src)))[ui];
+                                            var si: usize = @intCast((k *% 0x9E3779B97F4A7C15) >> shift);
+                                            while (ws[si] == gen) : (si = (si + 1) & mask) {
+                                                if (wk[si] == k) break;
+                                            } else {
+                                                ws[si] = gen;
+                                                wk[si] = k;
+                                                d += 1;
+                                            }
+                                        }
+                                        slot.* = Value.inlineInt(@intCast(d));
+                                    }
+                                }
+                            };
+                            try vm.checkCancelled();
+                            _ = pool.run(items.len, @max(1, items.len / (nw * 8)), nw, DistJob{
+                                .items = items,
+                                .src = src_raw,
+                                .slen = slen,
+                                .is_64 = h.dtype == .i64,
+                                .slots = out.slots,
+                                .kbuf = kbuf,
+                                .sbuf = sbuf,
+                                .gens = &gens_arr,
+                                .max_tcap = max_tcap,
+                                .invalid = &invalid,
+                            }, DistJob.run);
+                            try vm.checkCancelled();
+                            if (invalid.load(.monotonic)) return null;
+                            small_done = true;
+                        }
+                    }
+                }
+            }
         }
     }
+    const done_lim = if (op == null) dist_cap_limit else kernels.parallel_min_len;
     if (h.dtype == .bit) {
         if (op != .sum) return null;
         const words = array_mod.contiguousSlice(.bit, h) orelse return null;
@@ -1458,7 +1629,7 @@ fn reduceIndices(vm: *Vm, op: ?GroupAggOp, h: *const ObjHeader, vals: Value) KEr
             }
             slot.* = try heap.intValue(count);
         }
-    } else if (!small_done or size >= kernels.parallel_min_len) {
+    } else if (!small_done or size >= done_lim) {
         const src = array_mod.contiguousBytes(h) orelse return null;
         const tmp = try heap.allocDense(h.dtype, size, null);
         defer heap.releaseHeader(&tmp.header);
@@ -1468,13 +1639,13 @@ fn reduceIndices(vm: *Vm, op: ?GroupAggOp, h: *const ObjHeader, vals: Value) KEr
             try vm.checkCancelled();
             const idx: *const DenseHeader = @fieldParentPtr("header", item.asObj());
             const indices = idx.payloadConst(.i32);
-            if (small_done and indices.len < kernels.parallel_min_len) continue;
+            if (small_done and indices.len < done_lim) continue;
             tmp.len = indices.len;
             if (!gatherSpanDynamic(width, false, 0, src, slen, false, @ptrCast(indices.ptr), dst, 0, indices.len, false)) return null;
             slot.* = if (op) |reduce|
                 try kernels.reduceFlat(heap, vm.pool, reduce, &tmp.header)
             else
-                try cardinality(heap, Value.obj(&tmp.header));
+                try cardinality(heap, vm.pool, Value.obj(&tmp.header));
         }
     }
     const result = try out.finishTighten();
@@ -1539,7 +1710,37 @@ noinline fn packFloatResults(heap: *Heap, out_dt: DType, vals: []const f64) KErr
     return out;
 }
 
-noinline fn groupDirectRange(
+noinline fn groupDirectRangeF64(
+    is_i32: bool,
+    k_raw: [*]const u8,
+    values: []const f64,
+    min_v: i64,
+    span: usize,
+    start: usize,
+    end: usize,
+    wa: []f64,
+    wf: []u32,
+) void {
+    var remaining = span;
+    var i = start;
+    while (i < end) : (i += 1) {
+        const o: usize = @intCast(readGroupKey(is_i32, k_raw, i) - min_v);
+        wa[o] += values[i];
+        if (wf[o] == std.math.maxInt(u32)) {
+            wf[o] = @intCast(i);
+            remaining -= 1;
+            if (remaining == 0) {
+                i += 1;
+                break;
+            }
+        }
+    }
+    while (i < end) : (i += 1) {
+        wa[@intCast(readGroupKey(is_i32, k_raw, i) - min_v)] += values[i];
+    }
+}
+
+fn groupDirectRange(
     comptime Acc: type,
     comptime T: type,
     k_src: []const T,
@@ -1551,12 +1752,28 @@ noinline fn groupDirectRange(
     wa: []Acc,
     wf: []u32,
 ) void {
-    const count = Acc == u32;
+    if (comptime Acc == f64) {
+        groupDirectRangeF64(@sizeOf(T) == 4, @ptrCast(k_src.ptr), values, min_v, span, start, end, wa, wf);
+        return;
+    }
+    groupDirectRangeCount(T, k_src, min_v, span, start, end, wa, wf);
+}
+
+noinline fn groupDirectRangeCount(
+    comptime T: type,
+    k_src: []const T,
+    min_v: i64,
+    span: usize,
+    start: usize,
+    end: usize,
+    wa: []u32,
+    wf: []u32,
+) void {
     if ((comptime T != u32) and span <= 64) {
-        var s0: [64]Acc = @splat(0);
-        var s1: [64]Acc = @splat(0);
-        var s2: [64]Acc = @splat(0);
-        var s3: [64]Acc = @splat(0);
+        var s0: [64]u32 = @splat(0);
+        var s1: [64]u32 = @splat(0);
+        var s2: [64]u32 = @splat(0);
+        var s3: [64]u32 = @splat(0);
         var seen: u64 = 0;
         var i = start;
         while (i + 4 <= end) : (i += 4) {
@@ -1564,10 +1781,10 @@ noinline fn groupDirectRange(
             const o1: usize = @intCast(@as(i64, k_src[i + 1]) - min_v);
             const o2: usize = @intCast(@as(i64, k_src[i + 2]) - min_v);
             const o3: usize = @intCast(@as(i64, k_src[i + 3]) - min_v);
-            s0[o0] += if (count) 1 else values[i];
-            s1[o1] += if (count) 1 else values[i + 1];
-            s2[o2] += if (count) 1 else values[i + 2];
-            s3[o3] += if (count) 1 else values[i + 3];
+            s0[o0] += 1;
+            s1[o1] += 1;
+            s2[o2] += 1;
+            s3[o3] += 1;
             const m = (@as(u64, 1) << @intCast(o0)) | (@as(u64, 1) << @intCast(o1)) | (@as(u64, 1) << @intCast(o2)) | (@as(u64, 1) << @intCast(o3));
             if ((seen & m) != m) {
                 @branchHint(.unlikely);
@@ -1584,7 +1801,7 @@ noinline fn groupDirectRange(
         }
         while (i < end) : (i += 1) {
             const o: usize = @intCast(@as(i64, k_src[i]) - min_v);
-            s0[o] += if (count) 1 else values[i];
+            s0[o] += 1;
             const bit = @as(u64, 1) << @intCast(o);
             if ((seen & bit) == 0) {
                 seen |= bit;
@@ -1601,7 +1818,7 @@ noinline fn groupDirectRange(
     var i = start;
     while (i < end) : (i += 1) {
         const o: usize = @intCast(@as(i64, k_src[i]) - min_v);
-        wa[o] += if (count) 1 else values[i];
+        wa[o] += 1;
         if (wf[o] == std.math.maxInt(u32)) {
             wf[o] = @intCast(i);
             remaining -= 1;
@@ -1611,13 +1828,11 @@ noinline fn groupDirectRange(
             }
         }
     }
-    if (count) {
-        while (end - i >= 4) : (i += 4) {
-            inline for (0..4) |j| wa[@intCast(@as(i64, k_src[i + j]) - min_v)] += 1;
-        }
+    while (end - i >= 4) : (i += 4) {
+        inline for (0..4) |j| wa[@intCast(@as(i64, k_src[i + j]) - min_v)] += 1;
     }
     while (i < end) : (i += 1) {
-        wa[@intCast(@as(i64, k_src[i]) - min_v)] += if (count) 1 else values[i];
+        wa[@intCast(@as(i64, k_src[i]) - min_v)] += 1;
     }
 }
 
@@ -1798,33 +2013,41 @@ noinline fn groupAggDirectSerial(heap: *Heap, op: GroupAggOp, kh: *const ObjHead
     return Value.obj(&d.header);
 }
 
-// The native path uses u32 first-row positions. Keep
-// the temporary tables proportional to the input even for sparse keys.
-fn directLimit(comptime dt: DType, len: usize, fallback: usize) usize {
-    if (morsel_mod.supported and (dt == .i32 or dt == .i64) and len <= std.math.maxInt(u32))
-        return @max(fallback, len);
-    return fallback;
+inline fn readGroupKey(is_i32: bool, raw: [*]const u8, i: usize) i64 {
+    return if (is_i32)
+        @as([*]const i32, @ptrCast(@alignCast(raw)))[i]
+    else
+        @as([*]const i64, @ptrCast(@alignCast(raw)))[i];
+}
+
+inline fn copyGroupKey(is_i32: bool, dst: [*]u8, di: usize, src: [*]const u8, si: usize) void {
+    const w: usize = if (is_i32) 4 else 8;
+    @memcpy(dst[di * w ..][0..w], src[si * w ..][0..w]);
 }
 
 // The caller obtains the bounds from a full scan and caps span at keys.len.
 // Require two windows' worth of diversity across eight evenly spaced windows.
 // Fold offsets into an 8 KiB bitmap. Collisions only favor hashing.
-noinline fn preferDirectGroups(keys: anytype, low: i64, span: usize) bool {
+noinline fn preferDirectGroupsRaw(is_i32: bool, raw: [*]const u8, len: usize, low: i64, span: usize) bool {
     if (span <= 4096) return true;
     var bitmap: [1024]u64 = undefined;
     const bits = bitmap[0..@min(bitmap.len, (span + 63) / 64)];
     @memset(bits, 0);
     const width: usize = @min(span / 16, 4096);
     for (0..8) |i| {
-        const start = (keys.len - width) / 7 * i;
-        for (keys[start..][0..width]) |key| {
-            const slot: u16 = @truncate(@as(u64, @intCast(@as(i64, key) - low)));
+        const start = (len - width) / 7 * i;
+        for (0..width) |j| {
+            const slot: u16 = @truncate(@as(u64, @intCast(readGroupKey(is_i32, raw, start + j) - low)));
             bits[slot >> 6] |= @as(u64, 1) << @truncate(slot);
         }
     }
     var occupied: usize = 0;
     for (bits) |word| occupied += @popCount(word);
     return occupied >= 2 * width;
+}
+
+fn preferDirectGroups(keys: anytype, low: i64, span: usize) bool {
+    return preferDirectGroupsRaw(@sizeOf(@TypeOf(keys[0])) == 4, @ptrCast(keys.ptr), keys.len, low, span);
 }
 
 test "group sampling handles duplicate runs and wide sparse keys" {
@@ -1872,16 +2095,20 @@ noinline fn firstHitBits(rows: []const u32, scratch: []u32) []const u32 {
     return bits;
 }
 
-noinline fn orderedLabels(comptime T: type, keys: []const T, bits: []const u32, key_out: []T) void {
+noinline fn orderedLabelsRaw(is_i32: bool, src_raw: [*]const u8, bits: []const u32, dst_raw: [*]u8, out_len: usize) void {
     var seen: usize = 0;
     for (bits, 0..) |word, i| {
         var mask = word;
         while (mask != 0) : (mask &= mask - 1) {
-            key_out[seen] = keys[32 * i + @ctz(mask)];
+            copyGroupKey(is_i32, dst_raw, seen, src_raw, 32 * i + @ctz(mask));
             seen += 1;
         }
     }
-    std.debug.assert(seen == key_out.len);
+    std.debug.assert(seen == out_len);
+}
+
+fn orderedLabels(comptime T: type, keys: []const T, bits: []const u32, key_out: []T) void {
+    orderedLabelsRaw(@sizeOf(T) == 4, @ptrCast(keys.ptr), bits, @ptrCast(key_out.ptr), key_out.len);
 }
 
 noinline fn mergeGroups(comptime Acc: type, totals: []Acc, first: []u32, span: usize, used: usize) usize {
@@ -1897,9 +2124,9 @@ noinline fn mergeGroups(comptime Acc: type, totals: []Acc, first: []u32, span: u
     return n;
 }
 
-noinline fn fillGroupCounts(dst: *DenseHeader, out_dt: DType, totals: []const u32, offsets_in_keys: anytype, low: i64) void {
-    for (offsets_in_keys, 0..) |key, gi| {
-        const v = totals[@intCast(@as(i64, key) - low)];
+noinline fn fillGroupCounts(dst: *DenseHeader, out_dt: DType, totals: []const u32, is_i32: bool, key_raw: [*]const u8, n: usize, low: i64) void {
+    for (0..n) |gi| {
+        const v = totals[@intCast(readGroupKey(is_i32, key_raw, gi) - low)];
         switch (out_dt) {
             .i8 => dst.payloadMut(.i8)[gi] = @intCast(v),
             .i16 => dst.payloadMut(.i16)[gi] = @intCast(v),
@@ -1911,52 +2138,75 @@ noinline fn fillGroupCounts(dst: *DenseHeader, out_dt: DType, totals: []const u3
 }
 
 noinline fn groupNumeric(
-    comptime Acc: type,
-    comptime dt: DType,
+    is_f64: bool,
+    dt: DType,
     vm: *Vm,
-    keys: []const dt.ElemType(),
+    k_raw: [*]const u8,
+    k_len: usize,
     values: []const f64,
     low: i64,
     span: usize,
 ) KError!?Value {
     const heap = vm.heap;
-    if (!preferDirectGroups(keys, low, span)) return null;
-    const pool = if (keys.len >= kernels.parallel_min_len) vm.pool else null;
+    const is_i32 = dt != .i64;
+    if (!preferDirectGroupsRaw(is_i32, k_raw, k_len, low, span)) return null;
+    const pool = if (k_len >= kernels.parallel_min_len) vm.pool else null;
     const grain = morsel_mod.default_grain;
     // At most one slot per input row across all worker tables.
-    const nw = if (pool) |p| @min(p.workerCount(), 8, 1 + (keys.len - 1) / grain, keys.len / span) else 1;
-    const totals = try heap.backing.alloc(Acc, nw * span);
-    defer heap.backing.free(totals);
-    const first = try heap.backing.alloc(u32, nw * span);
+    const nw = if (pool) |p| @min(p.workerCount(), 8, 1 + (k_len - 1) / grain, k_len / span) else 1;
+    const total_slots = nw * span;
+    const totals_u64 = try heap.backing.alloc(u64, if (is_f64) total_slots else (total_slots + 1) / 2);
+    defer heap.backing.free(totals_u64);
+    const first = try heap.backing.alloc(u32, total_slots);
     defer heap.backing.free(first);
-    @memset(totals, 0);
+    @memset(totals_u64, 0);
     @memset(first, std.math.maxInt(u32));
 
+    const totals_u32 = @as([*]u32, @ptrCast(totals_u64.ptr))[0..total_slots];
+    const totals_f64 = @as([*]f64, @ptrCast(totals_u64.ptr))[0..total_slots];
+
     const Job = struct {
-        src: []const dt.ElemType(),
+        is_f64: bool,
+        is_i32: bool,
+        src: [*]const u8,
+        len: usize,
         vals: []const f64,
         min: i64,
         slots: usize,
-        acc: []Acc,
+        acc_u64: [*]u64,
         rows: []u32,
-        fn run(ctx: @This(), w: usize, r: morsel_mod.Range) void {
+        noinline fn run(raw_ptr: *anyopaque, w: usize, r: morsel_mod.Range) void {
+            const ctx: *@This() = @ptrCast(@alignCast(raw_ptr));
             const start = w * ctx.slots;
-            groupDirectRange(Acc, dt.ElemType(), ctx.src, ctx.vals, ctx.min, ctx.slots, r.start, r.end, ctx.acc[start..][0..ctx.slots], ctx.rows[start..][0..ctx.slots]);
+            const wf = ctx.rows[start..][0..ctx.slots];
+            if (ctx.is_f64) {
+                const wa = @as([*]f64, @ptrCast(ctx.acc_u64))[start..][0..ctx.slots];
+                groupDirectRangeF64(ctx.is_i32, ctx.src, ctx.vals, ctx.min, ctx.slots, r.start, r.end, wa, wf);
+            } else if (ctx.is_i32) {
+                const s = @as([*]const i32, @ptrCast(@alignCast(ctx.src)))[0..ctx.len];
+                const wa = @as([*]u32, @ptrCast(ctx.acc_u64))[start..][0..ctx.slots];
+                groupDirectRangeCount(i32, s, ctx.min, ctx.slots, r.start, r.end, wa, wf);
+            } else {
+                const s = @as([*]const i64, @ptrCast(@alignCast(ctx.src)))[0..ctx.len];
+                const wa = @as([*]u32, @ptrCast(ctx.acc_u64))[start..][0..ctx.slots];
+                groupDirectRangeCount(i64, s, ctx.min, ctx.slots, r.start, r.end, wa, wf);
+            }
         }
     };
-    const job = Job{ .src = keys, .vals = values, .min = low, .slots = span, .acc = totals, .rows = first };
-    const used = if (pool) |p| p.run(keys.len, grain, nw, job, Job.run) else blk: {
-        job.run(0, .{ .start = 0, .end = keys.len });
+    var job = Job{ .is_f64 = is_f64, .is_i32 = is_i32, .src = k_raw, .len = k_len, .vals = values, .min = low, .slots = span, .acc_u64 = totals_u64.ptr, .rows = first };
+    const used = if (pool) |p| p.runErased(k_len, grain, nw, @ptrCast(&job), Job.run) else blk: {
+        Job.run(@ptrCast(&job), 0, .{ .start = 0, .end = k_len });
         break :blk 1;
     };
 
-    const n = mergeGroups(Acc, totals, first, span, used);
+    const n = if (is_f64) mergeGroups(f64, totals_f64, first, span, used) else mergeGroups(u32, totals_u32, first, span, used);
     const labels = try array_mod.initDense(heap, dt, n);
     defer heap.release(labels);
-    const key_out = @as(*DenseHeader, @fieldParentPtr("header", labels.asObj())).payloadMut(dt);
+    const key_out_raw = @as(*DenseHeader, @fieldParentPtr("header", labels.asObj())).rawBytes() + heap_mod.dense_payload_offset;
+    const elem_w: usize = if (is_i32) 4 else 8;
     // With no duplicates the input already gives the group order.
-    if (Acc == u32 and n == keys.len) {
-        @memcpy(key_out, keys);
+    if (!is_f64 and n == k_len) {
+        @memcpy(key_out_raw[0 .. n * elem_w], k_raw[0 .. n * elem_w]);
         const ones = try heap.allocDense(.i8, n, null);
         defer heap.release(Value.obj(&ones.header));
         @memset(ones.payloadMut(.i8), 1);
@@ -1964,35 +2214,49 @@ noinline fn groupNumeric(
     }
     // Counts fit in u32 because the input length does. Choose the narrowest
     // signed result before gathering, avoiding an intermediate i64 vector.
-    const out_dt: DType = if (Acc == f64) .f64 else blk: {
-        const max = std.mem.max(u32, totals[0..span]);
+    const out_dt: DType = if (is_f64) .f64 else blk: {
+        const max = std.mem.max(u32, totals_u32[0..span]);
         break :blk if (max <= 127) .i8 else if (max <= 32767) .i16 else if (max <= 2147483647) .i32 else .i64;
     };
     const result = try array_mod.initDense(heap, out_dt, n);
     const dst: *DenseHeader = @fieldParentPtr("header", result.asObj());
+    fillOrderedGroupLabels(is_i32, k_raw, k_len, low, span, n, first, key_out_raw);
+    if (is_f64) {
+        const fdst = dst.payloadMut(.f64);
+        for (0..n) |gi| fdst[gi] = totals_f64[@intCast(readGroupKey(is_i32, key_out_raw, gi) - low)];
+    } else {
+        fillGroupCounts(dst, out_dt, totals_u32, is_i32, key_out_raw, n, low);
+    }
+    defer heap.release(result);
+    return Value.obj(&(try heap.allocDict(labels, result)).header);
+}
+
+noinline fn fillOrderedGroupLabels(
+    is_i32: bool,
+    k_raw: [*]const u8,
+    k_len: usize,
+    low: i64,
+    span: usize,
+    n: usize,
+    first: []u32,
+    key_out_raw: [*]u8,
+) void {
     // The merge freed all worker slots after the first span. Reuse those
     // words for sufficiently populated ranges with a long prefix.
     const bits = if (first.len > span and n >= span / 2) firstHitBits(first[0..span], first[span..]) else &.{};
     if (bits.len != 0) {
-        orderedLabels(dt.ElemType(), keys, bits, key_out);
+        orderedLabelsRaw(is_i32, k_raw, bits, key_out_raw, n);
     } else {
         var seen: usize = 0;
-        for (keys, 0..) |key, row| {
-            const off: usize = @intCast(@as(i64, key) - low);
+        for (0..k_len) |row| {
+            const off: usize = @intCast(readGroupKey(is_i32, k_raw, row) - low);
             if (first[off] == row) {
-                key_out[seen] = key;
+                copyGroupKey(is_i32, key_out_raw, seen, k_raw, row);
                 seen += 1;
                 if (seen == n) break;
             }
         }
     }
-    if (Acc == f64) {
-        for (key_out, dst.payloadMut(.f64)) |key, *item| item.* = totals[@intCast(@as(i64, key) - low)];
-    } else {
-        fillGroupCounts(dst, out_dt, totals, key_out, low);
-    }
-    defer heap.release(result);
-    return Value.obj(&(try heap.allocDict(labels, result)).header);
 }
 
 noinline fn buildTypedKeysFromIndices(heap: *Heap, kh: *const ObjHeader, first_indices: []const u32) KError!Value {
@@ -2035,6 +2299,17 @@ noinline fn groupAggHash(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh: ?*co
     if (len == 0 or len > std.math.maxInt(u32)) return null;
 
     const alloc = vm.allocator;
+    if (vm.useShortcuts()) {
+        if (try join.partitionSingleCol(alloc, vm.pool, kh, .full_gids)) |part_val| {
+            var part = part_val;
+            defer part.deinit(alloc);
+            const keys_val = try buildTypedKeysFromIndices(vm.heap, kh, @ptrCast(part.reps));
+            defer vm.heap.release(keys_val);
+            var scratch = std.heap.ArenaAllocator.init(alloc);
+            defer scratch.deinit();
+            return try groupedResult(vm.heap, scratch.allocator(), keys_val, part.gids, part.reps.len, if (vh) |v| .{ .reduce = .{ .op = op, .values = v } } else .count);
+        }
+    }
     var map = try kernels.KeyIndex.init(alloc, dense, .groups);
     defer map.deinit(alloc);
     var first_idx: std.ArrayListUnmanaged(u32) = .empty;
@@ -2060,7 +2335,7 @@ noinline fn groupAggHash(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh: ?*co
         for (buf[0..cnt], base..) |x_bits, i| {
             const id = try map.groupId(alloc, i, first_idx.items);
             if (id == first_idx.items.len) {
-                try first_idx.append(alloc, @intCast(i));
+                try pushU32(&first_idx, alloc, @intCast(i));
                 try acc.append(alloc, x_bits);
                 continue;
             }
@@ -2153,12 +2428,7 @@ noinline fn dispatchGroupedAgg(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh
             (if (minMaxSpanSimd(i16, s, 4096)) |ms| try groupAggDirectSerial(vm.heap, op, kh, vh_opt, ms.min_v, ms.span, s.len) else null)
         else
             null,
-        .sym => if (array_mod.contiguousSlice(.sym, kh)) |s|
-            (if (minMaxSpanSimd(u32, s, 4096)) |ms| try groupAggDirectSerial(vm.heap, op, kh, vh_opt, ms.min_v, ms.span, s.len) else null)
-        else
-            null,
-        .i32 => try groupAggDirect(vm, .i32, op, kh, vh_opt),
-        .i64 => try groupAggDirect(vm, .i64, op, kh, vh_opt),
+        .i32, .sym, .i64 => try groupAggDirect(vm, op, kh, vh_opt),
         .val => return groupAggStrings(vm, op, kh, vh_opt),
         else => null,
     };
@@ -2168,7 +2438,7 @@ noinline fn dispatchGroupedAgg(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh
 
 /// Fused single-pass `#' =k` (grouped count / frequency histogram with O(G) memory).
 pub fn tryGroupedCount(vm: *Vm, k_val: Value, cache: *TableGroups, keep: bool) KError!?Value {
-    if (isTable(k_val)) return try tableGroupsWithReuse(vm.heap, k_val, .count, cache, keep);
+    if (isTable(k_val)) return try tableGroupsWithReuse(vm.heap, vm.pool, k_val, .count, cache, keep);
     if (!isArray(k_val)) return null;
     const kh = k_val.asObj();
     if (kh.rank != 1 or array_mod.arrayLen(kh) == 0) return null;
@@ -2189,31 +2459,37 @@ pub fn tryGroupedCount(vm: *Vm, k_val: Value, cache: *TableGroups, keep: bool) K
 
 noinline fn groupAggDirect(
     vm: *Vm,
-    comptime dt: DType,
     op: GroupAggOp,
     kh: *const ObjHeader,
     vh_opt: ?*const ObjHeader,
 ) KError!?Value {
-    const k_src = array_mod.contiguousSlice(dt, kh) orelse return null;
-    const len = k_src.len;
+    const dt = kh.dtype;
+    const raw = array_mod.contiguousBytes(kh) orelse return null;
+    const len = array_mod.arrayLen(kh);
     if (len == 0) return null;
+    if (dt == .sym and vm.symbols.names.items.len > @as(usize, std.math.maxInt(i32)) + 1) return null;
 
-    const ms = minMaxSpanSimd(dt.ElemType(), k_src, directLimit(dt, len, 4096)) orelse return null;
+    const lim = if (morsel_mod.supported and len <= std.math.maxInt(u32)) @max(@as(usize, 4096), len) else 4096;
+    const ms = if (dt == .i64)
+        minMaxSpanSimd(i64, @as([*]const i64, @ptrCast(@alignCast(raw)))[0..len], lim)
+    else
+        minMaxSpanSimd(i32, @as([*]const i32, @ptrCast(@alignCast(raw)))[0..len], lim);
+    const bounds = ms orelse return null;
     if (comptime morsel_mod.supported) {
         if (len >= 4096 and len <= std.math.maxInt(u32)) {
-            if (vh_opt == null) return try groupNumeric(u32, dt, vm, k_src, &.{}, ms.min_v, ms.span);
+            if (vh_opt == null) return try groupNumeric(false, dt, vm, raw, len, &.{}, bounds.min_v, bounds.span);
             if (op == .sum) {
                 if (array_mod.contiguousSlice(.f64, vh_opt.?)) |vals|
-                    return try groupNumeric(f64, dt, vm, k_src, vals, ms.min_v, ms.span);
+                    return try groupNumeric(true, dt, vm, raw, len, vals, bounds.min_v, bounds.span);
             }
         }
     }
-    if (ms.span > 4096) return null;
-    return try groupAggDirectSerial(vm.heap, op, kh, vh_opt, ms.min_v, ms.span, len);
+    if (bounds.span > 4096) return null;
+    return try groupAggDirectSerial(vm.heap, op, kh, vh_opt, bounds.min_v, bounds.span, len);
 }
 
 noinline fn groupAggStrings(vm: *Vm, op: GroupAggOp, kh: *const ObjHeader, vh_opt: ?*const ObjHeader) KError!?Value {
-    if (kh.kind == .string_array) return try stringGroups(vm.heap, kh, if (vh_opt) |vh| .{ .reduce = .{ .op = op, .values = vh } } else .count);
+    if (kh.kind == .string_array) return try stringGroups(vm.heap, vm.pool, kh, if (vh_opt) |vh| .{ .reduce = .{ .op = op, .values = vh } } else .count);
     if (kh.kind != .dense_array or kh.dtype != .val) return null;
     const kd: *const DenseHeader = @fieldParentPtr("header", kh);
     const items = kd.payloadConst(.val);
@@ -2262,7 +2538,7 @@ pub noinline fn tryGroupedAgg(vm: *Vm, op: GroupAggOp, v_val: Value, k_val: Valu
     if (isTable(k_val)) {
         const n = table_mod.tableRowCount(@fieldParentPtr("header", k_val.asObj()));
         if (n == 0 or n != array_mod.arrayLen(vh)) return null;
-        return try tableGroupsWithReuse(vm.heap, k_val, .{ .reduce = .{ .op = op, .values = vh } }, cache, keep);
+        return try tableGroupsWithReuse(vm.heap, vm.pool, k_val, .{ .reduce = .{ .op = op, .values = vh } }, cache, keep);
     }
     if (!isArray(k_val)) return null;
     const kh = k_val.asObj();
@@ -2274,17 +2550,17 @@ pub noinline fn tryGroupedAgg(vm: *Vm, op: GroupAggOp, v_val: Value, k_val: Valu
 }
 
 /// O(N) hash / 256-LUT `?x` (unique): preserves first-appearance order.
-fn monadUnique(heap: *Heap, rhs: Value) KError!Value {
-    return uniqueResult(heap, rhs, false);
+fn monadUnique(heap: *Heap, pool: ?*morsel_mod.MorselPool, rhs: Value) KError!Value {
+    return uniqueResult(heap, pool, rhs, false);
 }
 
-pub fn cardinality(heap: *Heap, rhs: Value) KError!Value {
-    return uniqueResult(heap, rhs, true);
+pub fn cardinality(heap: *Heap, pool: ?*morsel_mod.MorselPool, rhs: Value) KError!Value {
+    return uniqueResult(heap, pool, rhs, true);
 }
 
-noinline fn uniqueResult(heap: *Heap, rhs: Value, count_only: bool) KError!Value {
+noinline fn uniqueResult(heap: *Heap, pool: ?*morsel_mod.MorselPool, rhs: Value, count_only: bool) KError!Value {
     const op: GroupOp = if (count_only) .cardinality else .unique;
-    if (isTable(rhs)) return tableGroups(heap, rhs, op);
+    if (isTable(rhs)) return tableGroups(heap, pool, rhs, op);
     if (!isArray(rhs)) return error.Type;
     const hdr = rhs.asObj();
     const len = array_mod.axis0Len(hdr);
@@ -2332,30 +2608,37 @@ noinline fn uniqueResult(heap: *Heap, rhs: Value, count_only: bool) KError!Value
         .i16, .i32, .i64, .f32, .f64, .sym => {
             const dense = try array_mod.ensureDense(heap, hdr);
             defer heap.releaseHeader(&dense.header);
-            return uniqueTyped(heap, dense, count_only);
+            return uniqueTyped(heap, pool, dense, count_only);
         },
         else => {},
     };
 
-    if (hdr.kind == .string_array) return stringGroups(heap, hdr, op);
+    if (hdr.kind == .string_array) return stringGroups(heap, pool, hdr, op);
     return groupItems(heap, hdr, op);
 }
 
-noinline fn uniqueHash(heap: *Heap, dense: *DenseHeader, count_only: bool) KError!Value {
+noinline fn uniqueHash(heap: *Heap, pool: ?*morsel_mod.MorselPool, dense: *DenseHeader, count_only: bool) KError!Value {
     var kept: std.ArrayListUnmanaged(u32) = .empty;
     defer kept.deinit(heap.backing);
     var pos: usize = 0;
     // Keep repeated keys in a small direct table. Switch on the first
     // collision, before a long input can pay for repeated probe chains.
-    if (dense.len > 4096) {
+    if (heap.useShortcuts() and dense.len > 4096) {
         const small = try kernels.KeyIndex.init(heap.backing, dense, .groups);
         defer small.deinit(heap.backing);
         while (pos < dense.len) : (pos += 1) {
             const row = small.directRow(pos) orelse break;
-            if (row == pos) try kept.append(heap.backing, row);
+            if (row == pos) try pushU32(&kept, heap.backing, row);
         }
         if (pos == dense.len and count_only) return heap.intValue(@intCast(kept.items.len));
         if (pos == dense.len) return buildTypedKeysFromIndices(heap, &dense.header, kept.items);
+        if (try join.partitionSingleCol(heap.backing, pool, &dense.header, if (count_only) .count_only else .unique_only)) |part_val| {
+            var part = part_val;
+            defer part.deinit(heap.backing);
+            if (count_only) return heap.intValue(@intCast(part.unique_count));
+            if (part.reps.len == dense.len) return heap.retain(Value.obj(&dense.header));
+            return buildTypedKeysFromIndices(heap, &dense.header, @ptrCast(part.reps));
+        }
     }
     const map = try kernels.KeyIndex.init(heap.backing, dense, .rows);
     defer map.deinit(heap.backing);
@@ -2366,7 +2649,7 @@ noinline fn uniqueHash(heap: *Heap, dense: *DenseHeader, count_only: bool) KErro
     for (pos..dense.len) |j| {
         if (map.firstRow(j) == j) {
             n += 1;
-            if (!count_only and !all_unique) try kept.append(heap.backing, @intCast(j));
+            if (!count_only and !all_unique) try pushU32(&kept, heap.backing, @intCast(j));
         } else if (all_unique) {
             all_unique = false;
             try kept.ensureTotalCapacity(heap.backing, j);
@@ -2378,11 +2661,11 @@ noinline fn uniqueHash(heap: *Heap, dense: *DenseHeader, count_only: bool) KErro
     return buildTypedKeysFromIndices(heap, &dense.header, kept.items);
 }
 
-noinline fn uniqueTyped(heap: *Heap, dense: *DenseHeader, count_only: bool) KError!Value {
+noinline fn uniqueTyped(heap: *Heap, pool: ?*morsel_mod.MorselPool, dense: *DenseHeader, count_only: bool) KError!Value {
     const dt = dense.header.dtype;
     const len = dense.len;
     if (len == 0) return if (count_only) Value.inlineInt(0) else array_mod.initDense(heap, dt, 0);
-    if (count_only and len <= 8 and (dt == .i32 or dt == .sym)) {
+    if (heap.useShortcuts() and count_only and len <= 8 and (dt == .i32 or dt == .sym)) {
         const src: []const u32 = if (dt == .sym) dense.payloadConst(.sym) else @ptrCast(dense.payloadConst(.i32));
         var n: i64 = 0;
         outer: for (src, 0..) |x, i| {
@@ -2391,15 +2674,23 @@ noinline fn uniqueTyped(heap: *Heap, dense: *DenseHeader, count_only: bool) KErr
         }
         return Value.inlineInt(n);
     }
+    if (!heap.useShortcuts()) return uniqueHash(heap, pool, dense, count_only);
     dense.syncToHost();
     const raw = dense.rawBytesConst() + heap_mod.dense_payload_offset;
+    const max_int_span: usize = if (comptime @import("builtin").mode == .small)
+        65535
+    else
+        @min(@max(@as(usize, 65535), len *| 4), 1 << 25);
     const bins = switch (dt) {
         .f64 => kernels.CompactKeys.from(dense.payloadConst(.f64), 65535),
-        .i16, .i32, .i64, .sym => kernels.CompactKeys.fromDenseInts(raw, dt, len, 65535),
+        .i16, .i32, .i64, .sym => kernels.CompactKeys.fromDenseInts(raw, dt, len, max_int_span),
         else => null,
-    } orelse return uniqueHash(heap, dense, count_only);
+    } orelse return uniqueHash(heap, pool, dense, count_only);
+    const word_count = (bins.count + 63) >> 6;
     var stack_words: [1024]u64 = undefined;
-    const words = stack_words[0 .. (bins.count + 63) >> 6];
+    const heap_words: []u64 = if (word_count > stack_words.len) try heap.backing.alloc(u64, word_count) else &.{};
+    defer if (heap_words.len != 0) heap.backing.free(heap_words);
+    const words = if (word_count > stack_words.len) heap_words else stack_words[0..word_count];
     @memset(words, 0);
     const width = dt.elemBytes();
     const kept = try heap.backing.alignedAlloc(u8, .@"8", if (count_only) 0 else width * @min(len, bins.count));
@@ -2426,7 +2717,7 @@ noinline fn uniqueTyped(heap: *Heap, dense: *DenseHeader, count_only: bool) KErr
             if (n >= bins.count) break;
             const off: usize = @intCast(kernels.CompactKeys.readIntKey(raw, dt, i) - bins.low);
             const w = &words[off >> 6];
-            const bit: u64 = @as(u64, 1) << @intCast(off & 63);
+            const bit: u64 = @as(u64, 1) << @truncate(off);
             if (w.* & bit == 0) {
                 w.* |= bit;
                 if (!count_only) @memcpy(kept[n * width ..][0..width], raw[i * width ..][0..width]);
@@ -3259,7 +3550,8 @@ noinline fn conformArrayScalar(vm: *Vm, verb: VerbKind, ah: *const ObjHeader, sc
             const bits = try heap.allocDense(.bit, len, null);
             for (bits.payloadMut(.bit), 0..) |*word, i| {
                 const start = i * 64;
-                word.* = kernels.simdCompareScalarWord(u32, .equal, ids[start..@min(start + 64, len)], sc.asSym());
+                const ids_i32 = @as([*]const i32, @ptrCast(ids.ptr))[0..len];
+                word.* = kernels.simdCompareScalarWordDyn(i32, .equal, ids_i32[start..@min(start + 64, len)], @bitCast(sc.asSym()));
             }
             return Value.obj(&bits.header);
         }
@@ -3605,6 +3897,25 @@ fn floatQuotient(x: f64, divisor: i64) KError!i64 {
     const q = @floor(x / -@as(f64, @floatFromInt(divisor)));
     if (q < -0x1p63 or q >= 0x1p63) return error.Domain;
     return @intFromFloat(q);
+}
+
+pub noinline fn eachLeftDivModInt(heap: *Heap, lh: *const ObjHeader, len: usize, x: i64) KError!Value {
+    var stack_buf: [kernels.chunk_len]i64 = undefined;
+    const heap_buf: ?[]i64 = if (len > kernels.chunk_len) try heap.backing.alloc(i64, len) else null;
+    defer if (heap_buf) |b| heap.backing.free(b);
+    const dst = if (heap_buf) |b| b else stack_buf[0..len];
+    var base: usize = 0;
+    while (base < len) : (base += kernels.chunk_len) {
+        const cnt = @min(kernels.chunk_len, len - base);
+        const chunk = dst[base .. base + cnt];
+        kernels.loadChunk(i64, lh, base, chunk);
+        for (chunk) |*slot| {
+            const m = slot.*;
+            if (m == 0 or m == value_mod.int_null) return error.Domain;
+            slot.* = try kDivMod(m, x);
+        }
+    }
+    return packTightInts(heap, dst);
 }
 
 fn kDivMod(m: i64, x: i64) KError!i64 {
@@ -4391,18 +4702,18 @@ noinline fn dyadCaret(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
             return Value.obj(&out.header);
         }
 
-        // General O(N) hash set without
-        var excl_set: std.AutoHashMapUnmanaged(u64, void) = .empty;
+        // General O(N) hash set without std.hash_map instantiation
+        var excl_set: @import("random.zig").U64Map = .{};
         defer excl_set.deinit(heap.backing);
         if (isArray(rhs)) {
             const rh = rhs.asObj();
             for (0..array_mod.arrayLen(rh)) |i| {
                 const e = try array_mod.getElement(heap, rh, i);
                 defer heap.release(e);
-                if (exceptKey(e)) |k| try excl_set.put(heap.backing, k, {});
+                if (exceptKey(e)) |k| try excl_set.putSet(heap.backing, k);
             }
         } else {
-            if (exceptKey(rhs)) |k| try excl_set.put(heap.backing, k, {});
+            if (exceptKey(rhs)) |k| try excl_set.putSet(heap.backing, k);
         }
 
         var kept: std.ArrayListUnmanaged(Value) = .empty;
@@ -4914,7 +5225,7 @@ noinline fn dyadFind(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
     if (!isArray(lhs)) return error.Type;
     const lh = lhs.asObj();
     const llen = array_mod.axis0Len(lh);
-    if (lh.rank == 1 and isArray(rhs) and rhs.asObj().rank == 1 and lh.dtype == rhs.asObj().dtype and lh.dtype != .val and lh.dtype != .bit) {
+    if (heap.useShortcuts() and lh.rank == 1 and isArray(rhs) and rhs.asObj().rank == 1 and lh.dtype == rhs.asObj().dtype and lh.dtype != .val and lh.dtype != .bit) {
         const raw = try kernels.findVector(heap, lh, rhs.asObj());
         // K6 / Growler: replace sentinel `llen` with `0N` (`int_null`) if any query missed
         const raw_slice = array_mod.contiguousSlice(.i32, raw.asObj()).?;
@@ -5048,28 +5359,31 @@ noinline fn dyadFind(heap: *Heap, lhs: Value, rhs: Value) KError!Value {
         const r_is_sa = (rh.kind == .string_array);
         const rslots_opt = if (!r_is_sa) array_mod.contiguousSlice(.val, rh) else null;
         if (can_map and (r_is_sa or rslots_opt != null)) {
-            var smap: std.StringHashMapUnmanaged(u32) = .empty;
-            defer smap.deinit(heap.backing);
-            try smap.ensureTotalCapacity(heap.backing, @intCast(llen));
+            var smap = BorrowedNames.init(heap.backing);
+            defer smap.deinit();
+            try smap.table.reserve(llen);
+            const first_row = try heap.backing.alloc(u32, llen);
+            defer heap.backing.free(first_row);
             for (0..llen) |i| {
                 const s = if (l_is_sa)
                     @as(*const heap_mod.StringArray, @fieldParentPtr("header", lh)).sliceAt(i)
                 else
                     @as(*const DenseHeader, @fieldParentPtr("header", lslots_opt.?[i].asObj())).payloadConst(.u8);
-                const gop = smap.getOrPutAssumeCapacity(s);
-                if (!gop.found_existing) gop.value_ptr.* = @intCast(i);
+                const prev_n = smap.names().len;
+                const gid = try smap.id(s);
+                if (gid == prev_n) first_row[gid] = @intCast(i);
             }
             for (0..rlen) |qi| {
                 const qs_opt: ?[]const u8 = if (r_is_sa)
                     @as(*const heap_mod.StringArray, @fieldParentPtr("header", rh)).sliceAt(qi)
                 else blk: {
                     const q = rslots_opt.?[qi];
-                    break :blk if (isArray(q) and q.asObj().dtype == .u8 and q.asObj().kind == .dense_array)
+                    break :blk if (isArray(q) and q.asObj().dtype == .u8 and q.asObj().kind != .strided_view and q.asObj().kind == .dense_array)
                         @as(*const DenseHeader, @fieldParentPtr("header", q.asObj())).payloadConst(.u8)
                     else
                         null;
                 };
-                dst[qi] = if (qs_opt) |qs| (if (smap.get(qs)) |hit| hit else value_mod.int_null) else value_mod.int_null;
+                dst[qi] = if (qs_opt) |qs| (if (smap.lookup(qs)) |gid| first_row[gid] else value_mod.int_null) else value_mod.int_null;
             }
             return out;
         }
@@ -6030,7 +6344,7 @@ noinline fn writeJsonEscapedStr(allocator: std.mem.Allocator, out: *std.ArrayLis
     try render_mod.putByte(out, allocator, '"');
 }
 
-inline fn writeJsonInt(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: i64) KError!void {
+noinline fn writeJsonInt(alloc: std.mem.Allocator, out: *std.ArrayListUnmanaged(u8), v: i64) KError!void {
     if (v == value_mod.int_null) {
         try render_mod.putBytes(out, alloc, "null");
     } else {
@@ -6555,4 +6869,14 @@ test "direct aggregation preserves first positions across ranges and absent slot
             }
         }
     }
+}
+
+test "parallel grouped distinct persists generation counters across morsels" {
+    const Session = @import("session.zig").Session;
+    const s = try Session.create(std.testing.allocator, .{ .gpu_mode = .off, .max_workers = 2 });
+    defer s.destroy();
+    // 1024 groups x 20 rows (20,480 >= 16,384, width=20 > 8, 16 morsels) with 5 distinct values per group.
+    const r = try s.eval("k:20480#1+!1024;v:20480#!5120;d:.(#?)'v@=k;(&/d=5)&1024=#d");
+    defer s.heap.release(r);
+    try std.testing.expect(r.isBool() and r.asBool());
 }

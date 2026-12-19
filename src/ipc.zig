@@ -489,36 +489,23 @@ noinline fn decodeColumnFromBatch(
     var ptrs: std.ArrayListUnmanaged(?*const anyopaque) = .empty;
     defer ptrs.deinit(alloc);
 
-    if (field.kind == .null_type) {
-        // 0 buffers in Arrow IPC for Null type
-    } else if (field.kind == .utf8_t or field.kind == .large_utf8_t) {
-        if (buf_idx.* + 3 > buf_descs.len) return error.Parse;
-        for (0..3) |k| {
-            const b = try decodeBodyBuffer(alloc, body, buf_descs[buf_idx.* + k], codec, &owned);
-            try ptrs.append(alloc, if (b.len > 0) @ptrCast(b.ptr) else null);
-        }
-        buf_idx.* += 3;
-    } else if (field.kind == .utf8_view_t) {
-        const extra: usize = if (var_idx.* < var_counts.len) blk: {
+    const total_bufs: usize = switch (field.kind) {
+        .null_type => 0,
+        .utf8_t, .large_utf8_t => 3,
+        .utf8_view_t => 2 + if (var_idx.* < var_counts.len) blk: {
             const c = var_counts[var_idx.*];
             var_idx.* += 1;
-            break :blk if (c > 0) @intCast(c) else 0;
-        } else 0;
-        const total_bufs = 2 + extra;
-        if (buf_idx.* + total_bufs > buf_descs.len) return error.Parse;
-        for (0..total_bufs) |k| {
-            const b = try decodeBodyBuffer(alloc, body, buf_descs[buf_idx.* + k], codec, &owned);
-            try ptrs.append(alloc, if (b.len > 0) @ptrCast(b.ptr) else null);
-        }
-        buf_idx.* += total_bufs;
-    } else {
-        if (buf_idx.* + 2 > buf_descs.len) return error.Parse;
-        for (0..2) |k| {
-            const b = try decodeBodyBuffer(alloc, body, buf_descs[buf_idx.* + k], codec, &owned);
-            try ptrs.append(alloc, if (b.len > 0) @ptrCast(b.ptr) else null);
-        }
-        buf_idx.* += 2;
+            break :blk if (c > 0) @as(usize, @intCast(c)) else 0;
+        } else 0,
+        else => 2,
+    };
+    if (buf_idx.* + total_bufs > buf_descs.len) return error.Parse;
+    try ptrs.ensureTotalCapacity(alloc, total_bufs);
+    for (0..total_bufs) |k| {
+        const b = try decodeBodyBuffer(alloc, body, buf_descs[buf_idx.* + k], codec, &owned);
+        ptrs.appendAssumeCapacity(if (b.len > 0) @ptrCast(b.ptr) else null);
     }
+    buf_idx.* += total_bufs;
 
     const ar = arrow_mod.ArrowArray{
         .length = @intCast(node.length),
@@ -582,7 +569,28 @@ const BatchRef = struct {
     num_rows: usize,
 };
 
-const DictMap = std.AutoHashMapUnmanaged(i64, []u32);
+const DictMap = struct {
+    items: std.ArrayListUnmanaged(struct { id: i64, syms: []u32 }) = .empty,
+
+    noinline fn get(self: *const DictMap, id: i64) ?[]u32 {
+        for (self.items.items) |it| if (it.id == id) return it.syms;
+        return null;
+    }
+
+    noinline fn put(self: *DictMap, alloc: std.mem.Allocator, id: i64, syms: []u32) KError!void {
+        for (self.items.items) |*it| if (it.id == id) {
+            alloc.free(it.syms);
+            it.syms = syms;
+            return;
+        };
+        try self.items.append(alloc, .{ .id = id, .syms = syms });
+    }
+
+    noinline fn deinit(self: *DictMap, alloc: std.mem.Allocator) void {
+        for (self.items.items) |it| alloc.free(it.syms);
+        self.items.deinit(alloc);
+    }
+};
 
 noinline fn fieldTargetDType(f: IpcField, has_nulls: bool) DType {
     if (f.has_dict) return .sym;
@@ -675,9 +683,7 @@ noinline fn decodeDictBatch(
             syms[base_len + i] = try session.symbols.intern("");
         }
     }
-    const entry = try dict_map.getOrPut(alloc, dict_id);
-    if (entry.found_existing) alloc.free(entry.value_ptr.*);
-    entry.value_ptr.* = syms;
+    try dict_map.put(alloc, dict_id, syms);
 }
 
 noinline fn collectMessageMeta(
@@ -967,11 +973,7 @@ pub noinline fn decodeIpc(session: *Session, bytes: []const u8) KError!Value {
     var fields: std.ArrayListUnmanaged(IpcField) = .empty;
     defer fields.deinit(alloc);
     var dict_map: DictMap = .{};
-    defer {
-        var it = dict_map.valueIterator();
-        while (it.next()) |syms| alloc.free(syms.*);
-        dict_map.deinit(alloc);
-    }
+    defer dict_map.deinit(alloc);
     var batches: std.ArrayListUnmanaged(BatchRef) = .empty;
     defer batches.deinit(alloc);
     var col_has_nulls: std.ArrayListUnmanaged(bool) = .empty;
@@ -1483,7 +1485,7 @@ noinline fn buildIpcVarBody(
                 const names = session.symbols.names.items;
                 for (syms) |sid| {
                     const s = names[sid];
-                    try str_bytes.appendSlice(alloc, s);
+                    try render_mod.putBytes(&str_bytes, alloc, s);
                     cur_off += @intCast(s.len);
                     std.mem.writeInt(i32, &raw4, cur_off, .little);
                     body.appendSliceAssumeCapacity(&raw4);
@@ -1498,7 +1500,7 @@ noinline fn buildIpcVarBody(
                         const sd = try array_mod.ensureDense(heap, @constCast(v.asObj()));
                         defer heap.releaseHeader(&sd.header);
                         const bs = sd.payloadConst(.u8);
-                        try str_bytes.appendSlice(alloc, bs);
+                        try render_mod.putBytes(&str_bytes, alloc, bs);
                         cur_off += @intCast(bs.len);
                     }
                     std.mem.writeInt(i32, &raw4, cur_off, .little);

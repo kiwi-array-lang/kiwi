@@ -6,6 +6,7 @@ const table_mod = @import("table.zig");
 const kernels = @import("kernels.zig");
 const morsel_mod = @import("morsel.zig");
 const session_mod = @import("session.zig");
+const accounting = @import("accounting_allocator.zig");
 
 const Value = value_mod.Value;
 const KError = value_mod.KError;
@@ -957,7 +958,7 @@ noinline fn evalEquiJoinInner(
             return buildLeftPreservingOutput(heap, pool, &schema, left, right, match);
         }
 
-        if (klen == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
+        if (heap.useShortcuts() and klen == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
             const lut_cap: usize = if (comptime morsel_mod.supported)
                 @min(@max(@as(usize, 65_536), right.nrows *| 4), 262_144)
             else
@@ -982,7 +983,7 @@ noinline fn evalEquiJoinInner(
         }
 
         // Fast 2-key direct 2D LUT or 64-bit inline packed-key hash table (`<= 32-bit` int/sym pairs)
-        if (klen == 2 and (classes[0] == .int_like or classes[0] == .sym) and (classes[1] == .int_like or classes[1] == .sym)) {
+        if (heap.useShortcuts() and klen == 2 and (classes[0] == .int_like or classes[0] == .sym) and (classes[1] == .int_like or classes[1] == .sym)) {
             const lut_cap: usize = if (comptime morsel_mod.supported)
                 @min(@max(@as(usize, 65_536), right.nrows *| 4), 262_144)
             else
@@ -1044,7 +1045,7 @@ noinline fn evalEquiJoinInner(
         // An inner join has to keep duplicate chains. A left join only
         // needs the first row, just like vector find. Preserve mixed-width
         // comparison and multi-key semantics in the general hash path.
-        if (klen == 1 and l_keys[0].dtype == r_keys[0].dtype) {
+        if (heap.useShortcuts() and klen == 1 and l_keys[0].dtype == r_keys[0].dtype) {
             switch (l_keys[0].dtype) {
                 .i16, .i32, .i64, .sym, .f16, .bf16, .f32, .f64 => {
                     try kernels.findFirstRows(heap.backing, asDense(r_keys[0]), asDense(l_keys[0]), match, -1);
@@ -1073,7 +1074,7 @@ noinline fn evalEquiJoinInner(
         var next_row: []i32 = &.{};
         var used_lut = false;
 
-        if (klen == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
+        if (heap.useShortcuts() and klen == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
             const lut_cap: usize = if (comptime morsel_mod.supported)
                 @min(@max(@as(usize, 65_536), right.nrows *| 4), 262_144)
             else
@@ -3554,14 +3555,279 @@ noinline fn boundedRowIds(probes: std.mem.Allocator, rep_list: *std.ArrayListUnm
     return reps[0..used];
 }
 
+noinline fn assignPartitioned(
+    pool: *MorselPool,
+    rep_list: *std.ArrayListUnmanaged(i32),
+    probes: std.mem.Allocator,
+    k_cols: []const *ObjHeader,
+    classes: []const KeyClass,
+    gids: []u32,
+    out_unique_count: ?*usize,
+    remap_gids: bool,
+) KError![]i32 {
+    const nrows = gids.len;
+    const num_buckets = 32;
+    const bucket_shift = 27;
+    const chunk_sz: usize = 16_384;
+    const n_chunks = (nrows + chunk_sz - 1) / chunk_sz;
+
+    const chunk_counts = try probes.alloc(u32, n_chunks * num_buckets);
+    defer probes.free(chunk_counts);
+
+    const part_rows = try probes.alloc(u32, nrows);
+    var part_freed = false;
+    defer if (!part_freed) probes.free(part_rows);
+
+    const n_words = (nrows + 63) >> 6;
+    const first_bits = try probes.alloc(std.atomic.Value(u64), n_words);
+    defer probes.free(first_bits);
+    @memset(std.mem.sliceAsBytes(first_bits), 0);
+
+    var bucket_offs: [num_buckets + 1]usize = undefined;
+    var oom = std.atomic.Value(bool).init(false);
+    var word_rank: []u32 = &.{};
+    defer if (word_rank.len != 0) probes.free(word_rank);
+    const raw_bits: []const u64 = @ptrCast(first_bits);
+
+    const PartCtx = struct {
+        phase: enum { hash, scatter, bucket, remap } = .hash,
+        w_alloc: std.mem.Allocator,
+        cols: []const *ObjHeader,
+        classes: []const KeyClass,
+        gids: []u32,
+        counts: []u32,
+        part_rows: []u32,
+        bucket_offs: *const [num_buckets + 1]usize,
+        first_bits: []std.atomic.Value(u64),
+        raw_bits: []const u64,
+        word_rank: *[]u32,
+        oom: *std.atomic.Value(bool),
+        nrows: usize,
+
+        noinline fn run(raw_ptr: *anyopaque, _: usize, range: morsel_mod.Range) void {
+            const ctx: *@This() = @ptrCast(@alignCast(raw_ptr));
+            switch (ctx.phase) {
+                .hash => for (range.start..range.end) |ci| {
+                    const start = ci * chunk_sz;
+                    const end = @min(start + chunk_sz, ctx.nrows);
+                    var local_cnt: [num_buckets]u32 = @splat(0);
+                    for (start..end) |r| {
+                        const h32: u32 = @truncate(hashRowKeys(ctx.cols, ctx.classes, r));
+                        ctx.gids[r] = h32;
+                        local_cnt[h32 >> bucket_shift] += 1;
+                    }
+                    @memcpy(ctx.counts[ci * num_buckets ..][0..num_buckets], &local_cnt);
+                },
+                .scatter => for (range.start..range.end) |ci| {
+                    const start = ci * chunk_sz;
+                    const end = @min(start + chunk_sz, ctx.nrows);
+                    var pos: [num_buckets]u32 = ctx.counts[ci * num_buckets ..][0..num_buckets].*;
+                    for (start..end) |r| {
+                        const b = ctx.gids[r] >> bucket_shift;
+                        ctx.part_rows[pos[b]] = @intCast(r);
+                        pos[b] += 1;
+                    }
+                },
+                .bucket => for (range.start..range.end) |b| {
+                    if (ctx.oom.load(.monotonic)) return;
+                    const rows = ctx.part_rows[ctx.bucket_offs[b]..ctx.bucket_offs[b + 1]];
+                    if (rows.len == 0) continue;
+                    var cap: usize = 64;
+                    const init_est = @min(@max(@as(usize, 64), rows.len / 2), 65_536);
+                    while (cap < init_est) cap <<= 1;
+                    var slots = ctx.w_alloc.alloc(GroupSlot, cap) catch {
+                        ctx.oom.store(true, .release);
+                        return;
+                    };
+                    defer ctx.w_alloc.free(slots);
+                    @memset(slots, .{});
+
+                    var b_unique: usize = 0;
+                    var prev_rep: u32 = empty_group;
+                    var prev_h: u32 = 0;
+                    for (rows) |r| {
+                        const h = ctx.gids[r];
+                        if (prev_rep != empty_group and h == prev_h and rowKeysEqual(ctx.cols, ctx.cols, ctx.classes, prev_rep, r)) {
+                            ctx.gids[r] = prev_rep;
+                            continue;
+                        }
+                        const mask = slots.len - 1;
+                        var s = h & mask;
+                        while (true) : (s = (s + 1) & mask) {
+                            const e = slots[s];
+                            if (e.id == empty_group) {
+                                slots[s] = .{ .hash = h, .id = r };
+                                ctx.gids[r] = r;
+                                _ = ctx.first_bits[r >> 6].fetchOr(@as(u64, 1) << @truncate(r), .monotonic);
+                                b_unique += 1;
+                                prev_rep = r;
+                                prev_h = h;
+                                if (b_unique * 2 > slots.len) {
+                                    rehashGroupTable(ctx.w_alloc, &slots) catch {
+                                        ctx.oom.store(true, .release);
+                                        return;
+                                    };
+                                }
+                                break;
+                            }
+                            if (e.hash == h and rowKeysEqual(ctx.cols, ctx.cols, ctx.classes, e.id, r)) {
+                                ctx.gids[r] = e.id;
+                                prev_rep = e.id;
+                                prev_h = h;
+                                break;
+                            }
+                        }
+                    }
+                },
+                .remap => {
+                    const rank = ctx.word_rank.*;
+                    for (ctx.gids[range.start..range.end]) |*id| {
+                        const rep = id.*;
+                        const wi = rep >> 6;
+                        const mask = (@as(u64, 1) << @truncate(rep)) - 1;
+                        id.* = rank[wi] + @popCount(ctx.raw_bits[wi] & mask);
+                    }
+                },
+            }
+        }
+    };
+
+    var pctx = PartCtx{
+        .w_alloc = accounting.AccountingAllocator.workerAllocator(probes),
+        .cols = k_cols,
+        .classes = classes,
+        .gids = gids,
+        .counts = chunk_counts,
+        .part_rows = part_rows,
+        .bucket_offs = &bucket_offs,
+        .first_bits = first_bits,
+        .raw_bits = raw_bits,
+        .word_rank = &word_rank,
+        .oom = &oom,
+        .nrows = nrows,
+    };
+    _ = pool.runErased(n_chunks, 1, 8, @ptrCast(&pctx), PartCtx.run);
+
+    var acc_off: usize = 0;
+    for (0..num_buckets) |b| {
+        bucket_offs[b] = acc_off;
+        for (0..n_chunks) |ci| {
+            const slot = &chunk_counts[ci * num_buckets + b];
+            const c = slot.*;
+            slot.* = @intCast(acc_off);
+            acc_off += c;
+        }
+    }
+    bucket_offs[num_buckets] = acc_off;
+
+    pctx.phase = .scatter;
+    _ = pool.runErased(n_chunks, 1, 8, @ptrCast(&pctx), PartCtx.run);
+
+    pctx.phase = .bucket;
+    _ = pool.runErased(num_buckets, 1, 8, @ptrCast(&pctx), PartCtx.run);
+    if (oom.load(.acquire)) return error.OutOfMemory;
+
+    probes.free(part_rows);
+    part_freed = true;
+
+    if (out_unique_count) |uc| {
+        var total_u: usize = 0;
+        for (raw_bits) |w| total_u += @popCount(w);
+        uc.* = total_u;
+        return &.{};
+    }
+
+    word_rank = try probes.alloc(u32, n_words);
+    var total_g: u32 = 0;
+    for (raw_bits, word_rank) |w, *wr| {
+        wr.* = total_g;
+        total_g += @popCount(w);
+    }
+
+    try rep_list.resize(probes, total_g);
+    const reps = rep_list.items;
+    for (raw_bits, word_rank, 0..) |word, base_g, wi| {
+        var w = word;
+        var g = base_g;
+        while (w != 0) : (w &= w - 1) {
+            reps[g] = @intCast(wi * 64 + @ctz(w));
+            g += 1;
+        }
+    }
+
+    if (remap_gids) {
+        pctx.phase = .remap;
+        _ = pool.runErased(nrows, 65_536, 8, @ptrCast(&pctx), PartCtx.run);
+    }
+
+    return reps;
+}
+
+pub const SinglePartitionResult = struct {
+    gids: []u32 = &.{},
+    reps: []i32 = &.{},
+    unique_count: usize = 0,
+    dynamic: std.ArrayListUnmanaged(i32) = .empty,
+
+    pub noinline fn deinit(self: *SinglePartitionResult, alloc: std.mem.Allocator) void {
+        if (self.gids.len != 0) alloc.free(self.gids);
+        self.dynamic.deinit(alloc);
+    }
+};
+
+pub noinline fn partitionSingleCol(
+    alloc: std.mem.Allocator,
+    pool: ?*MorselPool,
+    col: *const ObjHeader,
+    mode: enum { count_only, unique_only, full_gids },
+) KError!?SinglePartitionResult {
+    if (comptime !morsel_mod.supported or @import("builtin").mode == .small) return null;
+    const p = pool orelse return null;
+    const nrows = array_mod.arrayLen(col);
+    if (p.workerCount() <= 1 or nrows < kernels.parallel_min_len or nrows > std.math.maxInt(i32)) return null;
+    if (col.kind != .dense_array and col.kind != .string_array) return null;
+    if (accounting.AccountingAllocator.remaining(alloc) < nrows *| 16) return null;
+    const cls = if (col.dtype == .u8) KeyClass.int_like else classifyKeyDType(col.dtype) catch return null;
+    if (col.kind == .dense_array) {
+        if (col.dtype == .val) return null;
+        const kd = @constCast(asDense(col));
+        kd.syncToHost();
+        if ((cls == .int_like or cls == .sym) and singleIntKeySpan(kd, nrows, 1 << 20) != null) return null;
+    }
+    const gids = try alloc.alloc(u32, nrows);
+    var res = SinglePartitionResult{ .gids = gids };
+    errdefer res.deinit(alloc);
+    const cols = [_]*ObjHeader{@constCast(col)};
+    const classes = [_]KeyClass{cls};
+    var ucnt: usize = 0;
+    res.reps = try assignPartitioned(
+        p,
+        &res.dynamic,
+        alloc,
+        &cols,
+        &classes,
+        gids,
+        if (mode == .count_only) &ucnt else null,
+        mode == .full_gids,
+    );
+    if (mode != .full_gids) {
+        alloc.free(res.gids);
+        res.gids = &.{};
+    }
+    res.unique_count = if (mode == .count_only) ucnt else res.reps.len;
+    return res;
+}
+
 noinline fn assignGroupIds(
     rep_list: *std.ArrayListUnmanaged(i32),
     probes: std.mem.Allocator,
     arena: std.mem.Allocator,
     id_allocator: std.mem.Allocator,
+    pool: ?*MorselPool,
     k_cols: []const *ObjHeader,
     classes: []const KeyClass,
     nrows: usize,
+    use_shortcuts: bool,
 ) KError!struct {
     gids: []u32,
     rep_rows: []i32,
@@ -3571,10 +3837,10 @@ noinline fn assignGroupIds(
     if (nrows == 0) return .{ .gids = gids, .rep_rows = &.{} };
 
     // Symbols from other columns can interleave with a compact key set.
-    // Allow two slots per input row for symbols, still capped at 1M slots.
-    if (k_cols.len == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
+    // Allow two slots per input row for symbols, still capped at 2M slots.
+    if (use_shortcuts and k_cols.len == 1 and (classes[0] == .int_like or classes[0] == .sym)) {
         const kd0 = @constCast(asDense(k_cols[0]));
-        const limit = std.math.clamp(if (classes[0] == .sym) nrows *| 2 else nrows, 65_536, 1 << 20);
+        const limit = std.math.clamp(if (classes[0] == .sym) nrows *| 2 else nrows, 65_536, 1 << 21);
         if (singleIntKeySpan(kd0, nrows, limit)) |sp| {
             const kd_arr = [_]*DenseHeader{kd0};
             const reps = try assignLut(arena, &kd_arr, sp.min_v, 0, 1, sp.span, gids);
@@ -3582,16 +3848,13 @@ noinline fn assignGroupIds(
         }
     }
 
-    if (@import("builtin").mode != .small and k_cols.len > 2) {
-        if (try boundedRowIds(probes, rep_list, arena, k_cols, classes, gids)) |reps|
-            return .{ .gids = gids, .rep_rows = reps };
-    }
-
-    // Bound the two-key grid by the same budget as a single integer key.
-    if (k_cols.len == 2 and (classes[0] == .int_like or classes[0] == .sym) and (classes[1] == .int_like or classes[1] == .sym)) {
+    // Bound the two-key grid by the same budget as a single integer/symbol key.
+    if (use_shortcuts and k_cols.len == 2 and (classes[0] == .int_like or classes[0] == .sym) and (classes[1] == .int_like or classes[1] == .sym)) {
         const kd0 = @constCast(asDense(k_cols[0]));
         const kd1 = @constCast(asDense(k_cols[1]));
-        const limit = std.math.clamp(nrows, 65_536, 1 << 20);
+        const has_sym = classes[0] == .sym or classes[1] == .sym;
+        const max_lim: usize = if (has_sym) 1 << 21 else 1 << 20;
+        const limit = std.math.clamp(if (has_sym) nrows *| 2 else nrows, 65_536, max_lim);
         if (singleIntKeySpan(kd0, nrows, limit)) |sp0| {
             if (singleIntKeySpan(kd1, nrows, limit / @max(sp0.span, 1))) |sp1| {
                 const prod = sp0.span *| sp1.span;
@@ -3602,6 +3865,25 @@ noinline fn assignGroupIds(
                 }
             }
         }
+    }
+
+    if (comptime morsel_mod.supported and @import("builtin").mode != .small) {
+        if (use_shortcuts and pool != null and pool.?.workerCount() > 1 and nrows >= kernels.parallel_min_len and
+            accounting.AccountingAllocator.remaining(probes) >= nrows *| 16)
+        {
+            const reps = try assignPartitioned(pool.?, rep_list, probes, k_cols, classes, gids, null, true);
+            return .{ .gids = gids, .rep_rows = reps };
+        }
+    }
+
+    if (use_shortcuts and @import("builtin").mode != .small and k_cols.len > 2) {
+        if (try boundedRowIds(probes, rep_list, arena, k_cols, classes, gids)) |reps|
+            return .{ .gids = gids, .rep_rows = reps };
+    }
+
+    if (use_shortcuts and k_cols.len == 2 and (classes[0] == .int_like or classes[0] == .sym) and (classes[1] == .int_like or classes[1] == .sym)) {
+        const kd0 = @constCast(asDense(k_cols[0]));
+        const kd1 = @constCast(asDense(k_cols[1]));
         if (canPack32Key(kd0) and canPack32Key(kd1)) {
             return .{ .gids = gids, .rep_rows = try assignPacked(probes, rep_list, k_cols, gids) };
         }
@@ -3614,7 +3896,7 @@ noinline fn assignGroupIds(
     defer probes.free(slots);
     @memset(slots, .{});
 
-    if (k_cols.len == 1 and (k_cols[0].kind == .string_array or k_cols[0].dtype == .sym or k_cols[0].dtype == .i32)) {
+    if (use_shortcuts and k_cols.len == 1 and (k_cols[0].kind == .string_array or k_cols[0].dtype == .sym or k_cols[0].dtype == .i32)) {
         const col = k_cols[0];
         const sa = if (col.kind == .string_array) asStringArray(col) else null;
         const raw = if (sa == null) keyBits32(asDense(col)) else null;
@@ -3721,14 +4003,18 @@ pub const RowGroups = struct {
     }
 };
 
-pub fn classifyRows(arena: std.mem.Allocator, keep: bool, heap: *Heap, val: Value) KError!RowGroups {
+pub fn classifyRows(arena: std.mem.Allocator, keep: bool, heap: *Heap, pool: ?*MorselPool, val: Value) KError!RowGroups {
     var t = try openTable(arena, heap, val);
     defer releaseTableCols(heap, t.cols);
     const classes = try rowClasses(arena, heap, &t);
-    const probes = if (t.nrows > initial_slot_limit / 2) heap.backing else arena;
+    const use_parallel = comptime (morsel_mod.supported and @import("builtin").mode != .small);
+    const probes = if (t.nrows > initial_slot_limit / 2 or (use_parallel and pool != null and pool.?.workerCount() > 1 and t.nrows >= kernels.parallel_min_len))
+        heap.backing
+    else
+        arena;
     var dynamic: std.ArrayListUnmanaged(i32) = .empty;
     errdefer dynamic.deinit(probes);
-    const groups = try assignGroupIds(&dynamic, probes, arena, if (keep) heap.backing else probes, t.cols, classes, t.nrows);
+    const groups = try assignGroupIds(&dynamic, probes, arena, if (keep) heap.backing else probes, pool, t.cols, classes, t.nrows, heap.useShortcuts());
     return .{ .ids = groups.gids, .reps = groups.rep_rows, .dynamic = dynamic, .allocator = probes };
 }
 

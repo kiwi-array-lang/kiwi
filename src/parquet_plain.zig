@@ -2,6 +2,7 @@
 //! Dictionary recoding uses a temporary map capped at 65,536 keys.
 const std = @import("std");
 const arrow = @import("arrow.zig");
+const BorrowedNames = @import("compile.zig").BorrowedNames;
 const Array = arrow.ArrowArray;
 const Schema = arrow.ArrowSchema;
 
@@ -439,10 +440,9 @@ pub noinline fn dictionary(raw: [*]const u8, size: usize, n: usize, physical: u3
         used = 8 * count;
     } else {
         const limit: u32 = @intCast(@min(n / 2, 65536));
-        var dict: std.StringHashMapUnmanaged(u32) = .empty;
-        const alloc = std.heap.page_allocator;
-        defer dict.deinit(alloc);
-        dict.ensureTotalCapacity(alloc, limit) catch return 0;
+        var dict = BorrowedNames.init(std.heap.page_allocator);
+        defer dict.deinit();
+        dict.table.reserve(limit) catch return 0;
 
         var start = levels;
         var previous: []const u8 = &.{};
@@ -452,10 +452,9 @@ pub noinline fn dictionary(raw: [*]const u8, size: usize, n: usize, physical: u3
             const len: usize = 4 + @as(usize, std.mem.readInt(u32, raw[start..][0..4], .little));
             if (start + len > size) return 0;
             const key = raw[start..][0..len];
-            const id = if (std.mem.eql(u8, previous, key)) last else dict.get(key) orelse blk: {
-                if (dict.count() == limit) return 0;
-                const index: u32 = dict.count();
-                dict.putAssumeCapacity(key, index);
+            const id = if (std.mem.eql(u8, previous, key)) last else dict.lookup(key) orelse blk: {
+                if (dict.names().len == limit) return 0;
+                const index = dict.id(key) catch return 0;
                 @memcpy(dst[used..][0..len], key);
                 used += len;
                 break :blk index;
@@ -466,7 +465,7 @@ pub noinline fn dictionary(raw: [*]const u8, size: usize, n: usize, physical: u3
             start += len;
         }
         if (start != size) return 0;
-        count = dict.count();
+        count = dict.names().len;
     }
     info.* = .{ count, used };
     @memcpy(dst[used..][0..levels], raw[0..levels]);

@@ -13,7 +13,7 @@ from .bridge import (
 )
 from .notebook import load_ipython_extension, session, unload_ipython_extension
 
-__version__ = "0.17.2"
+__version__ = "0.18.0"
 
 __all__ = [
     "__version__",

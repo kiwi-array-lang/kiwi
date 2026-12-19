@@ -35,6 +35,10 @@ pub const BorrowedNames = struct {
         return self.table.add(name, false);
     }
 
+    pub fn lookup(self: *const BorrowedNames, name: []const u8) ?u32 {
+        return self.table.lookup(name);
+    }
+
     pub fn names(self: *const BorrowedNames) []const []const u8 {
         return self.table.names.items;
     }
@@ -43,38 +47,141 @@ pub const BorrowedNames = struct {
 pub const SymbolTable = struct {
     allocator: std.mem.Allocator,
     names: std.ArrayListUnmanaged([]const u8) = .empty,
-    slots: []Slot = &.{},
+    shards: [num_shards][]Slot = @splat(&.{}),
+    counts: [num_shards]u32 = @splat(0),
+    arena_head: ?*ArenaChunk = null,
 
     // Keep the byte slices only in ID order. A slot caches the hash so
     // growth never has to read the string payloads again.
-    const Slot = struct { hash: u32, id: u32 };
-    const vacant = std.math.maxInt(u32);
+    pub const num_shards = 16;
+    pub const temp_bit: u32 = 0x8000_0000;
+    pub const vacant: u32 = std.math.maxInt(u32);
+    pub const max_symbols: usize = temp_bit - 1;
+    pub const Slot = struct { hash: u32, id: u32 };
 
-    fn place(slots: []Slot, slot: Slot) void {
+    pub const ArenaChunk = struct {
+        prev: ?*ArenaChunk,
+        cap: usize,
+        used: usize,
+
+        pub inline fn data(self: *ArenaChunk) [*]u8 {
+            return @as([*]u8, @ptrCast(self)) + @sizeOf(ArenaChunk);
+        }
+    };
+
+    pub fn freeChunkRaw(allocator: std.mem.Allocator, chunk: *ArenaChunk) void {
+        const total = @sizeOf(ArenaChunk) + chunk.cap;
+        const slice: []align(@alignOf(ArenaChunk)) u8 = @alignCast(@as([*]u8, @ptrCast(chunk))[0..total]);
+        allocator.free(slice);
+    }
+
+    pub noinline fn allocNameInSlow(head: *?*ArenaChunk, tail_opt: ?*?*ArenaChunk, allocator: std.mem.Allocator, name: []const u8) KError![]const u8 {
+        const next_cap = if (head.*) |h| @min(h.cap *| 2, 256 * 1024) else 4096;
+        const cap = @max(name.len, next_cap);
+        const total = std.math.add(usize, @sizeOf(ArenaChunk), cap) catch return error.OutOfMemory;
+        const raw = try allocator.alignedAlloc(u8, .fromByteUnits(@alignOf(ArenaChunk)), total);
+        const chunk: *ArenaChunk = @ptrCast(raw.ptr);
+        chunk.* = .{ .prev = head.*, .cap = cap, .used = name.len };
+        const dst = chunk.data()[0..name.len];
+        @memcpy(dst, name);
+        if (head.* == null) {
+            if (tail_opt) |t| t.* = chunk;
+        }
+        head.* = chunk;
+        return dst;
+    }
+
+    pub inline fn allocNameIn(head: *?*ArenaChunk, tail_opt: ?*?*ArenaChunk, allocator: std.mem.Allocator, name: []const u8) KError![]const u8 {
+        if (name.len == 0) return "";
+        if (head.*) |h| {
+            if (h.cap - h.used >= name.len) {
+                const dst = h.data()[h.used .. h.used + name.len];
+                @memcpy(dst, name);
+                h.used += name.len;
+                return dst;
+            }
+        }
+        return allocNameInSlow(head, tail_opt, allocator, name);
+    }
+
+    pub inline fn shardIdx(hash: u32) usize {
+        return hash >> 28;
+    }
+
+    pub fn place(slots: []Slot, slot: Slot) void {
         const mask = slots.len - 1;
         var i = slot.hash & mask;
         while (slots[i].id != vacant) i = (i + 1) & mask;
         slots[i] = slot;
     }
 
-    noinline fn grow(self: *SymbolTable) KError!void {
-        const slots = try self.allocator.alloc(Slot, @max(16, self.slots.len *| 2));
+    pub noinline fn resizeShard(self: *SymbolTable, b: usize, new_cap: usize) KError!void {
+        const slots = try self.allocator.alloc(Slot, new_cap);
         @memset(slots, .{ .hash = 0, .id = vacant });
-        for (self.slots) |slot| if (slot.id != vacant) place(slots, slot);
-        self.allocator.free(self.slots);
-        self.slots = slots;
+        for (self.shards[b]) |slot| if (slot.id != vacant) place(slots, slot);
+        if (self.shards[b].len != 0) self.allocator.free(self.shards[b]);
+        self.shards[b] = slots;
+    }
+
+    pub noinline fn scrubTempShard(self: *SymbolTable, b: usize, restored_count: u32) void {
+        const s = self.shards[b];
+        if (s.len == 0) return;
+        const mask = s.len - 1;
+        var hole: usize = 0;
+        while (hole < s.len) {
+            if (s[hole].id != vacant and (s[hole].id & temp_bit) != 0) {
+                var h = hole;
+                var i = (h + 1) & mask;
+                while (s[i].id != vacant) : (i = (i + 1) & mask) {
+                    const slot = s[i];
+                    if (((h -% slot.hash) & mask) < ((i -% slot.hash) & mask)) {
+                        s[h] = slot;
+                        h = i;
+                    }
+                }
+                s[h].id = vacant;
+                continue;
+            }
+            hole += 1;
+        }
+        self.counts[b] = restored_count;
+    }
+
+    pub noinline fn reserve(self: *SymbolTable, total_hint: usize) KError!void {
+        if (total_hint >= max_symbols) return error.OutOfMemory;
+        if (total_hint >= 256) {
+            const per_shard = total_hint / num_shards + total_hint / 64 + 1;
+            var cap: usize = 16;
+            while (per_shard >= cap - cap / 4) cap = std.math.mul(usize, cap, 2) catch return error.OutOfMemory;
+            for (0..num_shards) |b| {
+                if (cap > self.shards[b].len) try self.resizeShard(b, cap);
+            }
+        }
+        try self.names.ensureTotalCapacity(self.allocator, total_hint);
+    }
+
+    pub inline fn prefetchHash(self: *const SymbolTable, hash: u32) void {
+        const s = self.shards[shardIdx(hash)];
+        if (s.len != 0) {
+            @prefetch(&s[hash & (s.len - 1)], .{ .rw = .read, .locality = 1, .cache = .data });
+        }
     }
 
     fn digest(name: []const u8) u32 {
         return @truncate(std.hash.Wyhash.hash(0, name));
     }
 
+    pub inline fn hashName(name: []const u8) u32 {
+        return digest(name);
+    }
+
     noinline fn find(self: *const SymbolTable, name: []const u8, hash: u32) ?u32 {
-        if (self.slots.len == 0) return null;
-        const mask = self.slots.len - 1;
+        const s = self.shards[shardIdx(hash)];
+        if (s.len == 0) return null;
+        const mask = s.len - 1;
         var i = hash & mask;
-        while (self.slots[i].id != vacant) : (i = (i + 1) & mask) {
-            const slot = self.slots[i];
+        while (s[i].id != vacant) : (i = (i + 1) & mask) {
+            const slot = s[i];
             if (slot.hash == hash and std.mem.eql(u8, self.nameOf(slot.id), name)) return slot.id;
         }
         return null;
@@ -83,22 +190,34 @@ pub const SymbolTable = struct {
     // Failed JSON decoding must remove just the newly interned suffix,
     // even if growing the index changed probe order. Never allocate here.
     pub fn rollback(self: *SymbolTable, mark: usize) void {
-        const mask = self.slots.len - 1;
         while (self.names.items.len > mark) {
             const name = self.names.pop().?;
-            var hole = digest(name) & mask;
-            while (self.slots[hole].id != self.names.items.len) hole = (hole + 1) & mask;
-            self.allocator.free(name);
+            const h = digest(name);
+            const b = shardIdx(h);
+            const s = self.shards[b];
+            const mask = s.len - 1;
+            var hole = h & mask;
+            while (s[hole].id != self.names.items.len) hole = (hole + 1) & mask;
+            self.counts[b] -= 1;
+            if (name.len > 0) {
+                if (self.arena_head) |ah| {
+                    ah.used -= name.len;
+                    if (ah.used == 0) {
+                        self.arena_head = ah.prev;
+                        freeChunkRaw(self.allocator, ah);
+                    }
+                }
+            }
             // Shift a displaced entry only when its probe crosses the hole.
             var i = (hole + 1) & mask;
-            while (self.slots[i].id != vacant) : (i = (i + 1) & mask) {
-                const slot = self.slots[i];
+            while (s[i].id != vacant) : (i = (i + 1) & mask) {
+                const slot = s[i];
                 if (((hole -% slot.hash) & mask) < ((i -% slot.hash) & mask)) {
-                    self.slots[hole] = slot;
+                    s[hole] = slot;
                     hole = i;
                 }
             }
-            self.slots[hole].id = vacant;
+            s[hole].id = vacant;
         }
     }
 
@@ -111,29 +230,51 @@ pub const SymbolTable = struct {
     }
 
     pub noinline fn deinit(self: *SymbolTable) void {
-        for (self.names.items) |name| self.allocator.free(name);
+        var cur = self.arena_head;
+        self.arena_head = null;
+        while (cur) |c| {
+            const prev = c.prev;
+            freeChunkRaw(self.allocator, c);
+            cur = prev;
+        }
         self.deinitIndex();
     }
 
     noinline fn deinitIndex(self: *SymbolTable) void {
         self.names.deinit(self.allocator);
-        self.allocator.free(self.slots);
+        for (&self.shards) |*s| {
+            if (s.len != 0) {
+                self.allocator.free(s.*);
+                s.* = &.{};
+            }
+        }
     }
 
     pub noinline fn intern(self: *SymbolTable, name: []const u8) KError!u32 {
-        return self.add(name, true);
+        return self.addHashed(name, digest(name), true);
+    }
+
+    pub noinline fn internHashed(self: *SymbolTable, name: []const u8, hash: u32) KError!u32 {
+        return self.addHashed(name, hash, true);
     }
 
     noinline fn add(self: *SymbolTable, name: []const u8, own: bool) KError!u32 {
-        const hash = digest(name);
+        return self.addHashed(name, digest(name), own);
+    }
+
+    noinline fn addHashed(self: *SymbolTable, name: []const u8, hash: u32, own: bool) KError!u32 {
         if (self.find(name, hash)) |id| return id;
-        if (self.names.items.len >= vacant) return error.OutOfMemory;
-        if (self.names.items.len >= self.slots.len - self.slots.len / 4) try self.grow();
+        if (self.names.items.len >= max_symbols) return error.OutOfMemory;
+        const b = shardIdx(hash);
+        if (self.counts[b] >= self.shards[b].len - self.shards[b].len / 4) {
+            try self.resizeShard(b, @max(16, self.shards[b].len *| 2));
+        }
         try self.names.ensureUnusedCapacity(self.allocator, 1);
-        const owned = if (own) try self.allocator.dupe(u8, name) else name;
+        const owned = if (own) try allocNameIn(&self.arena_head, null, self.allocator, name) else name;
         const id: u32 = @intCast(self.names.items.len);
         self.names.appendAssumeCapacity(owned);
-        place(self.slots, .{ .hash = hash, .id = id });
+        place(self.shards[b], .{ .hash = hash, .id = id });
+        self.counts[b] += 1;
         return id;
     }
 
@@ -280,6 +421,12 @@ pub const ReductionOp = enum(u4) {
     grouped_sum,
     contains,
     lengths,
+    gather_table,
+    gather_col,
+
+    pub fn isGather(op: ReductionOp) bool {
+        return op == .gather_table or op == .gather_col;
+    }
 
     pub fn selected(op: ReductionOp) bool {
         return op == .selected_stats or op == .selected_scalar;
@@ -290,7 +437,7 @@ pub const ReductionOp = enum(u4) {
     }
 
     pub fn hasParameter(op: ReductionOp) bool {
-        return op == .contains or op.selected() or op == .stats or op == .above or op == .filtered or op == .paired;
+        return op == .contains or op.selected() or op == .stats or op == .above or op == .filtered or op == .paired or op.isGather();
     }
 };
 
@@ -323,7 +470,7 @@ pub const ReductionCall = packed struct(u8) {
     named: bool = false,
 
     pub fn registers(call: ReductionCall) u8 {
-        return 1 + @as(u8, call.argc) + @intFromBool(call.op.hasLambda()) + @intFromBool(call.op.hasParameter()) + @intFromBool(call.named) + @as(u8, if (call.op.selected()) 2 else 0);
+        return 1 + @as(u8, call.argc) + @intFromBool(call.op.hasLambda()) + @intFromBool(call.op.hasParameter()) + @intFromBool(call.named and !call.op.isGather()) + @as(u8, if (call.op.selected()) 2 else 0);
     }
 };
 
@@ -355,35 +502,56 @@ pub const Code = struct {
     arity: u8,
     num_regs: u8,
 
+    pub const TextCountCmp = struct {
+        op: enum { lt, gt, eq },
+        rhs: i16,
+
+        pub inline fn eval(self: TextCountCmp, count: usize) bool {
+            if (self.rhs < 0) return self.op == .gt;
+            const r: usize = @intCast(self.rhs);
+            return switch (self.op) {
+                .lt => count < r,
+                .gt => count > r,
+                .eq => count == r,
+            };
+        }
+
+        pub inline fn matchCap(self: TextCountCmp) usize {
+            if (self.rhs <= 0) return 0;
+            const r: usize = @intCast(self.rhs);
+            return if (self.op == .lt) r - 1 else r;
+        }
+    };
+
     pub const TextEachPlan = struct {
         separator: ?[]const u8,
-        field: ?u16,
-        intern: bool,
+        field: ?u16 = null,
+        intern: bool = false,
+        cmp: ?TextCountCmp = null,
     };
 
     // Recognize a complete pure unary closure. The separator borrows either
     // a constant of this code object or the caller's single-byte scratch.
-    pub inline fn textEachPlan(code: *const Code, names: bool, single: *[1]u8) ?TextEachPlan {
+    pub noinline fn textEachPlan(code: *const Code, names: bool, single: *[1]u8) ?TextEachPlan {
         const ops = code.instructions.items(.inst);
-        if (code.arity != 1 or ops.len < 4) return null;
-        const field = ops[0].op == .load_int;
-        var rest = ops[@intFromBool(field)..];
-        if (rest[0].op != .move or rest[0].a != 0) return null;
+        if (code.arity != 1 or ops.len < 3) return null;
+        const lead_int: ?Inst = if (ops[0].op == .load_int) ops[0] else null;
+        var rest = ops[@intFromBool(lead_int != null)..];
+        if (rest.len < 2 or rest[0].op != .move or rest[0].a != 0) return null;
         var input = rest[0].dst;
         rest = rest[1..];
         if (names) {
-            const fmt = rest[0];
-            if (fmt.op != .monad_verb or fmt.a != input or fmt.b != @backingInt(VerbKind.dollar)) return null;
-            input = fmt.dst;
+            if (rest.len < 2 or rest[0].op != .monad_verb or rest[0].a != input or rest[0].b != @backingInt(VerbKind.dollar)) return null;
+            input = rest[0].dst;
             rest = rest[1..];
         }
 
         var sep: ?[]const u8 = null;
-        if (rest.len == 5 or (field and rest.len == 7)) {
+        if (rest.len >= 5 and rest[0].op == .load_const and rest[1].op == .make_adverb and rest[2].op == .call) {
             const literal, const scan, const call = rest[0..3].*;
-            if (literal.op != .load_const or literal.dst == input or
-                scan.op != .make_adverb or scan.a != literal.dst or scan.b != @backingInt(AdverbKind.scan) or
-                call.op != .call or call.a != scan.dst or call.b != 1 or input != call.a + 1) return null;
+            if (literal.dst == input or
+                scan.a != literal.dst or scan.b != @backingInt(AdverbKind.scan) or
+                call.a != scan.dst or call.b != 1 or input != call.a + 1) return null;
             const val = code.consts[literal.uimm16()];
             if (val.isChar()) {
                 single[0] = val.asChar();
@@ -397,13 +565,16 @@ pub const Code = struct {
             input = call.dst;
             rest = rest[3..];
         }
-        const intern = rest.len == 4;
-        if (field) {
-            if (sep == null or ops[0].imm16() < 0 or (rest.len != 2 and !intern)) return null;
+        if (lead_int) |li| {
+            // The leading literal must survive preparation of the input/split.
+            for (ops[1 .. ops.len - rest.len]) |op| if (op.dst == li.dst) return null;
+        }
+        if (rest[0].op == .call) {
+            const li = lead_int orelse return null;
+            const intern = rest.len == 4;
+            if (sep == null or li.imm16() < 0 or (rest.len != 2 and !intern)) return null;
             const index = rest[0];
-            if (index.op != .call or index.a != input or index.b != 1 or ops[0].dst != input + 1) return null;
-            // The literal index must survive preparation of the split.
-            for (ops[1 .. ops.len - rest.len]) |op| if (op.dst == ops[0].dst) return null;
+            if (index.a != input or index.b != 1 or li.dst != input + 1) return null;
             if (intern) {
                 const target = rest[1];
                 const cast = rest[2];
@@ -412,12 +583,49 @@ pub const Code = struct {
                 const symbol = code.consts[target.uimm16()];
                 if (!symbol.isSym() or symbol.asSym() != 0) return null;
             }
-        } else if (rest.len != 2 or rest[0].op != .monad_verb or rest[0].a != input or
-            rest[0].b != @backingInt(VerbKind.hash)) return null;
-        const ret = rest[rest.len - 1];
-        if (ret.op != .ret or ret.dst != rest[rest.len - 2].dst) return null;
-
-        return .{ .separator = sep, .field = if (field) @intCast(ops[0].imm16()) else null, .intern = intern };
+            const ret = rest[rest.len - 1];
+            if (ret.op != .ret or ret.dst != rest[rest.len - 2].dst) return null;
+            return .{ .separator = sep, .field = @intCast(li.imm16()), .intern = intern };
+        }
+        if (rest[0].op != .monad_verb or rest[0].a != input or rest[0].b != @backingInt(VerbKind.hash)) return null;
+        const cnt_reg = rest[0].dst;
+        const tail = rest[1..];
+        if (lead_int == null and tail.len == 1) {
+            if (tail[0].op != .ret or tail[0].dst != cnt_reg) return null;
+            return .{ .separator = sep };
+        }
+        if (lead_int == null and tail.len == 3 and tail[0].op == .load_int and tail[0].dst != cnt_reg) {
+            if (tail[1].a != tail[0].dst or tail[1].b != cnt_reg or tail[2].op != .ret or tail[2].dst != tail[1].dst) return null;
+            return .{
+                .separator = sep,
+                .cmp = .{
+                    .op = switch (tail[1].op) {
+                        .less => .gt,
+                        .more => .lt,
+                        .equal => .eq,
+                        else => return null,
+                    },
+                    .rhs = tail[0].imm16(),
+                },
+            };
+        }
+        if (lead_int != null and tail.len == 2) {
+            const li = lead_int.?;
+            if (tail[0].a != cnt_reg or tail[0].b != li.dst or tail[1].op != .ret or tail[1].dst != tail[0].dst) return null;
+            return .{
+                .separator = sep,
+                .cmp = .{
+                    .op = switch (tail[0].op) {
+                        .less => .lt,
+                        .more => .gt,
+                        .equal => .eq,
+                        else => return null,
+                    },
+                    .rhs = li.imm16(),
+                },
+            };
+        }
+        return null;
     }
 
     pub fn retain(self: *Code) *Code {
@@ -919,7 +1127,7 @@ const Compiler = struct {
                 _ = try self.emit(.{ .op = .monad_verb, .dst = dst, .a = rhs_reg, .b = @backingInt(m.verb) });
             },
             .dyad => |d| {
-                if (d.verb == .lt and try self.compileReduction(idx, dst, .contains, null)) return;
+                if ((d.verb == .lt or d.verb == .gt) and try self.compileReduction(idx, dst, .contains, null)) return;
                 // (?x)?x. Only combine two reads of the same plain name.
                 if (d.verb == .question) {
                     const l = self.ast.nodes.items[d.lhs];
@@ -938,6 +1146,7 @@ const Compiler = struct {
                     }
                 }
                 if (d.verb == .at) {
+                    if (try self.compileParquetGather(d.lhs, d.rhs, false, dst)) return;
                     if (self.matchWhereProject(idx)) |wp| {
                         const mark = self.next_reg;
                         defer self.freeRegTo(mark);
@@ -1038,6 +1247,7 @@ const Compiler = struct {
                     if (self.ast.nodes.items[args[0]] == .apply and self.isCountEach(a.callee)) {
                         if (try self.compileReduction(args[0], dst, .lengths, a.callee)) return;
                     }
+                    if (try self.compileReduction(idx, dst, .contains, null)) return;
                     // Give a direct file projection priority over predicate fusion.
                     const adverb = self.matchFastAdverb1(a.callee);
                     if (adverb) |fast_op| {
@@ -1129,6 +1339,7 @@ const Compiler = struct {
                         }
                         return;
                     }
+                    if (try self.compileParquetGather(a.callee, args[0], true, dst)) return;
                     if (self.matchWhereProject(idx)) |wp| {
                         const mark = self.next_reg;
                         defer self.freeRegTo(mark);
@@ -1482,6 +1693,7 @@ const Compiler = struct {
     // Only an immediate, single-use lambda. A stored table can be observed
     // afterwards. Retain the lambda for rebinding and unsupported layouts.
     noinline fn compilePairedSum(self: *Compiler, callee: NodeIdx, arg: NodeIdx, dst: u8) KError!bool {
+        @branchHint(.cold);
         const nodes = self.ast.nodes.items;
         const func = nodes[callee];
         const read = nodes[arg];
@@ -1532,23 +1744,51 @@ const Compiler = struct {
 
     const Projection = struct { reader: NodeIdx, args: []const NodeIdx };
 
-    noinline fn projection(self: *const Compiler, idx: NodeIdx) ?Projection {
+    noinline fn directParquet(self: *const Compiler, idx: NodeIdx) ?Projection {
         if (comptime @import("builtin").os.tag == .freestanding) return null;
-        const nodes = self.ast.nodes.items;
-        const outer = nodes[idx];
-        if (outer != .apply or outer.apply.args_len != 1) return null;
-        const inner = self.ast.nodes.items[outer.apply.callee];
-        if (inner != .apply or inner.apply.args_len < 2 or inner.apply.args_len > 5) return null;
+        const inner = self.ast.nodes.items[idx];
+        if (inner != .apply or inner.apply.args_len == 0 or inner.apply.args_len > 5) return null;
         const name = self.ast.nodes.items[inner.apply.callee];
         if (name != .ident or !std.mem.eql(u8, name.ident.slice(self.ast.src), "readparquet") or self.isLexicalVar("readparquet")) return null;
-        const args = self.ast.extraSlice(inner.apply.args_start, inner.apply.args_len);
-        const col = self.ast.nodes.items[args[1]];
+        return .{ .reader = inner.apply.callee, .args = self.ast.extraSlice(inner.apply.args_start, inner.apply.args_len) };
+    }
+
+    noinline fn projection(self: *const Compiler, idx: NodeIdx) ?Projection {
+        const outer = self.ast.nodes.items[idx];
+        if (outer != .apply or outer.apply.args_len != 1) return null;
+        const p = self.directParquet(outer.apply.callee) orelse return null;
+        if (p.args.len < 2) return null;
+        const col = self.ast.nodes.items[p.args[1]];
         const key = self.ast.nodes.items[self.ast.extraSlice(outer.apply.args_start, 1)[0]];
         if (col != .sym_lit or key != .sym_lit or !std.mem.eql(u8, col.sym_lit.slice(self.ast.src), key.sym_lit.slice(self.ast.src))) return null;
-        return .{ .reader = inner.apply.callee, .args = args };
+        return p;
+    }
+
+    noinline fn compileParquetGather(self: *Compiler, target_idx: NodeIdx, sub_idx: NodeIdx, wrap_neg: bool, dst: u8) KError!bool {
+        @branchHint(.cold);
+        if (comptime @import("builtin").os.tag == .freestanding or @import("builtin").mode == .small) return false;
+        const sub_node = self.ast.nodes.items[sub_idx];
+        if (sub_node == .sym_lit or sub_node == .sym_vec_lit or sub_node == .nil_lit) return false;
+        var op: ReductionOp = .gather_col;
+        const p = self.projection(target_idx) orelse blk: {
+            op = .gather_table;
+            break :blk self.directParquet(target_idx) orelse return false;
+        };
+        const mark = self.next_reg;
+        defer self.freeRegTo(mark);
+        const call = ReductionCall{ .op = op, .argc = @intCast(p.args.len), .named = wrap_neg };
+        const base = try self.allocReg();
+        for (1..call.registers()) |_| _ = try self.allocReg();
+        try self.compileExpr(sub_idx, base + 1 + @as(u8, call.argc));
+        var n = p.args.len;
+        while (n > 0) : (n -= 1) try self.compileExpr(p.args[n - 1], base + @as(u8, @intCast(n)));
+        try self.compileExpr(p.reader, base);
+        _ = try self.emit(.{ .op = .fast_reduce, .a = base, .dst = dst, .b = @bitCast(call) });
+        return true;
     }
 
     noinline fn matchFields(self: *const Compiler, list: NodeIdx) ?Fields {
+        @branchHint(.cold);
         const nodes = self.ast.nodes.items;
         const body = nodes[list];
         if (body != .list or body.list.items_len < 2 or body.list.items_len > 4) return null;
@@ -1605,16 +1845,44 @@ const Compiler = struct {
         return self.adverbBase(call.apply.callee, kind);
     }
 
-    // 1 < {#("literal"\x)}'source. Retain the each callable for fallback.
+    // Match 1 < {#("literal"\x)}'source, ({#("literal"\x)}'source) > 1,
+    // {1 < #("literal"\x)}'source, or {(#("literal"\x)) > 1}'source.
     const Contains = struct { source: NodeIdx, each: NodeIdx, literal: NodeIdx };
 
+    noinline fn matchSplitCountGT1(self: *const Compiler, idx: NodeIdx) ?NodeIdx {
+        const nodes = self.ast.nodes.items;
+        const cmp = nodes[idx];
+        if (cmp != .dyad) return null;
+        const count_idx = if (cmp.dyad.verb == .lt and nodes[cmp.dyad.lhs] == .int_lit and nodes[cmp.dyad.lhs].int_lit == 1)
+            cmp.dyad.rhs
+        else if (cmp.dyad.verb == .gt and nodes[cmp.dyad.rhs] == .int_lit and nodes[cmp.dyad.rhs].int_lit == 1)
+            cmp.dyad.lhs
+        else
+            return null;
+        const count = nodes[count_idx];
+        if (count != .monad or count.monad.verb != .hash) return null;
+        const literal = self.adverbOnX(count.monad.rhs, .scan) orelse return null;
+        return if (nodes[literal] == .string_lit) literal else null;
+    }
+
     noinline fn matchContains(self: *const Compiler, idx: NodeIdx) ?Contains {
+        @branchHint(.cold);
         const nodes = self.ast.nodes.items;
         const body = nodes[idx];
-        if (body != .dyad or body.dyad.verb != .lt) return null;
-        const one = nodes[body.dyad.lhs];
-        if (one != .int_lit or one.int_lit != 1) return null;
-        const each = nodes[body.dyad.rhs];
+        if (body == .apply and body.apply.args_len == 1) {
+            const inner = nodes[self.adverbBase(body.apply.callee, .each) orelse return null];
+            if (inner != .lambda or inner.lambda.explicit_params or inner.lambda.implicit_arity != 1) return null;
+            const literal = self.matchSplitCountGT1(inner.lambda.body) orelse return null;
+            return .{ .source = self.ast.extraSlice(body.apply.args_start, 1)[0], .each = body.apply.callee, .literal = literal };
+        }
+        if (body != .dyad) return null;
+        const each_idx = if (body.dyad.verb == .lt and nodes[body.dyad.lhs] == .int_lit and nodes[body.dyad.lhs].int_lit == 1)
+            body.dyad.rhs
+        else if (body.dyad.verb == .gt and nodes[body.dyad.rhs] == .int_lit and nodes[body.dyad.rhs].int_lit == 1)
+            body.dyad.lhs
+        else
+            return null;
+        const each = nodes[each_idx];
         if (each != .apply or each.apply.args_len != 1) return null;
         const inner = nodes[self.adverbBase(each.apply.callee, .each) orelse return null];
         if (inner != .lambda or inner.lambda.explicit_params or inner.lambda.implicit_arity != 1) return null;
@@ -1626,6 +1894,7 @@ const Compiler = struct {
     }
 
     noinline fn compileReduction(self: *Compiler, idx: NodeIdx, dst: u8, requested: ReductionOp, lambda: ?NodeIdx) KError!bool {
+        @branchHint(.cold);
         const nodes = self.ast.nodes.items;
         var op = requested;
         const above = op == .sum and nodes[idx] == .dyad and nodes[idx].dyad.verb == .gt;
@@ -1670,8 +1939,8 @@ const Compiler = struct {
                 if (fields.len != keys.sym_vec_lit.tok_count) return false;
                 names = body.dyad.lhs;
                 op = .stats;
-            } else if (file != null and body == .dyad and body.dyad.verb == .lt) {
-                const m = self.matchContains(f.body) orelse return false;
+            } else if (file != null and self.matchContains(f.body) != null) {
+                const m = self.matchContains(f.body).?;
                 if (!self.isX(m.source)) return false;
                 fallback = m.each;
                 limit = m.literal;
@@ -2074,7 +2343,7 @@ const Compiler = struct {
                     },
                     .lt, .gt, .eq => {
                         // Keep the text comparison intact for the ordinary expression compiler.
-                        if (d.verb == .lt and self.comp.matchContains(idx) != null) return null;
+                        if ((d.verb == .lt or d.verb == .gt) and self.comp.matchContains(idx) != null) return null;
                         const r_ni = self.lowerPredAtom(d.rhs) orelse return null;
                         const l_ni = self.lowerPredAtom(d.lhs) orelse return null;
                         self.op_count += 1;
@@ -2408,4 +2677,27 @@ test "jump targets block moves and target markers never escape as move flags" {
     const flags = try computeMoveFlags(std.testing.allocator, &insts, &.{}, &.{});
     defer std.testing.allocator.free(flags);
     try std.testing.expectEqualSlices(u8, &.{ 0, 0, 0, 0, 0, MoveFlags.move_a }, flags);
+}
+
+test "sharded symbol arena growth and LIFO rollback across chunks" {
+    var syms = try SymbolTable.init(std.testing.allocator);
+    defer syms.deinit();
+    var buf: [64]u8 = undefined;
+    for (0..300) |i| {
+        const s = try std.fmt.bufPrint(&buf, "base_sym_{d}_padding_for_chunk", .{i});
+        const id = try syms.intern(s);
+        try std.testing.expectEqualStrings(s, syms.nameOf(id));
+    }
+    const mark = syms.names.items.len;
+    for (300..1500) |i| {
+        const s = try std.fmt.bufPrint(&buf, "temp_sym_{d}_padding_across_slabs", .{i});
+        _ = try syms.intern(s);
+    }
+    syms.rollback(mark);
+    try std.testing.expectEqual(mark, syms.names.items.len);
+    try std.testing.expect(syms.lookup("temp_sym_500_padding_across_slabs") == null);
+    for (0..300) |i| {
+        const s = try std.fmt.bufPrint(&buf, "base_sym_{d}_padding_for_chunk", .{i});
+        try std.testing.expect(syms.lookup(s) != null);
+    }
 }

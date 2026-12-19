@@ -37,6 +37,7 @@ const Column = struct {
 // Bound work even for a single very long string. Escape control bytes and
 // count common combining and wide characters in terminal columns.
 noinline fn label(a: Allocator, raw: []const u8, limit: usize) KError!Cell {
+    @branchHint(.cold);
     var buf: Buffer = .empty;
     var width: usize = 0;
     var prefix_len: usize = 0;
@@ -80,6 +81,7 @@ noinline fn label(a: Allocator, raw: []const u8, limit: usize) KError!Cell {
 }
 
 noinline fn readCell(a: Allocator, vm: *Vm, hdr: *const heap.ObjHeader, row: usize, limit: usize) KError!Cell {
+    @branchHint(.cold);
     if (hdr.kind == .string_array) {
         const strings: *const heap.StringArray = @fieldParentPtr("header", hdr);
         return label(a, strings.sliceAt(row), limit);
@@ -106,6 +108,7 @@ noinline fn repeat(out: *Buffer, a: Allocator, c: u8, count: usize) KError!void 
 }
 
 pub noinline fn format(allocator: Allocator, vm: *Vm, val: Value, size: Size) KError![]u8 {
+    @branchHint(.cold);
     const t: *const heap.TableObj = @fieldParentPtr("header", val.asObj());
     const cols = array.contiguousSlice(.val, t.values.asObj()).?;
     const rows = if (cols.len == 0) 0 else array.axis0Len(cols[0].asObj());
